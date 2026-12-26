@@ -4,7 +4,8 @@ use std::fmt::{Display, LowerExp};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::array::{Reference, elements, from_parts, from_slice};
-use crate::{fail, print, print_utf16};
+use crate::{fail, print, print_error, print_utf16};
+use neon_platform::LINE_SEPARATOR;
 
 /// Implements `neon_abi::runtime::JAVA_PRINT_F32`.
 #[unsafe(no_mangle)]
@@ -94,6 +95,24 @@ pub unsafe extern "C" fn neon_java_fail(message: Reference) {
     // SAFETY: guaranteed by the caller.
     let message = String::from_utf16_lossy(unsafe { units(message) });
     fail(&format!("Exception in thread \"main\" {message}"))
+}
+
+/// Implements `neon_abi::runtime::JAVA_PRINT_ERROR`.
+///
+/// # Safety
+///
+/// `text` must be a string or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_print_error(text: Reference) {
+    // SAFETY: guaranteed by the caller.
+    let text = String::from_utf16_lossy(unsafe { units(text) });
+    print_error(&text);
+}
+
+/// Implements `neon_abi::runtime::JAVA_LINE_SEPARATOR`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_line_separator() -> Reference {
+    string(LINE_SEPARATOR)
 }
 
 /// Implements `neon_abi::runtime::JAVA_ARGUMENTS`.

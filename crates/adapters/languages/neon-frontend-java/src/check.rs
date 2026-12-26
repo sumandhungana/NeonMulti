@@ -4,24 +4,26 @@
 //! assigned before use. The latter is slightly stricter than Java in that
 //! assignments within `&&`, `||` and `?:` count only if they always happen.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use neon_abi::runtime;
 use neon_hir as hir;
-use neon_hir::{FunctionIndex, LocalId, LoopId};
+use neon_hir::{FunctionIndex, GlobalIndex, LocalId, LoopId};
 use neon_nir::{Constant, FieldIndex, IntPredicate, SourceFileId, SourceLocation, Type};
 
 use crate::ast::{
     self, BinaryOp, Expression, ExpressionKind, Literal, Method, StatementKind, UnaryOp,
 };
-use crate::classes::{Class, ClassIndex, Classes, Code, OBJECT_CLASS};
+use crate::classes::{Class, ClassIndex, Classes, Code, Initializer, OBJECT_CLASS};
 use crate::error::{JavaError, Position};
+use crate::exceptions::Thrown;
 use crate::fold::{fold, integer_value};
 use crate::statements::{Expected, JumpTarget, State, merge};
-use crate::types::JavaType;
+use crate::types::{JavaType, LONG};
 use crate::values::{
-    add_pieces, array_get, as_type, assignable, binary, compare, conditional_type, constant,
-    convert, expression, runtime_statement, sequence, string, type_index, unary,
+    add_pieces, array_get, as_type, assignable, compare, conditional_type, constant, convert,
+    expression, runtime_statement, sequence, string, type_index, unary,
 };
 use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
@@ -48,7 +50,8 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
         }
     }
     let mut functions = Vec::new();
-    let mut main = None;
+    let mut start_function = None;
+    let mut describe_function = None;
     let mut has_library_code = false;
     // Compiling a function can request others.
     loop {
@@ -60,11 +63,11 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
         let info = &classes.list[class.0];
         has_library_code |= info.is_library;
         let checker = MethodChecker::new(&classes, class);
-        functions.push(match code {
+        let mut function = match code {
             Code::Method(method) => {
                 let is_program = !info.is_library && info.outer.is_none();
-                if is_program && method.is_main() && main.is_none() {
-                    main = Some((class, FunctionIndex(index)));
+                if is_program && method.is_main() && start_function.is_none() {
+                    start_function = Some(start(&classes, class, FunctionIndex(index)));
                 }
                 checker.method(method)?
             }
@@ -72,7 +75,22 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
             Code::Initializer => checker.initializer()?,
             Code::Dispatch(class, index) => checker.dispatcher((class, index)),
             Code::TypeName => checker.type_name(),
-        });
+            // Its code depends on all other functions.
+            Code::Describe => {
+                describe_function = Some((index, class));
+                checker.type_name()
+            }
+        };
+        function.is_traced = !info.is_library
+            && matches!(
+                code,
+                Code::Method(_) | Code::Constructor(_) | Code::Initializer
+            );
+        functions.push(function);
+    }
+    if let Some((index, class)) = describe_function {
+        let checker = MethodChecker::new(&classes, class);
+        functions[index] = checker.describe(&classes.functions.borrow(), path);
     }
 
     let mut source_files = vec![path.to_owned()];
@@ -80,17 +98,14 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
         source_files.push(LIBRARY_PATH.to_owned());
     }
     let mut entry = Vec::new();
-    if let Some((class, main)) = main {
+    for function in start_function
+        .into_iter()
+        .flat_map(|start| [prepare(), start])
+    {
         entry.push(FunctionIndex(functions.len()));
-        functions.push(prepare());
-        entry.extend(
-            classes.list[class.0]
-                .initializer
-                .map(|(function, _)| function),
-        );
-        entry.push(FunctionIndex(functions.len()));
-        functions.push(start(main));
+        functions.push(function);
     }
+    let [frames, depth] = call_stack(&classes);
     Ok(hir::Program {
         name: program
             .classes
@@ -101,6 +116,19 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
         globals: classes.globals.clone(),
         functions,
         entry,
+        exception_type: Some(classes.throwable().heap_type()),
+        call_stack: Some(hir::CallStack { frames, depth }),
+    })
+}
+
+/// The variables of the library that keep track of calls.
+fn call_stack(classes: &Classes<'_>) -> [GlobalIndex; 2] {
+    ["frames", "depth"].map(|name| {
+        let class = classes.in_library("$Trace");
+        class
+            .and_then(|class| classes.find_field(class, name))
+            .and_then(|(class, field)| classes.list[class.0].fields[field].global)
+            .expect("the library has the fields that the compiler uses")
     })
 }
 
@@ -139,12 +167,30 @@ fn prepare() -> hir::Function {
         parameter_count: 0,
         locals: Vec::new(),
         result: None,
+        is_traced: false,
         body: vec![runtime_statement(&runtime::JAVA_START, arguments)],
     }
 }
 
-/// The function that passes the program's arguments to `main`.
-fn start(main: FunctionIndex) -> hir::Function {
+/// How many calls the program can keep track of. The native stack is full long before.
+const MAXIMUM_CALLS: i64 = 1 << 18;
+
+/// The function that initializes the class with `main`, passes the program's arguments to
+/// it, and reports exceptions that nothing caught.
+fn start(classes: &Classes<'_>, class: ClassIndex, main: FunctionIndex) -> hir::Function {
+    let mut checker = MethodChecker::new(classes, class);
+    let throwable = classes.throwable();
+    let exception = checker.new_local("exception", throwable, true);
+    let value = expression(throwable.nir(), hir::ExpressionKind::Local(exception));
+    let report = checker.library_call("$Throw", "uncaught", &[throwable], vec![value]);
+
+    let frames = JavaType::Array(LONG, 1);
+    let length = Box::new(constant(Constant::I64(MAXIMUM_CALLS)));
+    let array = hir::ExpressionKind::NewArray(frames.heap_type(), length);
+    let array = Box::new(expression(frames.nir(), array));
+    let array = hir::ExpressionKind::AssignGlobal(call_stack(classes)[0], array);
+    let initializer = classes.list[class.0].initializer;
+    let initializer = initializer.map(|initializer| call_statement(initializer.function));
     let arguments = hir::Expression {
         ty: JavaType::String.array().map(JavaType::nir),
         kind: hir::ExpressionKind::RuntimeCall(
@@ -163,9 +209,20 @@ fn start(main: FunctionIndex) -> hir::Function {
     hir::Function {
         name: "<start>".to_owned(),
         parameter_count: 0,
-        locals: Vec::new(),
+        locals: checker.hir_locals,
         result: None,
-        body: vec![hir::Statement::Expression(call)],
+        is_traced: false,
+        body: vec![
+            hir::Statement::Expression(expression(frames.nir(), array)),
+            hir::Statement::Try(Box::new(hir::Try {
+                body: initializer
+                    .into_iter()
+                    .chain([hir::Statement::Expression(call)])
+                    .collect(),
+                exception,
+                handler: vec![hir::Statement::Expression(report)],
+            })),
+        ],
     }
 }
 
@@ -279,6 +336,16 @@ pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) state: State,
     pub(crate) targets: Vec<JumpTarget<'a>>,
     pub(crate) target_count: usize,
+    /// The checked exceptions that the code so far can throw.
+    pub(crate) thrown: Vec<Thrown>,
+    /// For each parameter of a `catch` that still has its first value, the checked
+    /// exceptions that it can be.
+    pub(crate) caught: HashMap<LocalId, Vec<ClassIndex>>,
+    /// The variables that stand for final ones being unassigned, in the order in which those
+    /// were assigned.
+    pub(crate) assigned_blanks: Vec<LocalId>,
+    /// The variable for the result of a `return` that has to run `finally` first.
+    pub(crate) return_value: Option<LocalId>,
 }
 
 impl<'c, 'a> MethodChecker<'c, 'a> {
@@ -301,6 +368,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             state: Some(Vec::new()),
             targets: Vec::new(),
             target_count: 0,
+            thrown: Vec::new(),
+            caught: HashMap::new(),
+            assigned_blanks: Vec::new(),
+            return_value: None,
         }
     }
 
@@ -370,6 +441,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         self.pending = None;
         self.check_blank_fields(class.source.position)?;
+        self.check_thrown(&[])?;
         self.declare_pattern_variables(&mut body);
         Ok(body)
     }
@@ -397,19 +469,42 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let superclass = class
             .superclass
             .and_then(|class| self.classes.list[class.0].initializer);
-        if let Some((function, _)) = superclass {
-            body.insert(0, call_statement(function));
+        if let Some(superclass) = superclass {
+            body.insert(0, call_statement(superclass.function));
         }
-        if let Some((_, started)) = class.initializer {
+        if let Some(Initializer {
+            started, failed, ..
+        }) = class.initializer
+        {
+            let set = |global| {
+                let kind = hir::ExpressionKind::AssignGlobal(
+                    global,
+                    Box::new(constant(Constant::Bool(true))),
+                );
+                hir::Statement::Expression(expression(Type::Bool, kind))
+            };
+            let throwable = self.classes.throwable();
+            let exception = self.new_local("exception", throwable, true);
+            let value = expression(throwable.nir(), hir::ExpressionKind::Local(exception));
+            let error = self.library_call("$Throw", "initialization", &[throwable], vec![value]);
+            body = vec![hir::Statement::Try(Box::new(hir::Try {
+                body,
+                exception,
+                handler: vec![set(failed), hir::Statement::Throw(error)],
+            }))];
+            let name = self.classes.runtime_name(self.class);
+            let name = vec![string(&name.encode_utf16().collect::<Vec<_>>())];
+            let types = [JavaType::String];
+            let error = self.library_call("$Throw", "uninitialized", &types, name);
             // Set first, so that code called from here can use the class.
-            let start = hir::ExpressionKind::AssignGlobal(
-                started,
-                Box::new(constant(Constant::Bool(true))),
-            );
-            body.insert(0, hir::Statement::Expression(expression(Type::Bool, start)));
+            body.insert(0, set(started));
             body = vec![hir::Statement::If {
                 condition: expression(Type::Bool, hir::ExpressionKind::Global(started)),
-                then_body: Vec::new(),
+                then_body: vec![hir::Statement::If {
+                    condition: expression(Type::Bool, hir::ExpressionKind::Global(failed)),
+                    then_body: vec![hir::Statement::Expression(error)],
+                    else_body: Vec::new(),
+                }],
                 else_body: body,
             }];
         }
@@ -418,6 +513,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             parameter_count: 0,
             locals: self.hir_locals,
             result: None,
+            is_traced: false,
             body,
         })
     }
@@ -532,11 +628,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let position = source.map_or(class.source.position, |source| source.position);
             self.check_blank_fields(position)?;
         }
+        let throws = source.map_or(&[][..], |source| &source.throws);
+        self.check_thrown(&self.classes.resolve_exceptions(throws, self.class)?)?;
         Ok(hir::Function {
             name: format!("{}.<init>({types})", class.name),
             parameter_count,
             locals: self.hir_locals,
             result: None,
+            is_traced: false,
             body,
         })
     }
@@ -585,6 +684,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 method.name
             ));
         }
+        let throws = self
+            .classes
+            .resolve_exceptions(&method.throws, self.class)?;
+        self.check_thrown(&throws)?;
         Ok(hir::Function {
             name: format!(
                 "{}.{}({types})",
@@ -593,6 +696,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             parameter_count,
             locals: self.hir_locals,
             result: self.result.map(JavaType::nir),
+            is_traced: false,
             body,
         })
     }
@@ -885,7 +989,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             ExpressionKind::Binary(op, lhs, rhs) => {
                 let lhs = self.expression(lhs)?;
                 let rhs = self.expression(rhs)?;
-                binary(position, *op, lhs, rhs)?
+                self.binary(position, *op, lhs, rhs)?
             }
             ExpressionKind::Assign {
                 target,
@@ -903,7 +1007,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     return checker.text(pieces, position);
                 }
                 let value = checker.expression(value)?;
-                let (result, mut value) = binary(position, *op, (ty, previous), value)?;
+                let (result, mut value) = checker.binary(position, *op, (ty, previous), value)?;
                 value.location = checker.location(position);
                 Ok(convert(value, result, ty))
             })?,
@@ -911,7 +1015,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 target,
                 is_increment,
                 is_prefix,
-            } => self.update(target, !is_prefix, |_, ty, previous| {
+            } => self.update(target, !is_prefix, |checker, ty, previous| {
                 if !ty.is_numeric() {
                     return position.semantic("`++` and `--` need a numeric variable");
                 }
@@ -921,7 +1025,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     BinaryOp::Subtract
                 };
                 let one = (JavaType::Int, constant(Constant::I32(1)));
-                let (result, next) = binary(position, op, (ty, previous), one)?;
+                let (result, next) = checker.binary(position, op, (ty, previous), one)?;
                 Ok(convert(next, result, ty))
             })?,
             ExpressionKind::Cast(name, operand) => {

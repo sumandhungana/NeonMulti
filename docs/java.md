@@ -20,6 +20,13 @@ To install and use it, see [getting-started.md](getting-started.md).
   that lists all constants.
 - Records, with all constructors and methods that Java adds, and compact constructors.
 - Methods and constructors with a variable number of arguments, as in `int... numbers`.
+- `throw`, `try`, `catch` with alternatives, `finally`, exception classes of one's own, and
+  Java's rules on checked exceptions. The checks of the language, such as those for `null`
+  and indices, throw exceptions that can be caught.
+- `Throwable` with `getMessage`, `getLocalizedMessage`, `getCause`, `initCause`, `toString`
+  and `printStackTrace`; the common exceptions of `java.lang`, and `IOException`,
+  `UncheckedIOException`, `FileNotFoundException`, `NoSuchElementException`,
+  `InputMismatchException`, `ConcurrentModificationException` and `EmptyStackException`.
 - `Object` with `equals`, `hashCode` and `toString`; the null-safe methods of `Objects`.
 - `instanceof`, also with a variable as in `o instanceof String s`, and casts.
 - `StringBuilder`.
@@ -48,8 +55,7 @@ To install and use it, see [getting-started.md](getting-started.md).
   `toLowerCase` of `Character`.
 - `System.out.print` and `println` of primitive values, strings and `char[]`.
 - Java's rules on types, reachability and assignment before use.
-- Division by zero, `null`, indices out of bounds and the like end the program with
-  the message of the exception and exit code 1.
+- Exceptions that nothing catches end the program with a stack trace and exit code 1.
 
 Everything else is reported as "not supported yet" with its position.
 
@@ -71,8 +77,10 @@ Everything else is reported as "not supported yet" with its position.
 - Initializer blocks without `static`, and `getDeclaringClass` of enums, are missing.
 - `Enum` and `Record` can be used as types, but not `Comparable`.
 - Output is always UTF-8. Java may use another encoding on Windows.
-- Errors at run time do not print a stack trace. An error while a class is initialized
-  is not wrapped in `ExceptionInInitializerError`.
+- Stack traces leave out the methods of the Java library. A `NoClassDefFoundError` for a
+  class that could not be initialized does not name the cause.
+- `try` with resources, `assert`, `getStackTrace` and suppressed exceptions are missing.
+- Running out of memory cannot be caught.
 - Trigonometric functions, `exp`, `log`, `cbrt` and `pow` can differ in the last digit,
   which Java permits.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
@@ -90,11 +98,14 @@ Everything else is reported as "not supported yet" with its position.
 | J4a (done) | Classes: fields, constructors, methods, static nested classes; `StringBuilder` | Objects in the LLVM backend |
 | J4b (done) | Inheritance, interfaces, abstract classes, `Object`, `instanceof` | Subtyping and type information in NIR |
 | J4c (done) | Enums, records, `static` blocks, varargs | - |
-| J5 | `throw`, `try`, `catch`, stack traces | Unwinding in the runtime and backend |
+| J5 (done) | `throw`, `try`, `catch`, stack traces | Exceptions in HIR |
 | J6 | Generics, lambdas, core collections | J4 and J5 |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run
 for long, and can be added at any point after J4.
+
+`try` with resources can follow at any time. It needs suppressed exceptions and
+`AutoCloseable`.
 
 ## Testing
 
@@ -104,6 +115,10 @@ printed by `java` itself (OpenJDK 21). To add a program:
 ```sh
 java -Dstdout.encoding=UTF-8 Name.java > Name.out
 ```
+
+Programs in `tests/failures` end with an exception. Their `.err` files contain the stack
+traces of `java` for classes compiled with `javac`, since running the source directly adds
+more calls.
 
 `java` is a reference for tests only. See the `check-workspace` skill for how to
 run them.

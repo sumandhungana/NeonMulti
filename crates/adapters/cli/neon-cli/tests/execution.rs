@@ -81,11 +81,12 @@ fn division_by_zero_ends_java_programs_like_an_exception() {
     assert_eq!(text(&output.stdout), "before");
     assert_eq!(
         text(&output.stderr),
-        "Exception in thread \"main\" java.lang.ArithmeticException: / by zero\n"
+        "Exception in thread \"main\" java.lang.ArithmeticException: / by zero\n\
+         \tat ByZero.main(ByZero.java:4)\n"
     );
 }
 
-/// The messages are those of `java`, except that it adds details to a
+/// The messages are those of `java`, except that it lists its own methods and adds details to a
 /// `NullPointerException` and a `ClassCastException`.
 #[test]
 #[ignore = "needs clang and the runtime library"]
@@ -134,9 +135,12 @@ fn failures_end_java_programs_like_exceptions() {
         for (index, (code, message)) in failures.into_iter().enumerate() {
             scope.spawn(move || {
                 let body = format!("public static void main(String[] args) {{ {code} }}");
-                let output = run_java(&format!("Failure{index}"), &body);
+                let name = format!("Failure{index}");
+                let output = run_java(&name, &body);
                 assert_eq!(output.status.code(), Some(1), "{code}");
-                let expected = format!("Exception in thread \"main\" java.lang.{message}\n");
+                let expected = format!(
+                    "Exception in thread \"main\" java.lang.{message}\n\tat {name}.main({name}.java:1)\n"
+                );
                 assert_eq!(text(&output.stderr), expected, "{code}");
             });
         }
@@ -168,11 +172,34 @@ fn misused_enums_end_java_programs_like_exceptions() {
                 );
                 let output = run_source(&format!("{name}.java"), &source);
                 assert_eq!(output.status.code(), Some(1), "{code}");
-                let expected = format!("Exception in thread \"main\" java.lang.{message}\n");
+                let caller = if code.contains("valueOf") {
+                    format!("\tat some.where.{name}$Level.valueOf({name}.java:1)\n")
+                } else {
+                    String::new()
+                };
+                let expected = format!(
+                    "Exception in thread \"main\" java.lang.{message}\n{caller}\
+                     \tat some.where.{name}.main({name}.java:2)\n"
+                );
                 assert_eq!(text(&output.stderr), expected, "{code}");
             });
         }
     });
+}
+
+/// The `.err` file next to each program is what `java` printed to standard error for its
+/// compiled classes.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn stack_traces_are_those_of_java() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/failures");
+    for name in ["Trace", "Init"] {
+        let program = directory.join(format!("{name}.java"));
+        let expected = fs::read(program.with_extension("err")).expect("output exists");
+        let output = neon(&["run", program.to_str().expect("path is Unicode")]);
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(text(&output.stderr), text(&expected), "{name}");
+    }
 }
 
 #[test]

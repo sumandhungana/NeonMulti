@@ -81,6 +81,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         let (assigned, unassigned) = (blank.assigned, blank.unassigned);
         self.assign(assigned);
+        self.assigned_blanks.push(unassigned);
         if let Some(state) = &mut self.state {
             state[unassigned.0] = false;
         }
@@ -561,6 +562,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let kind = match variable {
             Variable::Local(local) => {
                 self.assign(local);
+                self.caught.remove(&local);
                 if is_exchange {
                     hir::ExpressionKind::Exchange(local, value)
                 } else {
@@ -600,7 +602,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Returns a call that initializes a class, if using it from here might be
     /// what triggers that.
     pub(crate) fn initialization(&self, class: ClassIndex) -> Option<hir::Statement> {
-        let (initializer, _) = self.classes.list[class.0].initializer?;
+        let initializer = self.classes.list[class.0].initializer?.function;
         // Code of a class runs after it and its superclasses have been initialized.
         (!self.classes.is_subclass(self.class, class)).then(|| call_statement(initializer))
     }

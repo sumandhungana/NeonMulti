@@ -6,12 +6,13 @@ use neon_nir::{Constant, FieldIndex, IntPredicate, Type};
 
 use crate::ast::{self, Expression, ExpressionKind};
 use crate::check::{MethodChecker, Receiver, Result};
-use crate::classes::{Callee, ClassIndex, Intrinsic, Method, OBJECT_CLASS};
+use crate::classes::{Callee, ClassIndex, Code, Intrinsic, Method, OBJECT_CLASS};
 use crate::error::Position;
+use crate::fold::integer_value;
 use crate::types::{JavaType, OBJECT};
 use crate::values::{
-    array_get, array_length, as_type, cast, compare, constant, convert, expression, join, sequence,
-    string, type_index,
+    array_get, array_length, as_type, binary, cast, compare, constant, convert, expression, join,
+    sequence, string, type_index,
 };
 impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Creates a statement that ends the program if a reference is null.
@@ -82,6 +83,25 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .find(|method| method.name == name && method.parameters == types)
             .expect("the library has the methods that the compiler uses");
         self.callee(index, method, arguments)
+    }
+
+    /// Checks any binary operator except `&&` and `||`.
+    pub(crate) fn binary(
+        &self,
+        position: Position,
+        op: ast::BinaryOp,
+        lhs: (JavaType, hir::Expression),
+        rhs: (JavaType, hir::Expression),
+    ) -> Result<(JavaType, hir::Expression)> {
+        let (ty, mut value) = binary(position, op, lhs, rhs)?;
+        if let hir::ExpressionKind::CheckedDivide { rhs, on_zero, .. } = &mut value.kind
+            && integer_value(rhs).is_none_or(|divisor| divisor == 0)
+            && !self.is_probing
+        {
+            let call = self.library_call("$Throw", "divisionByZero", &[], Vec::new());
+            on_zero.push(hir::Statement::Expression(call));
+        }
+        Ok((ty, value))
     }
 
     /// Creates a call with arguments that already have the right types.
@@ -371,6 +391,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         values.extend(argument_values);
         let (chosen, collects) = self.select(position, index, &candidates, &types, hidden)?;
         let (declaring, method) = candidates[chosen];
+        self.throws(&method.throws, position);
         if is_super && method.is_abstract {
             return position.semantic(format!("method `{name}` of the superclass is abstract"));
         }
@@ -585,6 +606,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             parameter_count,
             locals: self.hir_locals,
             result: info.result.map(JavaType::nir),
+            is_traced: false,
             body,
         }
     }
@@ -635,7 +657,58 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             parameter_count: 1,
             locals: self.hir_locals,
             result: Some(JavaType::String.nir()),
+            is_traced: false,
             body,
+        }
+    }
+
+    /// Creates the function that names functions in stack traces, given all functions of the
+    /// program and the path of its source file.
+    pub(crate) fn describe(
+        mut self,
+        functions: &[(ClassIndex, Code<'a>)],
+        path: &str,
+    ) -> hir::Function {
+        let number = self.new_local("method", JavaType::Int, true);
+        let number = expression(Type::I32, hir::ExpressionKind::Local(number));
+        let case = |label: i32, is_default, name: &str| {
+            let name = string(&name.encode_utf16().collect::<Vec<_>>());
+            hir::Case {
+                labels: vec![Constant::I32(label)],
+                is_default,
+                body: vec![hir::Statement::Return(Some(name))],
+            }
+        };
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let mut cases = vec![case(-1, true, file)];
+        for (index, &(class, code)) in (0..).zip(functions) {
+            let name = match code {
+                _ if self.classes.list[class.0].is_library => continue,
+                Code::Method(method) => &method.name,
+                Code::Constructor(_) => "<init>",
+                Code::Initializer => "<clinit>",
+                Code::Dispatch(..) | Code::TypeName | Code::Describe => continue,
+            };
+            let is_hidden = name == "<init>" && self.classes.is_exception(class);
+            let mark = if is_hidden { "!" } else { "" };
+            let class = self.classes.runtime_name(class);
+            cases.push(case(index, false, &format!("{mark}{class}.{name}")));
+        }
+        let id = self.new_target_id();
+        hir::Function {
+            name: "<describe>".to_owned(),
+            parameter_count: 1,
+            locals: self.hir_locals,
+            result: Some(JavaType::String.nir()),
+            is_traced: false,
+            body: vec![
+                hir::Statement::Switch(hir::Switch {
+                    id,
+                    value: number,
+                    cases,
+                }),
+                hir::Statement::Unreachable,
+            ],
         }
     }
 
@@ -695,6 +768,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let (types, values) = self.arguments(arguments)?;
         let (chosen, collects) = self.select(position, class, &candidates, &types, 0)?;
         let constructor = candidates[chosen].1;
+        self.throws(&constructor.throws, position);
         if !classes.needs_constructor(class) {
             return Ok(None);
         }

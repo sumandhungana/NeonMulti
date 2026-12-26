@@ -1,0 +1,10 @@
+6000
+3001/ by zero
+0 6393 8705 17435 34904 4309 8582 33128 
+java.lang.IllegalStateException: eq
+java.lang.Error: bad
+java.lang.NoClassDefFoundError: Could not initialize class Finally$Sub
+java.lang.NoClassDefFoundError: Could not initialize class Finally$Bad
+true false-1
+2
+300000

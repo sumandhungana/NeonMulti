@@ -10,9 +10,6 @@ use crate::error::Position;
 use crate::fold::{constant_value, fold, integer_value};
 use crate::types::{JavaType, OBJECT};
 
-const DIVISION_BY_ZERO: &str =
-    "Exception in thread \"main\" java.lang.ArithmeticException: / by zero";
-
 pub(crate) fn expression(ty: Type, kind: hir::ExpressionKind) -> hir::Expression {
     hir::Expression {
         ty: Some(ty),
@@ -271,7 +268,8 @@ pub(crate) fn unary(
     Ok((promoted, fold(expression(promoted.nir(), kind))))
 }
 
-/// Checks any binary operator except `&&` and `||`.
+/// Checks any binary operator except `&&` and `||`. What a division by zero does is left
+/// open.
 pub(crate) fn binary(
     position: Position,
     op: BinaryOp,
@@ -367,7 +365,7 @@ pub(crate) fn binary(
             op: int,
             lhs,
             rhs,
-            message: DIVISION_BY_ZERO,
+            on_zero: Vec::new(),
         }
     } else {
         hir::ExpressionKind::Binary(int, lhs, rhs)

@@ -52,6 +52,8 @@ pub(crate) enum Code<'a> {
     Dispatch(ClassIndex, usize),
     /// A method that returns the name of an object's class.
     TypeName,
+    /// A method that returns the names of functions for stack traces.
+    Describe,
 }
 
 /// A method or constructor.
@@ -66,6 +68,8 @@ pub(crate) struct Method<'a> {
     pub(crate) is_final: bool,
     /// Whether the last parameter takes any number of arguments.
     pub(crate) is_variable: bool,
+    /// The exceptions that it declares.
+    pub(crate) throws: Vec<ClassIndex>,
     code: Code<'a>,
     target: Target,
 }
@@ -99,9 +103,17 @@ pub(crate) struct Class<'a> {
     pub(crate) fields: Vec<Field<'a>>,
     pub(crate) methods: Vec<Method<'a>>,
     pub(crate) constructors: Vec<Method<'a>>,
-    /// The function that initializes the static fields, if that needs code, and the
-    /// variable that keeps it from running twice.
-    pub(crate) initializer: Option<(FunctionIndex, GlobalIndex)>,
+    pub(crate) initializer: Option<Initializer>,
+}
+
+/// How a class is initialized if that needs code.
+#[derive(Clone, Copy)]
+pub(crate) struct Initializer {
+    pub(crate) function: FunctionIndex,
+    /// The variable that keeps it from running twice.
+    pub(crate) started: GlobalIndex,
+    /// The variable for whether it ended with an exception.
+    pub(crate) failed: GlobalIndex,
 }
 
 pub(crate) struct Classes<'a> {
@@ -341,7 +353,7 @@ impl<'a> Classes<'a> {
                     _ if method.is_abstract => Target::Function(Cell::new(None)),
                     ("units", _) => Target::Intrinsic(Intrinsic::Units),
                     ("unit", _) => Target::Intrinsic(Intrinsic::Unit),
-                    ("type_name", _) => Target::Function(Cell::new(None)),
+                    ("type_name" | "describe", _) => Target::Function(Cell::new(None)),
                     (_, Some(function)) => Target::Runtime(function),
                     _ => return method.position.unsupported("this native method"),
                 }
@@ -354,6 +366,8 @@ impl<'a> Classes<'a> {
             }
             let code = if method.body.is_none() && method.name == "type_name" && is_library {
                 Code::TypeName
+            } else if method.body.is_none() && method.name == "describe" && is_library {
+                Code::Describe
             } else {
                 Code::Method(method)
             };
@@ -374,6 +388,7 @@ impl<'a> Classes<'a> {
                     .parameters
                     .iter()
                     .any(|parameter| parameter.is_variable),
+                throws: self.resolve_exceptions(&method.throws, index)?,
                 code,
                 target,
             });
@@ -405,6 +420,7 @@ impl<'a> Classes<'a> {
                 is_abstract: false,
                 is_final: false,
                 is_variable: false,
+                throws: Vec::new(),
                 code: Code::Constructor(None),
                 target: Target::Function(Cell::new(None)),
             });
@@ -435,9 +451,47 @@ impl<'a> Classes<'a> {
                 .parameters
                 .iter()
                 .any(|parameter| parameter.is_variable),
+            throws: self.resolve_exceptions(&source.throws, class)?,
             code: Code::Constructor(Some(source)),
             target: Target::Function(Cell::new(None)),
         })
+    }
+
+    /// Finds the classes in a `throws` clause.
+    pub(crate) fn resolve_exceptions(
+        &self,
+        names: &[ast::TypeName],
+        from: ClassIndex,
+    ) -> Result<Vec<ClassIndex>, JavaError> {
+        let resolve = |name| match self.resolve(name, from)? {
+            JavaType::Class(class) if JavaType::Class(class).widens_to(self.throwable()) => {
+                Ok(ClassIndex(class.index as usize))
+            }
+            ty => name
+                .position
+                .semantic(format!("`{ty}` is not an exception")),
+        };
+        names.iter().map(resolve).collect()
+    }
+
+    /// The type of all exceptions.
+    pub(crate) fn throwable(&self) -> JavaType {
+        self.in_library("Throwable")
+            .map_or(JavaType::Null, |class| self.class_type(class))
+    }
+
+    pub(crate) fn is_exception(&self, class: ClassIndex) -> bool {
+        self.in_library("Throwable")
+            .is_some_and(|throwable| self.is_subclass(class, throwable))
+    }
+
+    /// Whether methods have to declare an exception that they throw.
+    pub(crate) fn is_checked_exception(&self, class: ClassIndex) -> bool {
+        let is_kind = |name| {
+            let kind = self.in_library(name);
+            kind.is_some_and(|kind| self.is_subclass(class, kind))
+        };
+        is_kind("Throwable") && !is_kind("RuntimeException") && !is_kind("Error")
     }
 
     fn resolve_parameters(
@@ -651,7 +705,10 @@ impl<'a> Classes<'a> {
         };
         for (method, source) in class.methods.iter().zip(&class.source.methods) {
             let mut is_overriding = false;
-            for inherited in ancestors().flat_map(|ancestor| &self.list[ancestor.0].methods) {
+            for (inherited, inherited_source) in ancestors().flat_map(|ancestor| {
+                let info = &self.list[ancestor.0];
+                info.methods.iter().map(move |method| (method, info))
+            }) {
                 let is_same = inherited.name == method.name
                     && inherited.parameters == method.parameters
                     && !inherited.is_private
@@ -667,6 +724,19 @@ impl<'a> Classes<'a> {
                     }
                     (result, inherited) => result == inherited,
                 };
+                let is_declared = |&&class: &&ClassIndex| {
+                    let mut declared = inherited.throws.iter();
+                    declared.any(|&other| self.is_subclass(class, other))
+                };
+                let mut checked = method.throws.iter();
+                if let Some(class) =
+                    checked.find(|class| self.is_checked_exception(**class) && !is_declared(class))
+                {
+                    return source.position.semantic(format!(
+                        "method `{}` cannot throw `{}`, because the one in `{}` does not",
+                        method.name, self.list[class.0].name, inherited_source.name
+                    ));
+                }
                 let problem = if inherited.is_static != method.is_static {
                     "one of them is static"
                 } else if inherited.is_final {
@@ -763,10 +833,15 @@ impl<'a> Classes<'a> {
     /// The name of a class at run time, as `Class.getName` returns it.
     pub(crate) fn runtime_name(&self, class: ClassIndex) -> String {
         let info = &self.list[class.0];
-        let package = if info.is_library {
-            "java.lang."
-        } else {
-            &self.package
+        let package = match &*info.name {
+            _ if !info.is_library => &self.package,
+            "NoSuchElementException"
+            | "InputMismatchException"
+            | "ConcurrentModificationException"
+            | "EmptyStackException"
+            | "Objects" => "java.util.",
+            "IOException" | "FileNotFoundException" | "UncheckedIOException" => "java.io.",
+            _ => "java.lang.",
         };
         format!("{package}{}", info.name.replace('.', "$"))
     }
@@ -890,13 +965,19 @@ impl<'a> Classes<'a> {
             }
         }
         for index in initializers {
-            let started = GlobalIndex(self.globals.len());
-            self.globals.push(hir::Global {
-                name: format!("{}.<clinit> started", self.list[index].name),
-                initial: Constant::Bool(false),
+            let [started, failed] = ["started", "failed"].map(|state| {
+                self.globals.push(hir::Global {
+                    name: format!("{}.<clinit> {state}", self.list[index].name),
+                    initial: Constant::Bool(false),
+                });
+                GlobalIndex(self.globals.len() - 1)
             });
             let function = self.request(ClassIndex(index), Code::Initializer);
-            self.list[index].initializer = Some((function, started));
+            self.list[index].initializer = Some(Initializer {
+                function,
+                started,
+                failed,
+            });
         }
     }
 

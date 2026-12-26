@@ -3,6 +3,10 @@
 //! Variables become SSA values. Where control flow meets, the joining block gets
 //! a parameter for each variable that the construct assigns; all others have the
 //! same value on every path.
+//!
+//! Exceptions travel in a global variable. A function that throws one sets it and returns
+//! some value; after calls of functions that can do so, the caller tests the variable and
+//! continues in a handler or returns as well.
 
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
@@ -10,13 +14,15 @@ use std::fmt;
 
 use neon_abi::runtime::{self, RuntimeFunction};
 use neon_nir::{
-    BlockId, Constant, DataId, Field, FunctionId, GlobalId, HeapType, HeapTypeId, HeapTypeKind,
-    Instruction, InstructionKind, IntPredicate, JumpTarget, Module, Signature, SourceLocation,
-    Terminator, TerminatorKind, Type, ValueId,
+    BinaryOp, BlockId, Constant, ConvertOp, DataId, Field, FunctionId, GlobalId, HeapType,
+    HeapTypeId, HeapTypeKind, Instruction, InstructionKind, IntPredicate, JumpTarget, Module,
+    Signature, SourceLocation, Terminator, TerminatorKind, Type, ValueId,
 };
 
+use crate::walk::{Effects, Node, walk, walk_expression};
 use crate::{
-    Expression, ExpressionKind, Function, LocalId, Loop, LoopId, Program, Statement, Switch,
+    Expression, ExpressionKind, Function, FunctionIndex, GlobalIndex, LocalId, Loop, LoopId,
+    Program, Statement, Switch, Try,
 };
 
 /// A defect in an HIR program, caused by a bug in the frontend that built it.
@@ -31,6 +37,8 @@ pub enum LowerError {
     UnknownLocal(String),
     /// A value is needed from an expression that has none.
     MissingValue(String),
+    /// A function throws, but the program names no type for exceptions.
+    MissingExceptionType(String),
 }
 
 impl fmt::Display for LowerError {
@@ -42,6 +50,10 @@ impl fmt::Display for LowerError {
             Self::MissingValue(function) => {
                 (function, "uses the value of an expression without one")
             }
+            Self::MissingExceptionType(function) => (
+                function,
+                "throws, but the program has no type for exceptions",
+            ),
         };
         write!(f, "invalid HIR: function `{function}` {problem}")
     }
@@ -67,16 +79,13 @@ pub fn lower(program: &Program) -> Result<Module, LowerError> {
         program,
         module,
         heap_types: vec![None; program.heap_types.len()],
-        globals: Vec::new(),
+        globals: vec![None; program.globals.len()],
         functions: Vec::new(),
         runtime: HashMap::new(),
         data: HashMap::new(),
+        effects: Effects::of(program),
+        exception: None,
     };
-    for global in &program.globals {
-        let initial = shared.constant(global.initial);
-        let global = shared.module.add_global(&*global.name, initial);
-        shared.globals.push(global);
-    }
     for function in &program.functions {
         let parameters: Vec<Type> = function.locals[..function.parameter_count]
             .iter()
@@ -90,7 +99,7 @@ pub fn lower(program: &Program) -> Result<Module, LowerError> {
 
     for (index, function) in program.functions.iter().enumerate() {
         let id = shared.functions[index];
-        let lowered = FunctionLowering::new(&mut shared, function, id).lower()?;
+        let lowered = FunctionLowering::new(&mut shared, function, FunctionIndex(index)).lower()?;
         if let Some(slot) = shared.module.function_mut(id) {
             *slot = lowered;
         }
@@ -121,12 +130,16 @@ struct Shared<'a> {
     module: Module,
     /// Indexed by HIR heap type. `None` until it is used.
     heap_types: Vec<Option<HeapTypeId>>,
-    /// Indexed by HIR global.
-    globals: Vec<GlobalId>,
+    /// Indexed by HIR global. `None` until it is used.
+    globals: Vec<Option<GlobalId>>,
     /// Indexed by HIR function.
     functions: Vec<FunctionId>,
     runtime: HashMap<&'static str, FunctionId>,
     data: HashMap<Vec<u8>, DataId>,
+    effects: Effects,
+    /// The variable for an exception that has been thrown and not handled yet. Created on
+    /// first use.
+    exception: Option<GlobalId>,
 }
 
 impl Shared<'_> {
@@ -136,6 +149,31 @@ impl Shared<'_> {
         *self.runtime.entry(function.symbol).or_insert_with(|| {
             module.add_function(neon_nir::Function::runtime(function.symbol, signature))
         })
+    }
+
+    fn global(&mut self, index: GlobalIndex) -> GlobalId {
+        if let Some(id) = self.globals[index.0] {
+            return id;
+        }
+        let source = &self.program.globals[index.0];
+        let initial = self.constant(source.initial);
+        let id = self.module.add_global(&*source.name, initial);
+        *self.globals[index.0].insert(id)
+    }
+
+    /// Returns the variable for the current exception and its HIR type.
+    fn exception(&mut self) -> Option<(GlobalId, Type)> {
+        let heap_type = self.program.exception_type?;
+        let global = match self.exception {
+            Some(global) => global,
+            None => {
+                let initial = self.constant(Constant::NullRef(heap_type));
+                *self
+                    .exception
+                    .insert(self.module.add_global("<exception>", initial))
+            }
+        };
+        Some((global, Type::Ref(heap_type)))
     }
 
     /// Translates a type, whose heap type the module may not have yet.
@@ -234,28 +272,51 @@ struct LoopTargets {
     continue_to: Option<Join>,
 }
 
+/// How a traced function records its calls.
+#[derive(Clone, Copy)]
+struct Frame {
+    frames: ValueId,
+    /// The position of this function's element, as an `i32` and an `i64`.
+    depth: ValueId,
+    index: ValueId,
+}
+
 struct FunctionLowering<'a, 's> {
     shared: &'s mut Shared<'a>,
     source: &'a Function,
+    index: FunctionIndex,
     function: neon_nir::Function,
     /// The block being filled, or `None` where control cannot reach.
     block: Option<BlockId>,
     values: Values,
     loops: Vec<LoopTargets>,
+    /// The handlers around the current statement.
+    handlers: Vec<Join>,
+    /// The block that returns because of an exception, once there is one.
+    propagate: Option<BlockId>,
+    frame: Option<Frame>,
     location: Option<SourceLocation>,
+    /// The line of the last expression that had a location.
+    line: u32,
 }
 
 impl<'a, 's> FunctionLowering<'a, 's> {
-    fn new(shared: &'s mut Shared<'a>, source: &'a Function, id: FunctionId) -> Self {
+    fn new(shared: &'s mut Shared<'a>, source: &'a Function, index: FunctionIndex) -> Self {
+        let id = shared.functions[index.0];
         let function = shared.module.functions()[id.as_u32() as usize].clone();
         Self {
             shared,
             source,
+            index,
             function,
             block: None,
             values: vec![None; source.locals.len()],
             loops: Vec::new(),
+            handlers: Vec::new(),
+            propagate: None,
+            frame: None,
             location: None,
+            line: 0,
         }
     }
 
@@ -266,14 +327,157 @@ impl<'a, 's> FunctionLowering<'a, 's> {
             self.values[index] = Some(parameter);
         }
         self.block = Some(self.function.add_block("entry"));
+        self.enter_frame();
         self.statements(&self.source.body)?;
         if self.block.is_some() {
             if self.source.result.is_some() {
                 return Err(LowerError::MissingReturn(self.source.name.clone()));
             }
-            self.terminate(TerminatorKind::Return(None));
+            self.leave(None);
         }
         Ok(self.function)
+    }
+
+    /// Reserves an element of the call stack if a call from here can lead to code that reads
+    /// it.
+    fn enter_frame(&mut self) {
+        let Some(stack) = self.shared.program.call_stack else {
+            return;
+        };
+        let mut is_needed = false;
+        let reads_stack = &self.shared.effects.reads_stack;
+        walk(&self.source.body, false, &mut |node, _| {
+            is_needed |= matches!(node, Node::Expression(Expression {
+                kind: ExpressionKind::Call(callee, _), ..
+            }) if reads_stack[callee.0]);
+        });
+        if !self.source.is_traced || !is_needed {
+            return;
+        }
+        let [frames, depth] = [stack.frames, stack.depth].map(|global| {
+            let ty = self.shared.program.globals[global.0].initial.ty();
+            let global = self.shared.global(global);
+            self.push(InstructionKind::GetGlobal(global), ty)
+        });
+        let index = InstructionKind::Convert {
+            op: ConvertOp::SExt,
+            ty: Type::I64,
+            operand: depth,
+        };
+        let index = self.push(index, Type::I64);
+        let one = self.constant(Constant::I32(1));
+        let next = InstructionKind::Binary {
+            op: BinaryOp::Add,
+            lhs: depth,
+            rhs: one,
+        };
+        let value = self.push(next, Type::I32);
+        let global = self.shared.global(stack.depth);
+        self.push_instruction(InstructionKind::SetGlobal { global, value }, None);
+        self.frame = Some(Frame {
+            frames,
+            depth,
+            index,
+        });
+    }
+
+    /// Returns from the function.
+    fn leave(&mut self, value: Option<ValueId>) {
+        if let (Some(frame), Some(stack)) = (self.frame, self.shared.program.call_stack) {
+            let global = self.shared.global(stack.depth);
+            let value = frame.depth;
+            self.push_instruction(InstructionKind::SetGlobal { global, value }, None);
+        }
+        self.terminate(TerminatorKind::Return(value));
+    }
+
+    // Exceptions
+
+    /// Returns the variable for the current exception and its type.
+    fn exception(&mut self) -> Result<(GlobalId, Type), LowerError> {
+        self.shared
+            .exception()
+            .ok_or_else(|| LowerError::MissingExceptionType(self.source.name.clone()))
+    }
+
+    /// Returns where to continue after an exception: at the innermost handler, or in a block
+    /// that returns to the caller.
+    fn exception_target(&mut self) -> Result<JumpTarget, LowerError> {
+        if let Some(mut handler) = self.handlers.pop() {
+            let target = self.target(&mut handler, None);
+            self.handlers.push(handler);
+            return target;
+        }
+        let block = match self.propagate {
+            Some(block) => block,
+            None => {
+                let block = self.function.add_block("propagate");
+                let current = self.block.replace(block);
+                // The caller does not look at the value.
+                let value = self.source.result.map(|ty| self.constant(zero(ty)));
+                self.leave(value);
+                self.block = current;
+                *self.propagate.insert(block)
+            }
+        };
+        Ok(JumpTarget::new(block, []))
+    }
+
+    /// Continues after a call only if it did not end with an exception.
+    fn check_exception(&mut self) -> Result<(), LowerError> {
+        if self.block.is_none() {
+            return Ok(());
+        }
+        let (global, ty) = self.exception()?;
+        let exception = self.push(InstructionKind::GetGlobal(global), ty);
+        let null = self.constant(zero(ty));
+        let is_thrown = InstructionKind::ICmp {
+            predicate: IntPredicate::Ne,
+            lhs: exception,
+            rhs: null,
+        };
+        let condition = self.push(is_thrown, Type::Bool);
+        let then_target = self.exception_target()?;
+        let next = self.function.add_block("next");
+        self.terminate(TerminatorKind::Branch {
+            condition,
+            then_target,
+            else_target: JumpTarget::new(next, []),
+        });
+        self.block = Some(next);
+        Ok(())
+    }
+
+    fn try_statement(&mut self, statement: &'a Try) -> Result<(), LowerError> {
+        let mut assigned = BTreeSet::new();
+        assigned_in(&statement.body, &mut assigned);
+        let in_body = self.alive(assigned.clone());
+        assigned_in(&statement.handler, &mut assigned);
+        let changed = self.alive(assigned);
+        let mut end = self.join("end", None, &changed);
+
+        let handler = self.join("catch", None, &in_body);
+        self.handlers.push(handler);
+        let result = self.statements(&statement.body);
+        let handler = self.handlers.pop();
+        result?;
+        self.jump(&mut end, None)?;
+
+        if let Some(handler) = handler {
+            self.enter(&handler);
+        }
+        // Nothing may have been able to throw.
+        if self.block.is_some() {
+            let (global, ty) = self.exception()?;
+            let exception = self.push(InstructionKind::GetGlobal(global), ty);
+            let value = self.constant(zero(ty));
+            self.push_instruction(InstructionKind::SetGlobal { global, value }, None);
+            self.values[statement.exception.0] = Some(exception);
+            self.statements(&statement.handler)?;
+            self.jump(&mut end, None)?;
+        }
+        self.enter(&end);
+        Ok(())
     }
 
     // Emission. Nothing is emitted where control cannot reach.
@@ -481,8 +685,18 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                     Some(value) => Some(self.value(value)?),
                     None => None,
                 };
-                self.terminate(TerminatorKind::Return(value));
+                self.leave(value);
             }
+            Statement::Throw(value) => {
+                let value = self.value(value)?;
+                let (global, _) = self.exception()?;
+                self.push_instruction(InstructionKind::SetGlobal { global, value }, None);
+                if self.block.is_some() {
+                    let target = self.exception_target()?;
+                    self.terminate(TerminatorKind::Jump(target));
+                }
+            }
+            Statement::Try(statement) => self.try_statement(statement)?,
         }
         Ok(())
     }
@@ -631,6 +845,7 @@ impl<'a, 's> FunctionLowering<'a, 's> {
     fn expression(&mut self, expression: &'a Expression) -> Result<Option<ValueId>, LowerError> {
         let outer = self.location;
         self.location = expression.location.or(outer);
+        self.line = expression.location.map_or(self.line, |at| at.line);
         let result = self.expression_kind(expression);
         self.location = outer;
         result
@@ -656,16 +871,16 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                 return Ok(Some(previous));
             }
             ExpressionKind::Global(global) => {
-                InstructionKind::GetGlobal(self.shared.globals[global.0])
+                InstructionKind::GetGlobal(self.shared.global(*global))
             }
             ExpressionKind::AssignGlobal(global, value) => {
-                let global = self.shared.globals[global.0];
+                let global = self.shared.global(*global);
                 let value = self.value(value)?;
                 self.push_instruction(InstructionKind::SetGlobal { global, value }, None);
                 return Ok(Some(value));
             }
             ExpressionKind::ExchangeGlobal(global, value) => {
-                let global = self.shared.globals[global.0];
+                let global = self.shared.global(*global);
                 let ty = expression.ty.unwrap_or(Type::I32);
                 let previous = self.push(InstructionKind::GetGlobal(global), ty);
                 let value = self.value(value)?;
@@ -772,7 +987,17 @@ impl<'a, 's> FunctionLowering<'a, 's> {
             ExpressionKind::Call(function, arguments) => {
                 let callee = self.shared.functions[function.0];
                 let arguments = self.arguments(arguments)?;
-                InstructionKind::Call { callee, arguments }
+                self.record_call(*function);
+                let kind = InstructionKind::Call { callee, arguments };
+                let result = expression.ty.map(|ty| {
+                    let ty = self.shared.ty(ty);
+                    self.function.add_value(ty)
+                });
+                self.push_instruction(kind, result);
+                if self.shared.effects.throws[function.0] {
+                    self.check_exception()?;
+                }
+                return Ok(result);
             }
             ExpressionKind::Binary(op, lhs, rhs) => {
                 let lhs = self.value(lhs)?;
@@ -783,11 +1008,11 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                 op,
                 lhs,
                 rhs: divisor,
-                message,
+                on_zero,
             } => {
                 let lhs = self.value(lhs)?;
                 let rhs = self.value(divisor)?;
-                self.check_divisor(divisor, rhs, message);
+                self.check_divisor(divisor, rhs, on_zero)?;
                 InstructionKind::Binary { op: *op, lhs, rhs }
             }
             ExpressionKind::FloatNegate(operand) => InstructionKind::FNeg(self.value(operand)?),
@@ -852,10 +1077,36 @@ impl<'a, 's> FunctionLowering<'a, 's> {
             .ok_or_else(|| LowerError::MissingValue(self.source.name.clone()))
     }
 
-    /// Ends the program with a message if `value` is zero.
-    fn check_divisor(&mut self, divisor: &Expression, value: ValueId, message: &str) {
+    /// Writes the line of a call to the call stack.
+    fn record_call(&mut self, callee: FunctionIndex) {
+        let Some(frame) = self.frame else {
+            return;
+        };
+        if !self.shared.effects.reads_stack[callee.0] {
+            return;
+        }
+        let line = self.location.map_or(self.line, |location| location.line);
+        let function = i64::try_from(self.index.0).unwrap_or(0);
+        let value = self.constant(Constant::I64(function << 32 | i64::from(line)));
+        let kind = InstructionKind::ArraySet {
+            array: frame.frames,
+            index: frame.index,
+            value,
+        };
+        self.push_instruction(kind, None);
+    }
+
+    /// Runs `on_zero` if `value` is zero.
+    fn check_divisor(
+        &mut self,
+        divisor: &Expression,
+        value: ValueId,
+        on_zero: &'a [Statement],
+    ) -> Result<(), LowerError> {
         let zero = match divisor.kind {
-            ExpressionKind::Constant(constant) if constant != zero(constant.ty()) => return,
+            ExpressionKind::Constant(constant) if constant != zero(constant.ty()) => {
+                return Ok(());
+            }
             _ => self.constant(zero(divisor.ty.unwrap_or(Type::I32))),
         };
         let is_zero = InstructionKind::ICmp {
@@ -866,54 +1117,39 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         let is_zero = self.push(is_zero, Type::Bool);
         let [fail, next] = self.branch(is_zero, ["fail", "next"]);
         self.block = Some(fail);
-        let text = self.data(message.as_bytes());
-        let length = self.constant(Constant::I64(
-            i64::try_from(message.len()).unwrap_or(i64::MAX),
-        ));
-        let signature = Signature::new([Type::Ptr, Type::I64], None);
-        let callee = self.shared.runtime(&runtime::FAIL, signature);
-        let arguments = vec![text, length];
-        self.push_instruction(InstructionKind::RuntimeCall { callee, arguments }, None);
+        self.statements(on_zero)?;
         self.terminate(TerminatorKind::Unreachable);
         self.block = Some(next);
+        Ok(())
     }
 }
 
 /// Collects the variables that statements assign.
 fn assigned_in(statements: &[Statement], assigned: &mut BTreeSet<LocalId>) {
-    for statement in statements {
-        match statement {
-            Statement::Declare(local, value) => {
-                assigned.insert(*local);
-                if let Some(value) = value {
-                    assigned_in_expression(value, assigned);
-                }
-            }
-            Statement::Expression(expression) | Statement::Return(Some(expression)) => {
-                assigned_in_expression(expression, assigned);
-            }
-            Statement::Block(statements) => assigned_in(statements, assigned),
-            Statement::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                assigned_in_expression(condition, assigned);
-                assigned_in(then_body, assigned);
-                assigned_in(else_body, assigned);
-            }
-            Statement::Loop(statement) => assigned_in_loop(statement, assigned),
-            Statement::Switch(statement) => {
-                assigned_in_expression(&statement.value, assigned);
-                for case in &statement.cases {
-                    assigned_in(&case.body, assigned);
-                }
-            }
-            Statement::Break(_)
-            | Statement::Continue(_)
-            | Statement::Unreachable
-            | Statement::Return(None) => {}
+    walk(statements, false, &mut |node, _| {
+        assigned_by(node, assigned)
+    });
+}
+
+fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<LocalId>) {
+    walk_expression(expression, false, &mut |node, _| {
+        assigned_by(node, assigned);
+    });
+}
+
+fn assigned_by(node: &Node<'_>, assigned: &mut BTreeSet<LocalId>) {
+    match node {
+        Node::Declare(local) => {
+            assigned.insert(*local);
         }
+        Node::Expression(expression) => {
+            if let ExpressionKind::Assign(local, _) | ExpressionKind::Exchange(local, _) =
+                &expression.kind
+            {
+                assigned.insert(*local);
+            }
+        }
+        Node::Throw => {}
     }
 }
 
@@ -923,59 +1159,4 @@ fn assigned_in_loop(statement: &Loop, assigned: &mut BTreeSet<LocalId>) {
     }
     assigned_in(&statement.body, assigned);
     assigned_in(&statement.update, assigned);
-}
-
-fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<LocalId>) {
-    match &expression.kind {
-        ExpressionKind::Constant(_)
-        | ExpressionKind::NewObject(_)
-        | ExpressionKind::TypeIndex(_)
-        | ExpressionKind::DataArray(..)
-        | ExpressionKind::Data(_)
-        | ExpressionKind::Local(_)
-        | ExpressionKind::Global(_) => {}
-        ExpressionKind::AssignGlobal(_, value) | ExpressionKind::ExchangeGlobal(_, value) => {
-            assigned_in_expression(value, assigned);
-        }
-        ExpressionKind::Sequence(statements, value) => {
-            assigned_in(statements, assigned);
-            assigned_in_expression(value, assigned);
-        }
-        ExpressionKind::Assign(local, value) | ExpressionKind::Exchange(local, value) => {
-            assigned.insert(*local);
-            assigned_in_expression(value, assigned);
-        }
-        ExpressionKind::Binary(_, lhs, rhs)
-        | ExpressionKind::CheckedDivide { lhs, rhs, .. }
-        | ExpressionKind::CompareInt(_, lhs, rhs)
-        | ExpressionKind::CompareFloat(_, lhs, rhs)
-        | ExpressionKind::ArrayGet(lhs, rhs)
-        | ExpressionKind::SetField(lhs, _, rhs)
-        | ExpressionKind::And(lhs, rhs)
-        | ExpressionKind::Or(lhs, rhs) => {
-            assigned_in_expression(lhs, assigned);
-            assigned_in_expression(rhs, assigned);
-        }
-        ExpressionKind::FloatNegate(operand)
-        | ExpressionKind::Convert(_, operand)
-        | ExpressionKind::NewArray(_, operand)
-        | ExpressionKind::GetField(operand, _)
-        | ExpressionKind::TypeOf(operand)
-        | ExpressionKind::InstanceOf(_, operand)
-        | ExpressionKind::Cast(operand)
-        | ExpressionKind::ArrayLength(operand) => {
-            assigned_in_expression(operand, assigned);
-        }
-        ExpressionKind::Conditional(condition, then_value, else_value)
-        | ExpressionKind::ArraySet(condition, then_value, else_value) => {
-            for operand in [condition, then_value, else_value] {
-                assigned_in_expression(operand, assigned);
-            }
-        }
-        ExpressionKind::Call(_, arguments) | ExpressionKind::RuntimeCall(_, arguments) => {
-            for argument in arguments {
-                assigned_in_expression(argument, assigned);
-            }
-        }
-    }
 }

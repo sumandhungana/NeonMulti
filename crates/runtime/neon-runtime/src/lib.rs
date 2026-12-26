@@ -59,10 +59,15 @@ fn finish_character() {
 
 /// Ends the program with an error message.
 pub(crate) fn fail(message: &str) -> ! {
+    print_error(&format!("{message}{LINE_SEPARATOR}"));
+    exit(1)
+}
+
+/// Prints text to standard error, after everything printed so far.
+pub(crate) fn print_error(text: &str) {
     finish_character();
     let _ = flush_stdout();
-    let _ = write_stderr(format!("{message}{LINE_SEPARATOR}").as_bytes());
-    exit(1)
+    let _ = write_stderr(text.as_bytes());
 }
 
 /// Views memory described by compiled code.
@@ -172,8 +177,12 @@ mod tests {
         let _: [extern "C" fn(f64, f64) -> f64; 2] = [math::neon_math_atan2, java::neon_java_pow];
 
         let _: extern "C" fn(i64, i64, i64) -> Reference = array::neon_allocate_array;
-        let _: [unsafe extern "C" fn(Reference); 2] =
-            [java::neon_java_print_string, java::neon_java_fail];
+        let _: [unsafe extern "C" fn(Reference); 3] = [
+            java::neon_java_print_string,
+            java::neon_java_fail,
+            java::neon_java_print_error,
+        ];
+        let _: extern "C" fn() -> Reference = java::neon_java_line_separator;
         let _: extern "C" fn(i32) -> Reference = java::neon_java_arguments;
         let _: extern "C" fn(i32, i32) = java::neon_java_start;
         let _: extern "C" fn(Reference) -> i32 = java::neon_java_identity;
@@ -230,6 +239,8 @@ mod tests {
                 ("neon_java_pow", &[F64, F64], Some(F64)),
                 ("neon_java_print_string", &[Ref], None),
                 ("neon_java_fail", &[Ref], None),
+                ("neon_java_print_error", &[Ref], None),
+                ("neon_java_line_separator", &[], Some(Ref)),
                 ("neon_java_start", &[I32, I32], None),
                 ("neon_java_identity", &[Ref], Some(I32)),
                 ("neon_java_arguments", &[I32], Some(Ref)),

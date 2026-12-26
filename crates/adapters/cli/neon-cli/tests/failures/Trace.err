@@ -1,0 +1,25 @@
+java.lang.RuntimeException: printed
+	at some.where.Trace.main(Trace.java:31)
+java.lang.ArrayIndexOutOfBoundsException: Index 1 out of bounds for length 1
+	at some.where.Trace.f(Trace.java:12)
+	at some.where.Trace.<init>(Trace.java:17)
+	at some.where.Trace.main(Trace.java:32)
+java.lang.IllegalStateException: A
+	at some.where.Trace$E$1.run(Trace.java:26)
+	at some.where.Trace.main(Trace.java:33)
+some.where.Trace$Own: own
+	at some.where.Trace.main(Trace.java:34)
+java.lang.Error: a
+	at some.where.Trace.main(Trace.java:35)
+Caused by: java.lang.Error: b
+	... 1 more
+Caused by: [CIRCULAR REFERENCE: java.lang.Error: a]
+Exception in thread "main" some.where.Trace$Own: wrapped
+	at some.where.Trace.g(Trace.java:22)
+	at some.where.Trace.main(Trace.java:38)
+Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 1 out of bounds for length 1
+	at some.where.Trace.f(Trace.java:12)
+	at some.where.Trace.f(Trace.java:14)
+	at some.where.Trace.f(Trace.java:14)
+	at some.where.Trace.g(Trace.java:20)
+	... 1 more

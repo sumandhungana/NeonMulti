@@ -1,9 +1,9 @@
 //! Parses tokens into the syntax tree.
 
 use crate::ast::{
-    BaseType, BinaryOp, Binding, Case, Class, ClassForm, Constructor, Expression, ExpressionKind,
-    Field, File, ForEach, Literal, Loop, Method, Parameter, Record, Statement, StatementKind,
-    StaticBlock, Switch, TypeName, UnaryOp, Variable,
+    BaseType, BinaryOp, Binding, Case, Catch, Class, ClassForm, Constructor, Expression,
+    ExpressionKind, Field, File, ForEach, Literal, Loop, Method, Parameter, Record, Statement,
+    StatementKind, StaticBlock, Switch, Try, TypeName, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
 use crate::lexer::{self, Token, TokenKind};
@@ -413,6 +413,7 @@ impl Parser {
             position,
             is_private: false,
             parameters: components.clone(),
+            throws: Vec::new(),
             body: component_assignments(position, &components)?,
         };
         Ok(Record {
@@ -571,6 +572,7 @@ impl Parser {
                         position,
                         is_private: modifiers.is_private,
                         parameters,
+                        throws: Vec::new(),
                         body,
                     });
                 }
@@ -588,11 +590,12 @@ impl Parser {
                 }
                 self.bump();
                 self.bump();
-                let parameters = self.parameters()?;
+                let (parameters, throws) = self.parameters()?;
                 class.constructors.push(Constructor {
                     position,
                     is_private: modifiers.is_private || class.is_enum(),
                     parameters,
+                    throws,
                     body: self.block()?,
                 });
                 return Ok(());
@@ -619,7 +622,7 @@ impl Parser {
             }
             return self.fields(&modifiers, &ty, position, name, &mut class.fields);
         }
-        let parameters = self.parameters()?;
+        let (parameters, throws) = self.parameters()?;
         if class.is_interface {
             modifiers.is_public = !modifiers.is_private;
             let has_body = modifiers.is_default || modifiers.is_static || modifiers.is_private;
@@ -647,22 +650,23 @@ impl Parser {
             override_position: modifiers.override_position,
             parameters,
             result,
+            throws,
             body,
         });
         Ok(())
     }
 
     /// Reads parameters and a `throws` clause after the opening parenthesis.
-    fn parameters(&mut self) -> Result<Vec<Parameter>> {
+    fn parameters(&mut self) -> Result<(Vec<Parameter>, Vec<TypeName>)> {
         let parameters = self.parameter_list()?;
-        // Without `try`, declaring exceptions has no effect.
+        let mut throws = Vec::new();
         if self.eat_keyword("throws") {
-            self.qualified_name()?;
+            throws.push(self.base_type()?);
             while self.eat(",") {
-                self.qualified_name()?;
+                throws.push(self.base_type()?);
             }
         }
-        Ok(parameters)
+        Ok((parameters, throws))
     }
 
     /// Reads parameters after the opening parenthesis.
@@ -1105,13 +1109,16 @@ impl Parser {
                     arguments,
                 });
             }
-            TokenKind::Keyword(word @ ("try" | "throw" | "synchronized" | "assert")) => {
+            TokenKind::Keyword(word @ ("synchronized" | "assert")) => {
                 return position.unsupported(format!("`{word}`"));
             }
             _ => {}
         }
         if let Some(statement) = self.loop_statement(Vec::new())? {
             return Ok(statement);
+        }
+        if self.eat_keyword("try") {
+            return self.try_statement();
         }
         if self.eat_keyword("switch") {
             return self.switch(false).map(StatementKind::Switch);
@@ -1134,6 +1141,8 @@ impl Parser {
             StatementKind::Break(self.optional_label()?)
         } else if self.eat_keyword("continue") {
             StatementKind::Continue(self.optional_label()?)
+        } else if self.eat_keyword("throw") {
+            StatementKind::Throw(self.expression()?)
         } else if self.eat_keyword("return") {
             StatementKind::Return(if self.is_symbol(";") {
                 None
@@ -1145,6 +1154,47 @@ impl Parser {
         };
         self.expect(";")?;
         Ok(statement)
+    }
+
+    /// Parses the rest of a `try` statement after the keyword.
+    fn try_statement(&mut self) -> Result<StatementKind> {
+        let position = self.position();
+        if self.is_symbol("(") {
+            return position.unsupported("`try` with resources");
+        }
+        let body = self.block()?;
+        let mut catches = Vec::new();
+        while self.eat_keyword("catch") {
+            self.expect("(")?;
+            let is_final = self.eat_keyword("final");
+            let mut types = vec![self.base_type()?];
+            while self.eat("|") {
+                types.push(self.base_type()?);
+            }
+            let position = self.position();
+            let name = self.identifier()?;
+            self.expect(")")?;
+            catches.push(Catch {
+                types,
+                is_final,
+                name,
+                position,
+                body: self.block()?,
+            });
+        }
+        let finally = if self.eat_keyword("finally") {
+            Some(self.block()?)
+        } else {
+            None
+        };
+        if catches.is_empty() && finally.is_none() {
+            return self.expected("`catch` or `finally`");
+        }
+        Ok(StatementKind::Try(Box::new(Try {
+            body,
+            catches,
+            finally,
+        })))
     }
 
     fn optional_label(&mut self) -> Result<Option<String>> {

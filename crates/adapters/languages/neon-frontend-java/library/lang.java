@@ -31,8 +31,8 @@ abstract class Enum {
 
     // Ends `valueOf` for a name that no constant has.
     static void $missing(String name, String type) {
-        if (name == null) $Throw.exception("NullPointerException: Name is null");
-        $Throw.exception("IllegalArgumentException: No enum constant " + type + "." + name);
+        if (name == null) throw new NullPointerException("Name is null");
+        throw new IllegalArgumentException("No enum constant " + type + "." + name);
     }
 }
 
@@ -248,10 +248,10 @@ class Double {
     static String toString(double a) { return "" + a; }
     static double parseDouble(String text) {
         if (text.trim().isEmpty()) {
-            $Throw.exception("NumberFormatException: empty String");
+            throw new NumberFormatException("empty String");
         }
         if ($Text.is_number(text) == 0) {
-            $Throw.exception("NumberFormatException: For input string: \"" + text.trim() + "\"");
+            throw new NumberFormatException("For input string: \"" + text.trim() + "\"");
         }
         return $Text.parse_f64(text);
     }
@@ -277,32 +277,341 @@ class String {
     }
 }
 
-// Exceptions end the program, since they cannot be caught yet.
+// What the checks that the compiler adds do when they fail.
 class $Throw {
+    // Ends the program because nothing caught an exception.
     static native void fail(String message);
-    static void exception(String description) { fail("java.lang." + description); }
+    static void uncaught(Throwable exception) { fail($Trace.text(exception)); }
 
-    static void nullPointer() { exception("NullPointerException"); }
+    static void nullPointer() { throw new NullPointerException(); }
+    static void divisionByZero() { throw new ArithmeticException("/ by zero"); }
     static void arrayIndex(int index, int length) {
-        exception("ArrayIndexOutOfBoundsException: Index " + index + " out of bounds for length "
+        throw new ArrayIndexOutOfBoundsException("Index " + index + " out of bounds for length "
                 + length);
     }
     static void stringIndex(int index, int length) {
-        exception("StringIndexOutOfBoundsException: Index " + index + " out of bounds for length "
+        throw new StringIndexOutOfBoundsException("Index " + index + " out of bounds for length "
                 + length);
     }
     static void range(int begin, int end, int length) {
-        exception("StringIndexOutOfBoundsException: Range [" + begin + ", " + end
+        throw new StringIndexOutOfBoundsException("Range [" + begin + ", " + end
                 + ") out of bounds for length " + length);
     }
-    static void negativeSize(int size) { exception("NegativeArraySizeException: " + size); }
+    static void negativeSize(int size) { throw new NegativeArraySizeException("" + size); }
     static void classCast(Object object, String name) {
-        exception("ClassCastException: class " + $Type.type_name(object) + " cannot be cast to class "
-                + name);
+        throw new ClassCastException("class " + $Type.type_name(object)
+                + " cannot be cast to class " + name);
     }
     static void number(String text) {
-        exception("NumberFormatException: For input string: \"" + text + "\"");
+        throw new NumberFormatException("For input string: \"" + text + "\"");
     }
+
+    // What the first use of a class throws because of an exception in its initialization, and
+    // what later uses throw.
+    static Throwable initialization(Throwable exception) {
+        if (exception instanceof Error) return exception;
+        // The initialization itself is not part of the calls that lead here.
+        $Trace.depth--;
+        exception = new ExceptionInInitializerError(exception);
+        $Trace.depth++;
+        return exception;
+    }
+    static void uninitialized(String name) {
+        $Trace.depth--;
+        Error error = new NoClassDefFoundError("Could not initialize class " + name);
+        $Trace.depth++;
+        throw error;
+    }
+}
+
+// Describes the calls that lead to an exception. The compiler creates the array, and code
+// to keep track of calls from methods of the program. In an element, the upper half is the
+// number of the calling method, and the lower half the line.
+class $Trace {
+    static long[] frames;
+    static int depth;
+
+    // Copies the innermost calls, starting with the last one.
+    static long[] capture() {
+        long[] trace = new long[Math.min(depth, 1024)];
+        for (int i = 0; i < trace.length; i++) trace[i] = frames[depth - 1 - i];
+        return trace;
+    }
+    // The name of a method, after `!` for constructors of exceptions. The name of the source
+    // file for -1.
+    static native String describe(int method);
+    static native void print_error(String text);
+    static native String line_separator();
+
+    // How many calls belong to the creation of the exception itself.
+    static int hidden(long[] trace) {
+        int count = 0;
+        while (count < trace.length && describe((int) (trace[count] >>> 32)).startsWith("!")) count++;
+        return count;
+    }
+
+    static String text(Throwable exception) {
+        StringBuilder text = new StringBuilder(exception.toString());
+        String line = line_separator() + "\t";
+        String file = describe(-1);
+        long[] outer = new long[0];
+        int count = 0;
+        for (Throwable current = exception; ; count++) {
+            long[] trace = current.$trace;
+            int start = hidden(trace), end = trace.length, other = outer.length;
+            while (end > start && other > hidden(outer) && trace[end - 1] == outer[other - 1]) {
+                end--;
+                other--;
+            }
+            for (int i = start; i < end; i++) {
+                String method = describe((int) (trace[i] >>> 32));
+                if (method.startsWith("!")) method = method.substring(1);
+                text.append(line).append("at ").append(method).append('(').append(file).append(':');
+                text.append((int) trace[i]).append(')');
+            }
+            if (end < trace.length) {
+                text.append(line).append("... ").append(trace.length - end).append(" more");
+            }
+            outer = trace;
+            current = current.getCause();
+            if (current == null) return text.toString();
+            text.append(line_separator()).append("Caused by: ");
+            Throwable earlier = exception;
+            for (int i = 0; i <= count; i++) {
+                if (earlier == current) {
+                    return text.append("[CIRCULAR REFERENCE: ").append(current).append(']').toString();
+                }
+                earlier = earlier.getCause();
+            }
+            text.append(current);
+        }
+    }
+}
+
+class Throwable {
+    private String message;
+    // The exception itself until it is known whether there is a cause.
+    private Throwable cause = this;
+    final long[] $trace = $Trace.capture();
+
+    public Throwable() { }
+    public Throwable(String message) { this.message = message; }
+    public Throwable(String message, Throwable cause) {
+        this.message = message;
+        this.cause = cause;
+    }
+    public Throwable(Throwable cause) {
+        this.message = cause == null ? null : cause.toString();
+        this.cause = cause;
+    }
+
+    public String getMessage() { return message; }
+    public String getLocalizedMessage() { return getMessage(); }
+    public Throwable getCause() { return cause == this ? null : cause; }
+    public Throwable initCause(Throwable cause) {
+        if (this.cause != this) {
+            throw new IllegalStateException("Can't overwrite cause with "
+                    + Objects.toString(cause, "a null"), this);
+        }
+        if (cause == this) throw new IllegalArgumentException("Self-causation not permitted", this);
+        this.cause = cause;
+        return this;
+    }
+    public String toString() {
+        String text = getLocalizedMessage(), name = $Type.type_name(this);
+        return text != null ? name + ": " + text : name;
+    }
+    public void printStackTrace() { $Trace.print_error($Trace.text(this) + $Trace.line_separator()); }
+}
+
+class Exception extends Throwable {
+    public Exception() { }
+    public Exception(String message) { super(message); }
+    public Exception(String message, Throwable cause) { super(message, cause); }
+    public Exception(Throwable cause) { super(cause); }
+}
+
+class RuntimeException extends Exception {
+    public RuntimeException() { }
+    public RuntimeException(String message) { super(message); }
+    public RuntimeException(String message, Throwable cause) { super(message, cause); }
+    public RuntimeException(Throwable cause) { super(cause); }
+}
+
+class Error extends Throwable {
+    public Error() { }
+    public Error(String message) { super(message); }
+    public Error(String message, Throwable cause) { super(message, cause); }
+    public Error(Throwable cause) { super(cause); }
+}
+
+class IllegalArgumentException extends RuntimeException {
+    public IllegalArgumentException() { }
+    public IllegalArgumentException(String message) { super(message); }
+    public IllegalArgumentException(String message, Throwable cause) { super(message, cause); }
+    public IllegalArgumentException(Throwable cause) { super(cause); }
+}
+
+class IllegalStateException extends RuntimeException {
+    public IllegalStateException() { }
+    public IllegalStateException(String message) { super(message); }
+    public IllegalStateException(String message, Throwable cause) { super(message, cause); }
+    public IllegalStateException(Throwable cause) { super(cause); }
+}
+
+class UnsupportedOperationException extends RuntimeException {
+    public UnsupportedOperationException() { }
+    public UnsupportedOperationException(String message) { super(message); }
+    public UnsupportedOperationException(String message, Throwable cause) { super(message, cause); }
+    public UnsupportedOperationException(Throwable cause) { super(cause); }
+}
+
+class NumberFormatException extends IllegalArgumentException {
+    public NumberFormatException() { }
+    public NumberFormatException(String message) { super(message); }
+}
+
+class ArithmeticException extends RuntimeException {
+    public ArithmeticException() { }
+    public ArithmeticException(String message) { super(message); }
+}
+
+class NullPointerException extends RuntimeException {
+    public NullPointerException() { }
+    public NullPointerException(String message) { super(message); }
+}
+
+class ClassCastException extends RuntimeException {
+    public ClassCastException() { }
+    public ClassCastException(String message) { super(message); }
+}
+
+class NegativeArraySizeException extends RuntimeException {
+    public NegativeArraySizeException() { }
+    public NegativeArraySizeException(String message) { super(message); }
+}
+
+class ArrayStoreException extends RuntimeException {
+    public ArrayStoreException() { }
+    public ArrayStoreException(String message) { super(message); }
+}
+
+class IndexOutOfBoundsException extends RuntimeException {
+    public IndexOutOfBoundsException() { }
+    public IndexOutOfBoundsException(String message) { super(message); }
+    public IndexOutOfBoundsException(int index) { super("Index out of range: " + index); }
+    public IndexOutOfBoundsException(long index) { super("Index out of range: " + index); }
+}
+
+class ArrayIndexOutOfBoundsException extends IndexOutOfBoundsException {
+    public ArrayIndexOutOfBoundsException() { }
+    public ArrayIndexOutOfBoundsException(String message) { super(message); }
+    public ArrayIndexOutOfBoundsException(int index) { super("Array index out of range: " + index); }
+}
+
+class StringIndexOutOfBoundsException extends IndexOutOfBoundsException {
+    public StringIndexOutOfBoundsException() { }
+    public StringIndexOutOfBoundsException(String message) { super(message); }
+    public StringIndexOutOfBoundsException(int index) { super("String index out of range: " + index); }
+}
+
+class CloneNotSupportedException extends Exception {
+    public CloneNotSupportedException() { }
+    public CloneNotSupportedException(String message) { super(message); }
+}
+
+class InterruptedException extends Exception {
+    public InterruptedException() { }
+    public InterruptedException(String message) { super(message); }
+}
+
+class LinkageError extends Error {
+    public LinkageError() { }
+    public LinkageError(String message) { super(message); }
+    public LinkageError(String message, Throwable cause) { super(message, cause); }
+}
+
+class ExceptionInInitializerError extends LinkageError {
+    public ExceptionInInitializerError() { }
+    public ExceptionInInitializerError(Throwable cause) { super(null, cause); }
+    public ExceptionInInitializerError(String message) { super(message); }
+}
+
+class NoClassDefFoundError extends LinkageError {
+    public NoClassDefFoundError() { }
+    public NoClassDefFoundError(String message) { super(message); }
+}
+
+abstract class VirtualMachineError extends Error {
+    public VirtualMachineError() { }
+    public VirtualMachineError(String message) { super(message); }
+    public VirtualMachineError(String message, Throwable cause) { super(message, cause); }
+    public VirtualMachineError(Throwable cause) { super(cause); }
+}
+
+class OutOfMemoryError extends VirtualMachineError {
+    public OutOfMemoryError() { }
+    public OutOfMemoryError(String message) { super(message); }
+}
+
+class StackOverflowError extends VirtualMachineError {
+    public StackOverflowError() { }
+    public StackOverflowError(String message) { super(message); }
+}
+
+class AssertionError extends Error {
+    public AssertionError() { }
+    public AssertionError(String message, Throwable cause) { super(message, cause); }
+    public AssertionError(boolean detail) { super("" + detail); }
+    public AssertionError(char detail) { super("" + detail); }
+    public AssertionError(int detail) { super("" + detail); }
+    public AssertionError(long detail) { super("" + detail); }
+    public AssertionError(float detail) { super("" + detail); }
+    public AssertionError(double detail) { super("" + detail); }
+    public AssertionError(Object detail) {
+        super("" + detail);
+        if (detail instanceof Throwable cause) initCause(cause);
+    }
+}
+
+class NoSuchElementException extends RuntimeException {
+    public NoSuchElementException() { }
+    public NoSuchElementException(String message) { super(message); }
+    public NoSuchElementException(String message, Throwable cause) { super(message, cause); }
+    public NoSuchElementException(Throwable cause) { super(cause); }
+}
+
+class InputMismatchException extends NoSuchElementException {
+    public InputMismatchException() { }
+    public InputMismatchException(String message) { super(message); }
+}
+
+class ConcurrentModificationException extends RuntimeException {
+    public ConcurrentModificationException() { }
+    public ConcurrentModificationException(String message) { super(message); }
+    public ConcurrentModificationException(String message, Throwable cause) { super(message, cause); }
+    public ConcurrentModificationException(Throwable cause) { super(cause); }
+}
+
+class EmptyStackException extends RuntimeException {
+    public EmptyStackException() { }
+}
+
+class IOException extends Exception {
+    public IOException() { }
+    public IOException(String message) { super(message); }
+    public IOException(String message, Throwable cause) { super(message, cause); }
+    public IOException(Throwable cause) { super(cause); }
+}
+
+class FileNotFoundException extends IOException {
+    public FileNotFoundException() { }
+    public FileNotFoundException(String message) { super(message); }
+}
+
+class UncheckedIOException extends RuntimeException {
+    public UncheckedIOException(String message, IOException cause) { super(message, cause); }
+    public UncheckedIOException(IOException cause) { super(cause); }
 }
 
 // Conversions between text and numbers.
@@ -331,7 +640,7 @@ class $Text {
     }
 
     static long parse(String text) {
-        if (text == null) $Throw.exception("NumberFormatException: Cannot parse null string");
+        if (text == null) throw new NumberFormatException("Cannot parse null string");
         int length = text.length();
         boolean isNegative = length > 0 && text.charAt(0) == '-';
         int start = isNegative || length > 0 && text.charAt(0) == '+' ? 1 : 0;
@@ -509,12 +818,12 @@ class $String {
     static boolean isBlank(String text) { return strip(text).length() == 0; }
     static String repeat(String text, int count) {
         if (count < 0) {
-            $Throw.exception("IllegalArgumentException: count is negative: " + count);
+            throw new IllegalArgumentException("count is negative: " + count);
         }
         if (count == 1) return text;
         long length = (long) units(text) * count;
         if (length > Integer.MAX_VALUE) {
-            $Throw.exception("OutOfMemoryError: Required length exceeds implementation limit");
+            throw new OutOfMemoryError("Required length exceeds implementation limit");
         }
         char[] result = new char[(int) length];
         for (int i = 0; i < result.length; i++) result[i] = unit(text, i % units(text));
@@ -563,7 +872,7 @@ final class StringBuilder {
     // Makes room for more characters.
     private void reserve(int added) {
         int needed = count + added;
-        if (needed < 0) $Throw.exception("OutOfMemoryError: Required length exceeds implementation limit");
+        if (needed < 0) throw new OutOfMemoryError("Required length exceeds implementation limit");
         if (needed <= units.length) return;
         char[] larger = new char[Math.max(needed, units.length < 1 << 29 ? units.length * 2 + 2 : needed)];
         for (int i = 0; i < count; i++) larger[i] = units[i];
@@ -669,7 +978,7 @@ final class StringBuilder {
     }
     void setLength(int length) {
         if (length < 0) {
-            $Throw.exception("StringIndexOutOfBoundsException: String index out of range: " + length);
+            throw new StringIndexOutOfBoundsException("String index out of range: " + length);
         }
         if (length > count) reserve(length - count);
         for (int i = count; i < length; i++) units[i] = 0;

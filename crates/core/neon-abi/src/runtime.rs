@@ -127,6 +127,12 @@ pub const JAVA_PRINT_STRING: RuntimeFunction = procedure("neon_java_print_string
 /// return.
 pub const JAVA_FAIL: RuntimeFunction = procedure("neon_java_fail", &[Ref]);
 
+/// Writes a string to standard error, after all output so far.
+pub const JAVA_PRINT_ERROR: RuntimeFunction = procedure("neon_java_print_error", &[Ref]);
+
+/// Returns the platform's line separator as a string.
+pub const JAVA_LINE_SEPARATOR: RuntimeFunction = java("neon_java_line_separator", &[], Ref);
+
 /// Tells the runtime the type indices of strings and of arrays of characters, for the
 /// objects that it creates. Has to be called before any other function for Java that
 /// returns a reference.
@@ -220,6 +226,8 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_POW,
     JAVA_PRINT_STRING,
     JAVA_FAIL,
+    JAVA_PRINT_ERROR,
+    JAVA_LINE_SEPARATOR,
     JAVA_START,
     JAVA_IDENTITY,
     JAVA_ARGUMENTS,

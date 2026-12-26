@@ -898,13 +898,16 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("i = Integer.NOTHING;", "the field `Integer.NOTHING`"),
         ("i = a.b.c;", "the field `a.b.c`"),
         ("System.out.printf(\"a\");", "`System.out.printf`"),
-        ("switch (i) { case 1 -> throw null; }", "`throw`"),
         (
             "System.out.println(switch (i) { case 1 -> 1; default -> 2L; });",
             "different types",
         ),
-        ("try {} finally {}", "`try`"),
-        ("throw null;", "`throw`"),
+        ("try (T t = null) {}", "`try` with resources"),
+        ("assert b;", "`assert`"),
+        (
+            "new Error().getStackTrace();",
+            "the method `Error.getStackTrace`",
+        ),
         ("a: { break a; }", "labels on statements"),
         ("int x = (x = 1) + 1;", "own initial value"),
         ("i = \"\"\"\n\"\"\";", "text blocks"),
@@ -915,7 +918,10 @@ fn reports_unsupported_features_instead_of_guessing() {
     for (source, about) in [
         ("class T extends U {}", "the class `U`"),
         ("class T { static Thread x; }", "the class `Thread`"),
-        ("class T extends Exception {}", "the class `Exception`"),
+        (
+            "class T { void f() throws java.sql.SQLException {} }",
+            "the class `java.sql.SQLException`",
+        ),
         ("class T implements Comparable<T> {}", "generic types"),
         ("@Test class T {}", "the annotation `@Test`"),
         ("sealed class T {}", "sealed classes"),
@@ -1042,6 +1048,187 @@ fn rejects_invalid_static_blocks() {
     ] {
         assert_rejected(compile_file(source), Syntax, about);
     }
+}
+
+#[test]
+fn accepts_exceptions() {
+    assert_accepted(&[
+        "class T { int f(int n) { if (n > 0) throw new RuntimeException(\"a\"); throw null; } }",
+        "class T { int f() { try { return g(); } catch (Exception e) { return 1; } } int g() throws Exception { throw new Exception(); } }",
+        "class T { int f() { int x; try { x = 1; } catch (RuntimeException e) { x = 2; } finally { } return x; } }",
+        "class T { int f() { int x; try { g(); } finally { x = 1; } return x; } void g() { } }",
+        "class T { int f() { try { throw new Error(); } finally { return 1; } } }",
+        "class T { void f() { try { throw new Exception(); } finally { return; } } }",
+        "class T { int f() { while (true) { try { break; } finally { g(); } } return 1; } void g() { } }",
+        "class T { static class A extends Exception { } static class B extends A { } void g(int n) throws A { if (n > 1) throw new B(); }
+           void f() { try { g(1); } catch (B b) { } catch (A a) { } } void h() throws A { try { g(2); } catch (Exception e) { throw e; } } }",
+        "class T { void f() { try { } catch (Exception e) { } try { } catch (Throwable e) { } try { } catch (Error | RuntimeException e) { } } }",
+        "class T { void g() throws IOException, InterruptedException { } void f() { try { g(); } catch (IOException | InterruptedException e) { Exception x = e; } } }",
+        "class A { void f() throws Exception { } } class B extends A { void f() throws IOException { } void g() throws IOException { f(); } } class C extends B { void f() { } }",
+        "class A { A() throws Exception { } } class B extends A { B() throws Exception { } } class C extends A { int x = 1; C(int n) throws Exception { super(); } }",
+        "class T { final int a; T() { int t; try { t = 1; } catch (Error e) { t = 2; } a = t; } }",
+        "class T { final int a; T() { try { a = 1; } finally { } } }",
+        "class T { int f(int n) { return switch (n) { case 1 -> { try { yield 1; } finally { n = 2; } } case 2 -> throw new Error(); default -> 3; }; } }",
+        "class T { static int x; static { try { x = 1; } catch (RuntimeException e) { x = 2; } } }",
+        "class T { void f() { for (int i = 0; i < 3; i++) { try { if (i == 1) continue; } catch (Error e) { break; } finally { i++; } } } }",
+        "class T { int f(int n) { switch (n) { case 1: try { return 1; } finally { n++; } case 2: throw new Error(\"\" + n, null); default: return 2; } } }",
+        "class T { void f(Exception e) { try { throw (RuntimeException) e; } catch (IllegalStateException s) { throw s; } } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_exceptions() {
+    for (source, about) in [
+        (
+            "class T { void f() { throw new Exception(); } }",
+            "`Exception` must be caught or declared",
+        ),
+        (
+            "class T { void g() throws Exception { } void f() { g(); } }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { T() throws Exception { } static void f() { new T(); } }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { T() throws Exception { } } class U extends T { }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { static int g() throws Exception { return 1; } static int x = g(); }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { static int g() throws Exception { return 1; } int x = g(); }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { void f() { try { throw new Exception(); } catch (RuntimeException e) { } } }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { void f() { try { } catch (Error e) { throw new Exception(); } } }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { void f() { try { throw new Exception(); } catch (Exception e) { e = new Exception(); throw e; } } }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { static class A extends Exception { } void f() { try { } catch (A a) { } } }",
+            "`T.A` is never thrown",
+        ),
+        (
+            "class T { void f() { try { } catch (Exception e) { } catch (RuntimeException e) { } } }",
+            "already caught",
+        ),
+        (
+            "class T { void f() { try { } catch (Error | AssertionError e) { } } }",
+            "related to another alternative",
+        ),
+        (
+            "class T { void f() { try { } catch (Error | RuntimeException e) { e = null; } } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { void f() { try { } catch (String e) { } } }",
+            "cannot catch values of type String",
+        ),
+        (
+            "class T { void f() { throw \"a\"; } }",
+            "cannot throw a value of type String",
+        ),
+        (
+            "class T { void f() throws T { } }",
+            "`T` is not an exception",
+        ),
+        (
+            "class T { void f() { throw new Error(); f(); } }",
+            "unreachable",
+        ),
+        (
+            "class T { void f() { try { return; } finally { } f(); } }",
+            "unreachable",
+        ),
+        (
+            "class T { void f() { try { } finally { throw new Error(); } f(); } }",
+            "unreachable",
+        ),
+        (
+            "class T { int f() { try { return 1; } catch (Error e) { } } }",
+            "does not return a value",
+        ),
+        (
+            "class T { int f() { int x; try { x = 1; } catch (Error e) { } return x; } }",
+            "might not have been assigned",
+        ),
+        (
+            "class T { int f() { int x; try { x = 1; } finally { f(); } try { x = 2; } catch (Error e) { } int y; try { y = 1; } catch (Error e) { y++; } return x; } }",
+            "might not have been assigned",
+        ),
+        (
+            "class T { void f() { final int x; try { x = 1; } catch (Error e) { x = 2; } } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { final int a; T() { try { a = 1; } catch (Error e) { } } }",
+            "might not have been assigned",
+        ),
+        (
+            "class T { final int a; T() { try { a = 1; } finally { a = 2; } } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { void f(Object e) { try { } catch (Error e) { } } }",
+            "already defined",
+        ),
+        (
+            "class A { void f() { } } class B extends A { void f() throws Exception { } }",
+            "because the one in `A` does not",
+        ),
+        ("class T { static { throw new Error(); } }", "reach its end"),
+        (
+            "class T { int f(int n) { return switch (n) { default -> { try { return 1; } finally { } } }; } }",
+            "cannot jump out",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    for (source, about) in [
+        (
+            "class T { void f() { try { } } }",
+            "expected `catch` or `finally`",
+        ),
+        (
+            "class T { void f() { try f(); finally { } } }",
+            "expected `{`",
+        ),
+        ("class T { void f() { try { } catch { } } }", "expected `(`"),
+        ("class T { void f() { throw; } }", "expected an expression"),
+    ] {
+        assert_rejected(compile_file(source), Syntax, about);
+    }
+}
+
+#[test]
+fn checks_for_exceptions_only_after_calls_that_can_throw() {
+    let compile = |body: &str| {
+        let source = format!(
+            "class T {{ static int g(int n) {{ {body} }} static int f() {{ return g(1); }} }}"
+        );
+        compile_file(&source).unwrap().to_string()
+    };
+    let text = compile("return n + 1;");
+    assert!(!text.contains("<exception>"), "{text}");
+    let text = compile("return 1 / n;");
+    let caller = text.split("function @\"T.f()\"").nth(1).unwrap();
+    assert!(caller.contains("get_global !\"<exception>\""), "{text}");
+    // An exception that is always caught does not reach the caller.
+    let text = compile("try { return 1 / n; } catch (Throwable t) { return 0; }");
+    let caller = text.split("function @\"T.f()\"").nth(1).unwrap();
+    let caller = caller.split("function").next().unwrap();
+    assert!(caller.contains("call @"), "{text}");
 }
 
 #[test]
@@ -1398,6 +1585,12 @@ fn damaged_source_never_panics() {
         static final int N; static { N = values().length; } final int[] n; E(int... n) { this.n = n; } abstract int f(); } \
         interface I { } record R(int x, String... s) implements I { R { x++; } R(E e) { this(switch (e) { case A -> 1; \
         case B -> e.f(); }); } public int x() { return x; } static R r = new R(E.valueOf(\"A\")); }",
+    );
+    check_damaged(
+        "class X extends Exception { X(Exception e) throws X { super(\"\", e); } static int f(int n) throws X, IOException { \
+        a: while (n > 0) { try { if (n == 1) break; if (n == 2) continue a; if (n == 3) return n; throw new X(null); } \
+        catch (final X | IllegalStateException e) { throw e; } catch (Error e) { n--; } finally { n -= 2; } } \
+        try { f(1); } finally { n = 0; } throw new IOException(\"\" + n); } }",
     );
     let source = "package p; import java.util.*; /* c */ public class T { static int f(final int a) \
         { int x = 0x1F, y; a: for (int i = 0; i < 9; i++) { if (i == 3) continue a; x += i / a; } \

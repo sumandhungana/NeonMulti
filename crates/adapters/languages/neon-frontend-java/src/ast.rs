@@ -87,6 +87,7 @@ pub(crate) struct Method {
     pub(crate) override_position: Option<Position>,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) result: Option<TypeName>,
+    pub(crate) throws: Vec<TypeName>,
     /// `None` for an abstract method, or a native one, which only the library has.
     pub(crate) body: Option<Vec<Statement>>,
 }
@@ -127,6 +128,7 @@ pub(crate) struct Constructor {
     pub(crate) position: Position,
     pub(crate) is_private: bool,
     pub(crate) parameters: Vec<Parameter>,
+    pub(crate) throws: Vec<TypeName>,
     pub(crate) body: Vec<Statement>,
 }
 
@@ -187,6 +189,26 @@ pub(crate) enum StatementKind {
     Break(Option<String>),
     Continue(Option<String>),
     Return(Option<Expression>),
+    Throw(Expression),
+    Try(Box<Try>),
+}
+
+/// A `try` with at least one `catch` or a `finally`.
+#[derive(Debug)]
+pub(crate) struct Try {
+    pub(crate) body: Vec<Statement>,
+    pub(crate) catches: Vec<Catch>,
+    pub(crate) finally: Option<Vec<Statement>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Catch {
+    /// The alternatives, at least one.
+    pub(crate) types: Vec<TypeName>,
+    pub(crate) is_final: bool,
+    pub(crate) name: String,
+    pub(crate) position: Position,
+    pub(crate) body: Vec<Statement>,
 }
 
 #[derive(Debug)]

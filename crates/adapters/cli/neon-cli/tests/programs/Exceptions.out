@@ -1,0 +1,28 @@
+f0 ok0 f1 refused one1 f2 worse even worse9 f3 java.lang.IllegalStateException: three 
+x=101 1 x=112 12 x=103 103 
+o0 3 o1 2 o1 2 
+00 in mid out in out 10 in mid out 11 in mid out in out next in out 
+a b / by zero c 7 
+y0 101 106 java.util.NoSuchElementException: two d 103 
+fine re R1 re Weven worse re S fine re Wio 
+0 cast
+1 multi true
+2 java.lang.ArrayIndexOutOfBoundsException: Index 2 out of bounds for length 2
+3 java.lang.ArrayIndexOutOfBoundsException: Index -3 out of bounds for length 2
+4 java.lang.NegativeArraySizeException: -4
+5 java.lang.StringIndexOutOfBoundsException: Range [5, 3) out of bounds for length 3
+6 java.lang.StringIndexOutOfBoundsException: Index 6 out of bounds for length 3
+7 other java.lang.NumberFormatException: For input string: "x7"
+8 multi false/ by zero
+9 multi true
+10 other java.lang.AssertionError: 10
+11 java.lang.IndexOutOfBoundsException: Index out of range: 11
+12 multi false/ by zero
+13 multi false/ by zero
+14 other java.lang.UnsupportedOperationException
+java.lang.ExceptionInInitializerError null java.lang.ArithmeticException: / by zero java.lang.NoClassDefFoundError: Could not initialize class risky.Exceptions$Broken 
+0/0 no1 no9 -3/0 
+risky.Exceptions$Refused: java.io.IOException: deep | java.io.IOException: deep | java.lang.Error | null
+true
+Can't overwrite cause with a nulljava.lang.RuntimeException: a
+fin 40caught 

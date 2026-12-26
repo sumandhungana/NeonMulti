@@ -9,6 +9,7 @@
 //! the frontend. [`lower`] turns a program into NIR in SSA form.
 
 mod lower;
+mod walk;
 
 use neon_abi::runtime::RuntimeFunction;
 use neon_nir::{
@@ -30,11 +31,30 @@ pub struct Program {
     /// The managed types, which [`HeapTypeId`] refers to by position. Only those
     /// that the program uses become part of the module.
     pub heap_types: Vec<HeapType>,
-    /// The global variables, which [`GlobalIndex`] refers to by position.
+    /// The global variables, which [`GlobalIndex`] refers to by position. Only those that
+    /// the program uses become part of the module.
     pub globals: Vec<Global>,
     /// The functions to run when the program starts, in order. They take and
-    /// return nothing. Empty if the program cannot be run.
+    /// return nothing, and must not end with an exception. Empty if the program cannot be
+    /// run.
     pub entry: Vec<FunctionIndex>,
+    /// The managed type of all exceptions. Needed if anything throws.
+    pub exception_type: Option<HeapTypeId>,
+    /// Where to keep track of calls, if the program wants to know.
+    pub call_stack: Option<CallStack>,
+}
+
+/// Variables that describe the calls being executed, for functions that are
+/// [traced](Function::is_traced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallStack {
+    /// An array of `i64`, which the program has to create before it calls a traced
+    /// function. Each element describes a call, outermost first: the position of the
+    /// calling function in [`Program::functions`] in the upper half, and the line of the
+    /// call in the lower half. The program traps if the array is too short.
+    pub frames: GlobalIndex,
+    /// An `i32`, the number of elements in use.
+    pub depth: GlobalIndex,
 }
 
 /// The position of a function in [`Program::functions`].
@@ -74,6 +94,9 @@ pub struct Function {
     pub locals: Vec<Local>,
     /// The result type, or `None` if the function returns nothing.
     pub result: Option<Type>,
+    /// Whether calls from this function are recorded in the [`CallStack`]. Only those that
+    /// can lead to code which reads it actually are.
+    pub is_traced: bool,
     /// The body.
     pub body: Vec<Statement>,
 }
@@ -119,6 +142,22 @@ pub enum Statement {
     Unreachable,
     /// Returns from the function.
     Return(Option<Expression>),
+    /// Throws an exception, which must not be null. Its type is that of all exceptions.
+    Throw(Expression),
+    /// Runs statements and handles exceptions.
+    Try(Box<Try>),
+}
+
+/// Statements with a handler for the exceptions that they, or functions they call, throw.
+/// Jumping out of either is allowed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Try {
+    /// The statements to run.
+    pub body: Vec<Statement>,
+    /// The variable that receives the exception. Its lifetime is the handler.
+    pub exception: LocalId,
+    /// Runs after any exception. It can throw it again if it does not want to handle it.
+    pub handler: Vec<Statement>,
 }
 
 /// A loop.
@@ -226,8 +265,7 @@ pub enum ExpressionKind {
     ArraySet(Box<Expression>, Box<Expression>, Box<Expression>),
     /// An arithmetic or bitwise operation.
     Binary(BinaryOp, Box<Expression>, Box<Expression>),
-    /// An integer division or remainder that ends the program with a message if
-    /// the divisor is zero.
+    /// An integer division or remainder that runs statements if the divisor is zero.
     CheckedDivide {
         /// The division or remainder operation.
         op: BinaryOp,
@@ -235,8 +273,8 @@ pub enum ExpressionKind {
         lhs: Box<Expression>,
         /// The divisor.
         rhs: Box<Expression>,
-        /// The message for a zero divisor.
-        message: &'static str,
+        /// Runs instead of the division if the divisor is zero. Must not reach its end.
+        on_zero: Vec<Statement>,
     },
     /// Flips the sign of a floating-point number.
     FloatNegate(Box<Expression>),

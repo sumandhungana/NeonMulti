@@ -19,6 +19,9 @@ const SCALARS: [JavaType; 9] = [
     JavaType::String,
 ];
 
+/// `long` as the elements of an array.
+pub(crate) const LONG: Scalar = Scalar::Basic(5);
+
 /// The class that all others extend.
 pub(crate) const OBJECT: JavaType = JavaType::Class(ClassType {
     index: 0,

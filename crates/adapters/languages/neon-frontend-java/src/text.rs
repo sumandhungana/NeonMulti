@@ -10,7 +10,7 @@ use crate::classes::ClassIndex;
 use crate::error::Position;
 use crate::types::JavaType;
 use crate::values::{
-    add_pieces, binary, compare, constant, convert, expression, join, print_text, print_value,
+    add_pieces, compare, constant, convert, expression, join, print_text, print_value,
     runtime_statement, sequence, string,
 };
 impl<'c, 'a> MethodChecker<'c, 'a> {
@@ -104,7 +104,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             (Joined::Value(left, lhs), Joined::Value(right, rhs))
                 if left != JavaType::String && right != JavaType::String =>
             {
-                let (ty, mut value) = binary(position, BinaryOp::Add, (left, lhs), (right, rhs))?;
+                let (ty, mut value) =
+                    self.binary(position, BinaryOp::Add, (left, lhs), (right, rhs))?;
                 value.location = self.location(position);
                 Ok(Joined::Value(ty, value))
             }

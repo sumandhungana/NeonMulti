@@ -11,6 +11,7 @@ use crate::ast::{
 use crate::check::{MethodChecker, Name, Result, Variable};
 use crate::classes::ClassIndex;
 use crate::error::Position;
+use crate::exceptions::Exit;
 use crate::fold::{constant_value, fold, integer_value};
 use crate::types::JavaType;
 use crate::values::{assignable, convert, expression, narrows, string, string_value, unary};
@@ -28,11 +29,18 @@ pub(crate) fn merge(left: State, right: State) -> State {
 }
 
 /// What a surrounding statement lets `break`, `continue` and `yield` do.
-enum TargetKind {
+pub(crate) enum TargetKind {
     /// With the state at each `continue`.
     Loop(State),
     Switch,
     SwitchExpression(Results),
+    /// The part of a `try` that `finally` follows. Jumps out of it set the variable
+    /// `action` to say where to continue afterwards.
+    Finally {
+        action: LocalId,
+        /// With the state at each.
+        exits: Vec<(Exit, State)>,
+    },
 }
 
 /// The types of the results of a switch expression, with the values of constants.
@@ -56,7 +64,7 @@ impl Expected {
 }
 
 /// The results of a switch expression.
-struct Results {
+pub(crate) struct Results {
     /// The variable that holds the result.
     local: LocalId,
     /// The type that the context requires, if it does.
@@ -67,10 +75,10 @@ struct Results {
 
 /// A loop or switch around the current statement.
 pub(crate) struct JumpTarget<'a> {
-    id: LoopId,
+    pub(crate) id: LoopId,
     labels: &'a [String],
-    at_break: State,
-    kind: TargetKind,
+    pub(crate) at_break: State,
+    pub(crate) kind: TargetKind,
 }
 
 impl<'c, 'a> MethodChecker<'c, 'a> {
@@ -200,18 +208,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             StatementKind::Yield(value) => self.yield_statement(position, value)?,
             StatementKind::Break(label) => {
-                let state = self.state.take();
-                let target = self.jump_target(label.as_deref(), position, true)?;
-                target.at_break = merge(target.at_break.take(), state);
-                vec![hir::Statement::Break(target.id)]
+                let id = self.jump_target(label.as_deref(), position, true)?;
+                self.leave(Exit::Break(id))
             }
             StatementKind::Continue(label) => {
-                let state = self.state.take();
-                let target = self.jump_target(label.as_deref(), position, false)?;
-                if let TargetKind::Loop(at_continue) = &mut target.kind {
-                    *at_continue = merge(at_continue.take(), state);
-                }
-                vec![hir::Statement::Continue(target.id)]
+                let id = self.jump_target(label.as_deref(), position, false)?;
+                self.leave(Exit::Continue(id))
+            }
+            StatementKind::Throw(value) => self.throw_statement(value)?,
+            StatementKind::Try(statement) => {
+                vec![hir::Statement::Block(self.try_statement(statement)?)]
             }
             StatementKind::Return(value) => {
                 let is_expression = |target: &JumpTarget<'_>| {
@@ -238,8 +244,25 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 if self.is_constructor {
                     self.check_blank_fields(position)?;
                 }
-                self.state = None;
-                vec![hir::Statement::Return(value)]
+                if !self.is_in_finally(0) {
+                    self.state = None;
+                    return Ok(vec![hir::Statement::Return(value)]);
+                }
+                let mut statements = Vec::new();
+                let local = value.map(|value| {
+                    let ty = self.result.unwrap_or(JavaType::Int);
+                    let local = match self.return_value {
+                        Some(local) => local,
+                        None => self.new_local("result", ty, false),
+                    };
+                    let kind = hir::ExpressionKind::Assign(local, Box::new(value));
+                    let assignment = expression(ty.nir(), kind);
+                    statements.push(hir::Statement::Expression(assignment));
+                    local
+                });
+                self.return_value = local;
+                statements.extend(self.leave(Exit::Return(local)));
+                statements
             }
         })
     }
@@ -251,25 +274,29 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Finds what a `break` or `continue` refers to.
     fn jump_target(
-        &mut self,
+        &self,
         label: Option<&str>,
         position: Position,
         is_break: bool,
-    ) -> Result<&mut JumpTarget<'a>> {
+    ) -> Result<LoopId> {
         let mut is_inside_expression = false;
         let found = self.targets.iter().rposition(|target| {
             is_inside_expression |= matches!(target.kind, TargetKind::SwitchExpression(_));
             is_inside_expression
                 || match label {
                     Some(label) => target.labels.iter().any(|other| other == label),
-                    None => is_break || matches!(target.kind, TargetKind::Loop(_)),
+                    None => match target.kind {
+                        TargetKind::Loop(_) => true,
+                        TargetKind::Switch | TargetKind::SwitchExpression(_) => is_break,
+                        TargetKind::Finally { .. } => false,
+                    },
                 }
         });
         match (found, label) {
             _ if is_inside_expression => {
                 position.semantic("cannot jump out of a switch expression")
             }
-            (Some(index), _) => Ok(&mut self.targets[index]),
+            (Some(index), _) => Ok(self.targets[index].id),
             (None, Some(label)) => {
                 position.semantic(format!("no loop with the label `{label}` surrounds this"))
             }
@@ -290,7 +317,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         id
     }
 
-    fn push_target(&mut self, labels: &'a [String], kind: TargetKind) -> LoopId {
+    pub(crate) fn push_target(&mut self, labels: &'a [String], kind: TargetKind) -> LoopId {
         let id = self.new_target_id();
         self.targets.push(JumpTarget {
             id,
@@ -626,9 +653,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 (Some((ty, integer_value(&value))), value)
             }
         };
-        let state = self.state.take();
         let target = &mut self.targets[index];
-        target.at_break = merge(target.at_break.take(), state);
+        let id = target.id;
         let TargetKind::SwitchExpression(results) = &mut target.kind else {
             return Ok(Vec::new());
         };
@@ -638,10 +664,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             location: value.location,
             kind: hir::ExpressionKind::Assign(results.local, Box::new(value)),
         };
-        Ok(vec![
-            hir::Statement::Expression(assignment),
-            hir::Statement::Break(target.id),
-        ])
+        let mut statements = vec![hir::Statement::Expression(assignment)];
+        statements.extend(self.leave(Exit::Break(id)));
+        Ok(statements)
     }
 
     /// Checks that no surrounding loop has one of these labels.
@@ -966,7 +991,12 @@ fn convert_results(
                     convert_results(&mut case.body, result, types, to);
                 }
             }
+            hir::Statement::Try(statement) => {
+                convert_results(&mut statement.body, result, types, to);
+                convert_results(&mut statement.handler, result, types, to);
+            }
             hir::Statement::Declare(..)
+            | hir::Statement::Throw(_)
             | hir::Statement::Break(_)
             | hir::Statement::Continue(_)
             | hir::Statement::Unreachable
