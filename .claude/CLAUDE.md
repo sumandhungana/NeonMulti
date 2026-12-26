@@ -1,0 +1,61 @@
+# NeonMulti
+
+You are contributing to NeonMulti, a universal native compiler and runtime
+written in Rust. The project's objective is to compile multiple programming
+languages into native machine code and execute them through the NeonMulti runtime
+without depending on their original execution runtimes.
+
+This file and `rules/` replace the former `AGENTS.md`; `context/` replaces the
+former `PROJECT_CONTEXT.md`.
+
+## Primary Architecture
+
+- Compiler implementation: Rust.
+- First frontend: Java 17 subset.
+- Intermediate representation: NIR.
+- IR design: Typed SSA.
+- Native backend: LLVM.
+- Initial target: macOS ARM64.
+- Compilation strategy: Ahead-of-Time.
+- Runtime: Custom NeonMulti runtime.
+- Deployment: Statically linked NeonMulti runtime.
+
+## Quality Principle
+
+Correctness first. Architecture second. Performance optimization third.
+
+All architectural decisions should support the long-term goal of a multi-language
+native execution platform.
+
+## Current Priority
+
+The first objective is to implement:
+
+1. Rust Cargo workspace. (done)
+2. NIR data structures. (done)
+3. NIR verifier. (done)
+4. NIR textual printer. (done, and the matching parser)
+5. LLVM integration. (next)
+6. Native macOS ARM64 executable generation.
+7. A working `neon build hello.nir` command.
+
+Do not start full Java compatibility before the native NIR execution pipeline works.
+
+Update this list when an item is finished.
+
+## Where things are
+
+| Need | Read |
+|---|---|
+| NIR rules, text form and approved decisions | `docs/nir.md` |
+| Goals and philosophy | `.claude/context/vision.md` |
+| Pipeline, module and crate plan | `.claude/context/architecture.md` |
+| What NIR must support | `.claude/context/nir.md` |
+| Runtime modules and language adapters | `.claude/context/runtime.md` |
+| Cross-language ABI | `.claude/context/interop.md` |
+| Phases and first objective | `.claude/context/roadmap.md` |
+
+Read only the ones the task needs. Rules under `.claude/rules/` load by
+themselves: those at the top level always, those in subfolders when you open a
+file they cover. Before creating the first file of a new crate, read the rules
+of its domain, since nothing has triggered them yet.

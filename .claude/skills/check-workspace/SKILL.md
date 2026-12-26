@@ -1,0 +1,29 @@
+---
+name: check-workspace
+description: Run the full NeonMulti validation (format, lints, tests, docs, minimum Rust version). Use before calling any Rust change finished, before committing, or when asked whether the workspace is healthy.
+---
+
+# Check the workspace
+
+Run from the repository root:
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+```
+
+`--locked` fails if a dependency change has not reached `Cargo.lock`. If the
+change was intended, run `cargo check` once without it.
+
+If the change uses recent language or library features, also test with the
+`rust-version` in the root `Cargo.toml`, using a separate target directory:
+
+```sh
+CARGO_TARGET_DIR=target/msrv cargo +<rust-version> test --workspace --locked
+```
+
+Report which commands ran and the number of tests passed and failed. If a tool is
+missing, say which checks were skipped; do not report them as passing. Fix the
+cause of a failure rather than allowing a lint or weakening a test.
