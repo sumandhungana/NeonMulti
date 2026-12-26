@@ -914,28 +914,49 @@ fn reports_unsupported_features_instead_of_guessing() {
     }
     for (source, about) in [
         ("class T extends U {}", "the class `U`"),
-        (
-            "class T { static final int X; }",
-            "final static fields without",
-        ),
         ("class T { static Thread x; }", "the class `Thread`"),
         ("class T extends Exception {}", "the class `Exception`"),
         ("class T implements Comparable<T> {}", "generic types"),
         ("@Test class T {}", "the annotation `@Test`"),
         ("sealed class T {}", "sealed classes"),
-        ("enum T {}", "enums"),
-        ("class T { static { } }", "initializer blocks"),
+        ("class T { { } }", "initializer blocks without `static`"),
         ("class T { static native void f(); }", "`native`"),
         ("class T { class U {} }", "inner classes"),
-        ("class T { static enum U {} }", "enums"),
-        ("record T() {}", "records"),
+        ("record T<A>(A a) {}", "generic classes"),
+        (
+            "class T { void f() { record U(int a) {} } }",
+            "local classes",
+        ),
+        ("class T { void f() { enum U { A } } }", "local classes"),
+        (
+            "enum T { A; void f() { A.getDeclaringClass(); } }",
+            "the method `T.getDeclaringClass`",
+        ),
+        (
+            "enum T { A; void f() { switch (this) { case T.A: } } }",
+            "name the enum of a constant",
+        ),
         (
             "class T { static void f(Thread s) {} }",
             "the class `Thread`",
         ),
+        // Java would create objects for the numbers.
         (
-            "class T { static void f(int... s) { f(1, 2); } }",
-            "variable number of arguments",
+            "class T { static void f(Object... s) { f(1, 2); } }",
+            "the method `T.f(int, int)`",
+        ),
+        (
+            "class T { static void f(int... s) {} static void f(Object o) { f(1); } }",
+            "the method `T.f(int)`",
+        ),
+        // Java would pass the array on, not put it into another one.
+        (
+            "class T { static void f(Object... s) { f(new String[1]); } }",
+            "the method `T.f(String[])`",
+        ),
+        (
+            "class T { static void f(Object s) {} static void f(Object[] s) { f(new String[1]); } }",
+            "the method `T.f(String[])`",
         ),
         ("import org.example.Thing; class T {}", "imports"),
         (
@@ -944,6 +965,370 @@ fn reports_unsupported_features_instead_of_guessing() {
         ),
     ] {
         assert_rejected(compile_file(source), Unsupported, about);
+    }
+}
+
+fn assert_accepted(sources: &[&str]) {
+    for source in sources {
+        if let Err(error) = compile_file(source) {
+            panic!("{error} in: {source}");
+        }
+    }
+}
+
+#[test]
+fn accepts_static_blocks() {
+    assert_accepted(&[
+        "class T { static int a = 1; static { a = b = 2; int c = a; a += c; T.b++; } static int b = a; }",
+        "class T { static final int A, B; static { A = 1; } static { if (A > 0) B = A; else B = T.A; } }",
+        "class T { static { A = 1; } static final int A; static { int x = A; } static int f() { return A; } }",
+        "class T { static final int[] A; static { A = new int[3]; for (int i = 0; i < 3; i++) A[i] = i; } }",
+        "class T { static { Object o = null; if (o instanceof String s) s.length(); } static class U { static {} } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_static_blocks() {
+    for (source, about) in [
+        ("class T { static final int A; }", "`A` might not have been"),
+        (
+            "class T { static final int A; static { if (T.b) A = 1; } static boolean b; }",
+            "`A` might not have been",
+        ),
+        (
+            "class T { static final int A; static { int x = A; A = 1; } }",
+            "`A` might not have been",
+        ),
+        (
+            "class T { static final int A; static { A = 1; A = 2; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { static final int A; static { T.A = 1; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { static final int A; static { A = 1; } static void f() { A = 2; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { static final int A; T() { A = 1; } }",
+            "might not have been",
+        ),
+        (
+            "class T { static { int x = a; } static int a; }",
+            "before it is initialized",
+        ),
+        (
+            "class T { static { a++; } static int a; }",
+            "before it is initialized",
+        ),
+        ("class T { static { return; } }", "outside of a method"),
+        ("class T { static { while (true); } }", "reach its end"),
+        (
+            "class T { int a; static { a = 1; } }",
+            "`a` needs an object",
+        ),
+        ("interface T { int A; }", "`A` might not have been"),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    for (source, about) in [
+        ("interface T { static { } }", "not allowed here"),
+        (
+            "class T { private static { } }",
+            "cannot have this modifier",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Syntax, about);
+    }
+}
+
+#[test]
+fn chooses_between_methods_with_variable_arguments() {
+    let called = |methods: &str, call: &str| {
+        let source = format!(
+            "class T {{ {methods} static void t(String s, int[] a, byte b) {{ {call}; }} }}"
+        );
+        compile_file(&source).map(|module| module.to_string())
+    };
+    // The name of a function contains its parameter types.
+    for (parameters, call, expected) in [
+        (&["int... a"][..], "f()", "int[]"),
+        (&["int... a"], "f(1, b, 'c')", "int[]"),
+        (&["int... a"], "f(a)", "int[]"),
+        (&["int... a"], "f(null)", "int[]"),
+        (&["int... a", "int a"], "f(1)", "int"),
+        (&["int... a", "long a"], "f(1)", "long"),
+        (&["int... a", "long... a"], "f(1)", "int[]"),
+        (&["int... a", "long... a"], "f()", "int[]"),
+        (&["int a, long... b", "int... a"], "f(1)", "int[]"),
+        (
+            &["String s, Object... o", "String... s"],
+            "f(s, s)",
+            "String[]",
+        ),
+        (&["String s, int... a", "String s"], "f(s)", "String"),
+        (&["int[]... a", "int... a"], "f(a, a)", "int[][]"),
+    ] {
+        let methods: String = parameters
+            .iter()
+            .map(|parameters| format!("static void f({parameters}) {{}} "))
+            .collect();
+        let text = called(&methods, call).unwrap();
+        let test = text.split("function @\"T.t(").nth(1).unwrap();
+        assert!(
+            test.contains(&format!("call @\"T.f({expected})\"")),
+            "{call} with {parameters:?}: {text}"
+        );
+    }
+    for (methods, call, about) in [
+        (
+            "static void f(int... a) {} static void f(int a, int... b) {}",
+            "f(1)",
+            "ambiguous",
+        ),
+        (
+            "static void f(int... a) {} static void f(String... a) {}",
+            "f(null)",
+            "ambiguous",
+        ),
+        (
+            "static void f(int... a) {}",
+            "f(1L)",
+            "no accessible method",
+        ),
+        (
+            "static void f(int a, int... b) {}",
+            "f()",
+            "no accessible method",
+        ),
+        (
+            "static void f(int... a) {} static void f(int[] a) {}",
+            "f()",
+            "already defined",
+        ),
+    ] {
+        assert_rejected(
+            called(methods, call).map(|_| panic!("{methods}")),
+            Semantic,
+            about,
+        );
+    }
+    for source in [
+        "class T { void f(int... a, int b) {} }",
+        "class T { void f(int... a, int... b) {} }",
+    ] {
+        assert_rejected(compile_file(source), Syntax, "only the last parameter");
+    }
+}
+
+#[test]
+fn accepts_enums() {
+    assert_accepted(&[
+        "enum E {} enum F { A, B, } enum G { A; } enum H { ; static int x; }",
+        "enum E { A(1), B(2, 3), C { int f() { return 2; } }; private final int n; E(int... n) { this.n = n.length; } int f() { return n; } }",
+        "enum E { A { int f() { return g(); } int x = 1; int g() { return x; } }; abstract int f(); }",
+        "interface I { int f(); } enum E implements I { A { public int f() { return 1; } }, B { public int f() { return ordinal(); } } }",
+        "enum E { A, B; static final E[] ALL = values(); static final int N = 3; final int m; E() { m = N; } @Override public String toString() { return name() + m; } }",
+        "class T { enum E { A, B } static int f(E e) { return switch (e) { case A -> 1; case B -> 2; }; } }",
+        "class T { enum E { A, B } static int f(E e) { return switch (e) { case A: yield 1; case B: { yield 2; } }; } }",
+        "class T { enum E { A, B } static int f(E e) { switch (e) { case A: return 1; default: return e.compareTo(E.B); } } }",
+        "class T { enum E { A } static boolean f(E e, Object o, Enum n) { for (E x : E.values()) e = x; return e == E.valueOf(\"A\") && o == e && e.equals(o) && n == e && o instanceof E y && y.ordinal() == n.ordinal(); } }",
+        "public enum E { A; public static void main(String[] args) { System.out.println(A); } }",
+        "enum E { A; enum F { B; } interface I { enum G { C } } } class T { Object o = E.F.B, p = E.I.G.C; }",
+        "enum E { @Deprecated A, @SuppressWarnings(\"x\") B() }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_enums() {
+    for (source, about) in [
+        ("enum E { A, A }", "`A` is already defined"),
+        (
+            "enum E { A; static E f() { return new E(); } }",
+            "which is an enum",
+        ),
+        ("enum E { A(1) }", "no accessible method"),
+        ("enum E { A; E(int x) {} }", "no accessible method"),
+        ("enum E { A; abstract void f(); }", "must be abstract"),
+        (
+            "enum E { A { void f() {} }, B; abstract void f(); }",
+            "must be abstract",
+        ),
+        (
+            "enum E { A { }; abstract void f(); }",
+            "implement the method `f`",
+        ),
+        (
+            "interface I { void f(); } enum E implements I { A }",
+            "implement the method `f`",
+        ),
+        ("enum E { A; E() { super(); } }", "cannot call `super"),
+        (
+            "enum E { A; static int n; E() { n++; } }",
+            "while the constants",
+        ),
+        (
+            "enum E { A; static int n; int m = E.n; }",
+            "while the constants",
+        ),
+        ("enum E { A; E e = A; }", "while the constants"),
+        (
+            "enum E { A; static E[] values() { return null; } }",
+            "already defined",
+        ),
+        (
+            "enum E { A; public int hashCode() { return 1; } }",
+            "that one is final",
+        ),
+        ("enum E { A } class T extends E {}", "that can be extended"),
+        (
+            "enum E { A {} } class T extends E {}",
+            "that can be extended",
+        ),
+        ("class T extends Enum {}", "that can be extended"),
+        ("class T extends Record {}", "that can be extended"),
+        (
+            "enum E { A } class T { void f() { E.A = null; } }",
+            "cannot assign the final",
+        ),
+        (
+            "enum E { A } class T { E e = 0; }",
+            "cannot convert int to E",
+        ),
+        (
+            "enum E { A } enum F { B } class T { boolean b = E.A == F.B; }",
+            "does not apply to E and F",
+        ),
+        (
+            "enum E { A } enum F { B } class T { int i = E.A.compareTo(F.B); }",
+            "no accessible method",
+        ),
+        (
+            "enum E { A, B; int f() { return switch (this) { case A -> 1; }; } }",
+            "all constants of an enum",
+        ),
+        (
+            "enum E { A; void f() { switch (this) { case A: case A: } } }",
+            "already a case",
+        ),
+        (
+            "enum E { A; void f() { switch (this) { case B: } } }",
+            "`E` has no constant `B`",
+        ),
+        (
+            "enum E { A; static final E B = A; void f() { switch (this) { case B: } } }",
+            "`E` has no constant `B`",
+        ),
+        (
+            "enum E { A; void f() { switch (this) { case 1: } } }",
+            "must be constants of `E`",
+        ),
+        (
+            "enum E { A; int f() { int x; switch (this) { case A: x = 1; } return x; } }",
+            "might not have been assigned",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    for (source, about) in [
+        ("enum E { A B }", "expected `,`, `;` or `}`"),
+        ("enum E { int x; }", "expected a name"),
+        ("enum E extends T { A }", "expected `{`"),
+        ("final enum E { A }", "cannot have this modifier"),
+        ("abstract enum E { A }", "cannot have this modifier"),
+        ("enum E { A; public E() {} }", "are private"),
+        ("enum E { A { A() {} } }", "needs a result type"),
+        ("enum E { A", "expected"),
+    ] {
+        assert_rejected(compile_file(source), Syntax, about);
+    }
+}
+
+#[test]
+fn accepts_records() {
+    assert_accepted(&[
+        "record P() {} record Q(int a, P p, String... s) { } class T { int f() { return new Q(1, new P(), \"a\", \"b\").s().length; } }",
+        "record P(int x, int y) { P { if (x < 0) x = 0; int z = y; y = z + 1; } P(int x) { this(x, 0); } static P of() { return new P(1); } }",
+        "record P(int x) { P(int x) { this.x = x + 1; } @Override public int x() { return x; } static int n; static { n = 1; } }",
+        "interface I { int x(); default int twice() { return x() * 2; } } record P(int x) implements I { int f() { return twice() + this.x + x() + x; } }",
+        "record P(int x) { @Override public boolean equals(Object o) { return o instanceof P p && p.x == x; } public int hashCode() { return 1; } public String toString() { return \"\"; } }",
+        "record P(boolean a, byte b, char c, short d, long e, float f, double g, Object h, int[] i, P[] j) { }",
+        "class T { record P(T t) { enum E { A } } private record Q(P p) {} Q q = new Q(new P(this)); T t = q.p.t; Object o = q.p() == null ? q : q.p().t(); }",
+        "record P(int x) { int x(int y) { return y; } boolean equals(P p) { return true; } }",
+        "class T { int record; void f(int record) { record = 1; record++; this.record = record; } int record() { return record(); } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_records() {
+    for (source, about) in [
+        ("record P(int x, int x) {}", "already defined"),
+        ("record P(int hashCode) {}", "cannot have the name"),
+        (
+            "record P(int x) { void f() { x = 1; } }",
+            "cannot assign the final",
+        ),
+        (
+            "record P(int x) { P { this.x = x; } }",
+            "cannot assign the final",
+        ),
+        ("record P(int x) { P { return; } }", "might not have been"),
+        ("record P(int x) { P(int x) { } }", "might not have been"),
+        (
+            "record P(int x) { P(int y) { x = y; } }",
+            "must be called `x`",
+        ),
+        ("record P(int x) { P() { } }", "must begin with `this(...)`"),
+        (
+            "record P(int x) { P(int x) { this(); } P() { this(1); } }",
+            "cannot call another",
+        ),
+        (
+            "record P(int x) { P { } P(int x) { this.x = x; } }",
+            "already defined",
+        ),
+        (
+            "record P(int x) { int x() { return x; } }",
+            "must be public",
+        ),
+        (
+            "record P(int x) { public long x() { return x; } }",
+            "return int",
+        ),
+        (
+            "record P(int x) { @Override public int y() { return x; } }",
+            "does not override",
+        ),
+        (
+            "record P(int x) { public String toString() { return super.toString(); } }",
+            "is abstract",
+        ),
+        (
+            "record P(int x) {} class T extends P {}",
+            "that can be extended",
+        ),
+        (
+            "record P(int x) {} class T { P p = new P(); }",
+            "no accessible method",
+        ),
+        (
+            "record P(int x) {} class T { void f(P p) { p.x = 1; } }",
+            "is private",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    for (source, about) in [
+        ("record P(int x) { int y; }", "must be static"),
+        ("record P(int x) { { } }", "not allowed here"),
+        ("record P(final int x) {}", "cannot have modifiers"),
+        ("abstract record P(int x) {}", "cannot have this modifier"),
+        ("record P(int x) extends T {}", "expected `{`"),
+        ("record P {}", "expected a class"),
+    ] {
+        assert_rejected(compile_file(source), Syntax, about);
     }
 }
 
@@ -1008,6 +1393,12 @@ fn check_deep_nesting() {
 
 #[test]
 fn damaged_source_never_panics() {
+    check_damaged(
+        "package p; enum E implements I { A(1, 2) { int f() { return 1; } }, @Deprecated B { int f() { return 2; } }; \
+        static final int N; static { N = values().length; } final int[] n; E(int... n) { this.n = n; } abstract int f(); } \
+        interface I { } record R(int x, String... s) implements I { R { x++; } R(E e) { this(switch (e) { case A -> 1; \
+        case B -> e.f(); }); } public int x() { return x; } static R r = new R(E.valueOf(\"A\")); }",
+    );
     let source = "package p; import java.util.*; /* c */ public class T { static int f(final int a) \
         { int x = 0x1F, y; a: for (int i = 0; i < 9; i++) { if (i == 3) continue a; x += i / a; } \
         do { y = x--; } while (x > 1 && true || !false); return (byte) x + 'a' * -y; } \
@@ -1019,8 +1410,13 @@ fn damaged_source_never_panics() {
         static class W extends V { W() { super(); } @Override int m() { return super.hashCode(); } public int h() { return 1; } \
         boolean n(Object o) { return !(o instanceof W w) || (V) w == this && w.m() > 0; } } static int w(int i) { switch (i) { case 1: i++; default: break; } \
         return switch (i) { case 1, 2 -> T.f(1); default -> { yield 3; } }; } }";
-    assert!(compile_file(source).is_ok());
+    check_damaged(source);
+}
+
+/// Removes and inserts text everywhere in valid source code.
+fn check_damaged(source: &str) {
     const THREADS: usize = 4;
+    assert!(compile_file(source).is_ok());
     std::thread::scope(|scope| {
         for first in 0..THREADS {
             scope.spawn(move || {

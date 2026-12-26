@@ -17,6 +17,47 @@ class $Type {
     static native String type_name(Object object);
 }
 
+// The superclass of all enums. The compiler assigns the fields before it calls the
+// constructor of the enum. It also adds `values`, `valueOf` and `compareTo`.
+abstract class Enum {
+    private String name;
+    private int ordinal;
+
+    public final String name() { return name; }
+    public final int ordinal() { return ordinal; }
+    public String toString() { return name; }
+    public final boolean equals(Object other) { return this == other; }
+    public final int hashCode() { return super.hashCode(); }
+
+    // Ends `valueOf` for a name that no constant has.
+    static void $missing(String name, String type) {
+        if (name == null) $Throw.exception("NullPointerException: Name is null");
+        $Throw.exception("IllegalArgumentException: No enum constant " + type + "." + name);
+    }
+}
+
+// The superclass of all records. The methods that the compiler adds to records use the
+// static ones here.
+abstract class Record {
+    public abstract boolean equals(Object other);
+    public abstract int hashCode();
+    public abstract String toString();
+
+    static int $hash(boolean a) { return a ? 1231 : 1237; }
+    static int $hash(int a) { return a; }
+    static int $hash(long a) { return (int) (a ^ a >>> 32); }
+    static int $hash(float a) { return $Text.bits_f32(a); }
+    static int $hash(double a) { return $hash($Text.bits_f64(a)); }
+    static int $hash(Object a) { return a == null ? 0 : a.hashCode(); }
+
+    // Unlike `==`, these tell zeros of different signs apart, and NaN equals itself.
+    static boolean $same(boolean a, boolean b) { return a == b; }
+    static boolean $same(long a, long b) { return a == b; }
+    static boolean $same(float a, float b) { return $Text.bits_f32(a) == $Text.bits_f32(b); }
+    static boolean $same(double a, double b) { return $Text.bits_f64(a) == $Text.bits_f64(b); }
+    static boolean $same(Object a, Object b) { return a == b || a != null && a.equals(b); }
+}
+
 class Math {
     static final double PI = 3.141592653589793;
     static final double E = 2.718281828459045;
@@ -271,6 +312,8 @@ class $Text {
     static native char[] to_chars(String text);
     static native int is_number(String text);
     static native double parse_f64(String text);
+    static native int bits_f32(float a);
+    static native long bits_f64(double a);
 
     // The zeros of all decimal digits. The other nine always follow.
     static final String ZEROS = "0\u0660\u06f0\u07c0\u0966\u09e6\u0a66\u0ae6\u0b66\u0be6\u0c66"

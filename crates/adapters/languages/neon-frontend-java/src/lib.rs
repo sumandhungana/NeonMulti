@@ -1,7 +1,7 @@
 //! The Java frontend: turns Java source code into HIR.
 //!
-//! It supports a subset of Java 17: classes and interfaces, strings and arrays, local variables of
-//! the primitive types, all operators on them, structured control flow, `Math` and
+//! It supports a subset of Java 17: classes, interfaces, enums and records, strings and
+//! arrays, local variables of the primitive types, all operators on them, structured control flow, `Math` and
 //! the constants of the wrapper classes, and `System.out.print` and `println`,
 //! including text joined with `+`. Everything else is reported as an error, never
 //! compiled to something approximate.

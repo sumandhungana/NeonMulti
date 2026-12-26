@@ -32,15 +32,46 @@ pub(crate) enum BaseType {
 pub(crate) struct Class {
     pub(crate) name: String,
     pub(crate) position: Position,
+    pub(crate) form: ClassForm,
     pub(crate) is_interface: bool,
     pub(crate) is_abstract: bool,
     pub(crate) is_final: bool,
     pub(crate) superclass: Option<TypeName>,
     pub(crate) interfaces: Vec<TypeName>,
     pub(crate) fields: Vec<Field>,
+    pub(crate) static_blocks: Vec<StaticBlock>,
     pub(crate) constructors: Vec<Constructor>,
     pub(crate) methods: Vec<Method>,
     pub(crate) nested: Vec<Class>,
+}
+
+/// What a class was declared as. The parser adds the members that enums and records
+/// have without declaring them.
+#[derive(Debug)]
+pub(crate) enum ClassForm {
+    /// A class or interface.
+    Plain,
+    Enum,
+    /// The body of an enum constant, which is a subclass of the enum around it.
+    ConstantBody,
+    Record(Box<Record>),
+}
+
+/// What is special about a record.
+#[derive(Debug)]
+pub(crate) struct Record {
+    pub(crate) components: Vec<Parameter>,
+    /// The constructor to use unless the record declares one with the same types.
+    pub(crate) constructor: Constructor,
+}
+
+/// Code between braces after `static`, which runs when the class is initialized.
+#[derive(Debug)]
+pub(crate) struct StaticBlock {
+    pub(crate) position: Position,
+    /// How many of the class's fields are declared before it.
+    pub(crate) field_count: usize,
+    pub(crate) body: Vec<Statement>,
 }
 
 #[derive(Debug)]
@@ -58,6 +89,23 @@ pub(crate) struct Method {
     pub(crate) result: Option<TypeName>,
     /// `None` for an abstract method, or a native one, which only the library has.
     pub(crate) body: Option<Vec<Statement>>,
+}
+
+impl Class {
+    pub(crate) const fn is_enum(&self) -> bool {
+        matches!(self.form, ClassForm::Enum)
+    }
+
+    pub(crate) const fn is_constant_body(&self) -> bool {
+        matches!(self.form, ClassForm::ConstantBody)
+    }
+
+    pub(crate) fn record(&self) -> Option<&Record> {
+        match &self.form {
+            ClassForm::Record(record) => Some(record),
+            _ => None,
+        }
+    }
 }
 
 impl Method {
@@ -94,7 +142,7 @@ pub(crate) struct Field {
     pub(crate) value: Option<Expression>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Parameter {
     pub(crate) name: String,
     pub(crate) position: Position,
@@ -261,6 +309,14 @@ pub(crate) enum ExpressionKind {
         arguments: Vec<Expression>,
     },
     Switch(Box<Switch>),
+    /// The initial value of the field for an enum constant.
+    EnumConstant {
+        name: String,
+        ordinal: i32,
+        arguments: Vec<Expression>,
+        /// The name of the nested class for its body, if it has one.
+        body: Option<String>,
+    },
 }
 
 #[derive(Debug)]

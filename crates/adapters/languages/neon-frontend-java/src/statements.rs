@@ -9,6 +9,7 @@ use crate::ast::{
     TypeName, UnaryOp,
 };
 use crate::check::{MethodChecker, Name, Result, Variable};
+use crate::classes::ClassIndex;
 use crate::error::Position;
 use crate::fold::{constant_value, fold, integer_value};
 use crate::types::JavaType;
@@ -188,7 +189,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 vec![hir::Statement::Block(checked)]
             }
             StatementKind::Switch(switch) => {
-                vec![hir::Statement::Block(self.switch_statement(switch)?)]
+                vec![hir::Statement::Block(
+                    self.switch_statement(position, switch)?,
+                )]
             }
             StatementKind::ConstructorCall { .. } => {
                 return position.semantic(
@@ -216,6 +219,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 };
                 if self.targets.iter().any(is_expression) {
                     return position.semantic("cannot jump out of a switch expression");
+                }
+                if self.is_static_block {
+                    return position.semantic("`return` outside of a method");
                 }
                 let value = match (value, self.result) {
                     (None, None) => None,
@@ -296,9 +302,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Checks a switch statement.
-    fn switch_statement(&mut self, switch: &'a Switch) -> Result<Vec<hir::Statement>> {
+    fn switch_statement(
+        &mut self,
+        position: Position,
+        switch: &'a Switch,
+    ) -> Result<Vec<hir::Statement>> {
         let id = self.push_target(&[], TargetKind::Switch);
-        let (statements, before) = self.cases(switch, id)?;
+        let (statements, before) = self.cases(position, switch, id)?;
         let at_break = self.targets.pop().and_then(|target| target.at_break);
         let skipped = if switch.cases.iter().any(|case| case.is_default) {
             None
@@ -343,9 +353,6 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         switch: &'a Switch,
         expected: Option<Expected>,
     ) -> Result<(JavaType, ResultTypes, hir::Expression)> {
-        if !switch.cases.iter().any(|case| case.is_default) {
-            return position.semantic("a switch expression needs a `default` case");
-        }
         // The type is corrected below if none is expected.
         let local = self.new_local("result", expected.map_or(JavaType::Int, Expected::ty), true);
         let results = Results {
@@ -354,7 +361,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             found: Vec::new(),
         };
         let id = self.push_target(&[], TargetKind::SwitchExpression(results));
-        let (mut statements, _) = self.cases(switch, id)?;
+        let (mut statements, _) = self.cases(position, switch, id)?;
         let mut found = Vec::new();
         self.state = None;
         if let Some(target) = self.targets.pop() {
@@ -388,10 +395,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Checks the value and cases of a switch. Also returns the state before the
     /// first case.
-    fn cases(&mut self, switch: &'a Switch, id: LoopId) -> Result<(Vec<hir::Statement>, State)> {
+    fn cases(
+        &mut self,
+        position: Position,
+        switch: &'a Switch,
+        id: LoopId,
+    ) -> Result<(Vec<hir::Statement>, State)> {
         let (ty, value) = self.expression(&switch.value)?;
         let is_text = ty == JavaType::String;
-        if !is_text && (!ty.is_integral() || ty == JavaType::Long) {
+        let enumeration = self.classes.enumeration(ty);
+        if !is_text && enumeration.is_none() && (!ty.is_integral() || ty == JavaType::Long) {
             return switch
                 .value
                 .position
@@ -414,7 +427,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             let mut labels = Vec::new();
             for label in &case.labels {
-                let (value, text) = self.label(label, ty, texts.len())?;
+                let (value, text) = match enumeration {
+                    Some(class) => (self.constant_label(label, class)?, None),
+                    None => self.label(label, ty, texts.len())?,
+                };
                 if seen.contains(&value) || text.as_ref().is_some_and(|text| texts.contains(text)) {
                     return label
                         .position
@@ -452,9 +468,24 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         {
             self.leave_switch(is_expression, last.position)?;
         }
+        if is_expression && !has_default {
+            let count = enumeration.map(|class| self.constants(class).count());
+            if count != Some(seen.len()) {
+                return position.semantic(
+                    "a switch expression needs a `default` case, or all constants of an enum",
+                );
+            }
+            cases.push(hir::Case {
+                labels: Vec::new(),
+                is_default: true,
+                body: vec![hir::Statement::Unreachable],
+            });
+        }
         self.scope.truncate(outer);
         let value = if is_text {
             self.find_text(value, &texts)?
+        } else if enumeration.is_some() {
+            self.ordinal(ty, value)?
         } else {
             convert(value, ty, JavaType::Int)
         };
@@ -472,6 +503,39 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             target.at_break = merge(target.at_break.take(), state);
         }
         Ok(())
+    }
+
+    /// Lists the names and numbers of an enum's constants.
+    fn constants(&self, class: ClassIndex) -> impl Iterator<Item = (&'a str, i32)> {
+        let fields = &self.classes.list[class.0].source.fields;
+        fields.iter().filter_map(|field| match &field.value {
+            Some(Expression {
+                kind: ExpressionKind::EnumConstant { name, ordinal, .. },
+                ..
+            }) => Some((&**name, *ordinal)),
+            _ => None,
+        })
+    }
+
+    /// Checks a case label for a switch on an enum. Returns the number of the constant.
+    fn constant_label(&self, label: &Expression, class: ClassIndex) -> Result<Constant> {
+        let enumeration = &self.classes.list[class.0].name;
+        let ExpressionKind::Name(path) = &label.kind else {
+            return label
+                .position
+                .semantic(format!("case labels must be constants of `{enumeration}`"));
+        };
+        let [name] = &path[..] else {
+            return label
+                .position
+                .unsupported("case labels that name the enum of a constant");
+        };
+        match self.constants(class).find(|(other, _)| other == name) {
+            Some((_, ordinal)) => Ok(Constant::I32(ordinal)),
+            None => label
+                .position
+                .semantic(format!("enum `{enumeration}` has no constant `{name}`")),
+        }
     }
 
     /// Checks a case label for a switch on values of type `ty`. For strings, returns

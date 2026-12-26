@@ -143,6 +143,38 @@ fn failures_end_java_programs_like_exceptions() {
     });
 }
 
+/// The messages are those of `java`, with the same exception as above.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn misused_enums_end_java_programs_like_exceptions() {
+    let failures = [
+        (
+            "Level.valueOf(\"MID\");",
+            "IllegalArgumentException: No enum constant some.where.Enum0.Level.MID",
+        ),
+        ("Level.valueOf(null);", "NullPointerException: Name is null"),
+        (
+            "Level l = null; switch (l) { default: }",
+            "NullPointerException",
+        ),
+    ];
+    thread::scope(|scope| {
+        for (index, (code, message)) in failures.into_iter().enumerate() {
+            scope.spawn(move || {
+                let name = format!("Enum{index}");
+                let source = format!(
+                    "package some.where; class {name} {{ enum Level {{ LOW, HIGH }}
+                     public static void main(String[] args) {{ {code} }} }}"
+                );
+                let output = run_source(&format!("{name}.java"), &source);
+                assert_eq!(output.status.code(), Some(1), "{code}");
+                let expected = format!("Exception in thread \"main\" java.lang.{message}\n");
+                assert_eq!(text(&output.stderr), expected, "{code}");
+            });
+        }
+    });
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn arguments_reach_the_program() {

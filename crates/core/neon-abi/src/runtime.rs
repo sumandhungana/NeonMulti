@@ -170,6 +170,12 @@ pub const JAVA_IS_NUMBER: RuntimeFunction = java("neon_java_is_number", &[Ref], 
 /// Converts a string to the nearest `double`.
 pub const JAVA_PARSE_F64: RuntimeFunction = java("neon_java_parse_f64", &[Ref], F64);
 
+/// Returns the bits of a `float`, with the same ones for every NaN.
+pub const JAVA_BITS_F32: RuntimeFunction = java("neon_java_bits_f32", &[F32], I32);
+
+/// Returns the bits of a `double`, with the same ones for every NaN.
+pub const JAVA_BITS_F64: RuntimeFunction = java("neon_java_bits_f64", &[F64], I64);
+
 /// Converts a string to upper case.
 pub const JAVA_UPPER: RuntimeFunction = java("neon_java_upper", &[Ref], Ref);
 
@@ -227,6 +233,8 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_TEXT_F64,
     JAVA_IS_NUMBER,
     JAVA_PARSE_F64,
+    JAVA_BITS_F32,
+    JAVA_BITS_F64,
     JAVA_UPPER,
     JAVA_LOWER,
 ];

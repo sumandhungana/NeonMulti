@@ -1,12 +1,12 @@
 //! Parses tokens into the syntax tree.
 
 use crate::ast::{
-    BaseType, BinaryOp, Binding, Case, Class, Constructor, Expression, ExpressionKind, Field, File,
-    ForEach, Literal, Loop, Method, Parameter, Statement, StatementKind, Switch, TypeName, UnaryOp,
-    Variable,
+    BaseType, BinaryOp, Binding, Case, Class, ClassForm, Constructor, Expression, ExpressionKind,
+    Field, File, ForEach, Literal, Loop, Method, Parameter, Record, Statement, StatementKind,
+    StaticBlock, Switch, TypeName, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{self, Token, TokenKind};
 use crate::types::JavaType;
 
 type Result<T> = std::result::Result<T, JavaError>;
@@ -26,15 +26,7 @@ pub(crate) fn parse_library(tokens: Vec<Token>) -> Result<File> {
 }
 
 fn parse_as(tokens: Vec<Token>, is_library: bool) -> Result<File> {
-    let mut parser = Parser {
-        tokens,
-        next: 0,
-        depth: 0,
-        tallest: 0,
-        is_in_label: false,
-        is_library,
-    };
-    parser.source_file()
+    Parser::new(tokens, is_library).source_file()
 }
 
 #[derive(Default)]
@@ -61,9 +53,33 @@ struct Parser {
     /// Whether a `->` ends the current expression instead of starting a lambda.
     is_in_label: bool,
     is_library: bool,
+    /// The names of the package and of the classes around the next token.
+    path: Vec<String>,
 }
 
 impl Parser {
+    const fn new(tokens: Vec<Token>, is_library: bool) -> Self {
+        Self {
+            tokens,
+            next: 0,
+            depth: 0,
+            tallest: 0,
+            is_in_label: false,
+            is_library,
+            path: Vec::new(),
+        }
+    }
+
+    /// Creates a parser for code that the compiler adds because of the declaration at
+    /// `position`.
+    fn generated(position: Position, text: &str) -> Result<Self> {
+        let mut tokens = lexer::tokenize(text)?;
+        for token in &mut tokens {
+            token.position = position;
+        }
+        Ok(Self::new(tokens, false))
+    }
+
     // Token access
 
     fn kind_at(&self, offset: usize) -> &TokenKind {
@@ -159,6 +175,7 @@ impl Parser {
         if self.eat_keyword("package") {
             package = self.qualified_name()?;
             self.expect(";")?;
+            self.path.clone_from(&package);
         }
         loop {
             let position = self.position();
@@ -265,28 +282,36 @@ impl Parser {
 
     fn class_after_modifiers(&mut self, modifiers: &Modifiers) -> Result<Class> {
         let position = self.position();
-        match self.peek() {
-            TokenKind::Keyword("enum") => return position.unsupported("enums"),
-            TokenKind::Identifier(name) if name == "record" => {
-                return position.unsupported("records");
-            }
-            TokenKind::Identifier(name) if name == "sealed" || name == "non" => {
-                return position.unsupported("sealed classes");
-            }
-            _ => {}
+        if matches!(self.peek(), TokenKind::Identifier(name) if name == "sealed" || name == "non") {
+            return position.unsupported("sealed classes");
         }
+        let is_record = self.is_record();
+        let is_enum = !is_record && self.eat_keyword("enum");
         let is_interface = self.eat_keyword("interface");
-        if !is_interface && !self.eat_keyword("class") {
+        if is_record {
+            self.bump();
+        } else if !is_enum && !is_interface && !self.eat_keyword("class") {
             return self.expected("a class");
+        }
+        if (is_enum && modifiers.is_final) || ((is_enum || is_record) && modifiers.is_abstract) {
+            return position.syntax("enums and records cannot have this modifier");
         }
         let position = self.position();
         let name = self.identifier()?;
         if self.is_symbol("<") {
             return self.position().unsupported("generic classes");
         }
+        let form = if is_enum {
+            ClassForm::Enum
+        } else if is_record {
+            ClassForm::Record(Box::new(self.record_header()?))
+        } else {
+            ClassForm::Plain
+        };
+        let is_plain = !is_enum && !is_record;
         let mut superclass = None;
         let mut interfaces = Vec::new();
-        if !is_interface && self.eat_keyword("extends") {
+        if is_plain && !is_interface && self.eat_keyword("extends") {
             superclass = Some(self.base_type()?);
         }
         if self.eat_keyword(if is_interface {
@@ -303,38 +328,254 @@ impl Parser {
         let mut class = Class {
             name,
             position,
+            form,
             is_interface,
             is_abstract: modifiers.is_abstract || is_interface,
-            is_final: modifiers.is_final,
+            is_final: modifiers.is_final || is_record,
             superclass,
             interfaces,
             fields: Vec::new(),
+            static_blocks: Vec::new(),
             constructors: Vec::new(),
             methods: Vec::new(),
             nested: Vec::new(),
         };
+        self.path.push(class.name.clone());
+        if is_enum {
+            self.enum_constants(&mut class)?;
+        }
+        if let Some(record) = class.record() {
+            let field = |component: &Parameter| Field {
+                name: component.name.clone(),
+                position: component.position,
+                is_private: true,
+                is_final: true,
+                is_static: false,
+                ty: component.ty.clone(),
+                value: None,
+            };
+            class.fields = record.components.iter().map(field).collect();
+        }
+        self.members(&mut class)?;
+        if is_record {
+            add_record_methods(&mut class)?;
+        }
+        self.path.pop();
+        Ok(class)
+    }
+
+    /// Reads members up to the closing brace.
+    fn members(&mut self, class: &mut Class) -> Result<()> {
         while !self.eat("}") {
             if !self.eat(";") {
-                self.member(&mut class)?;
+                self.member(class)?;
             }
         }
-        Ok(class)
+        Ok(())
+    }
+
+    /// Whether a record is declared here. `record` can also be a name.
+    fn is_record(&self) -> bool {
+        matches!(self.peek(), TokenKind::Identifier(name) if name == "record")
+            && matches!(self.kind_at(1), TokenKind::Identifier(_))
+            && (self.is_symbol_at(2, "(") || self.is_symbol_at(2, "<"))
+    }
+
+    /// Reads the components of a record.
+    fn record_header(&mut self) -> Result<Record> {
+        let position = self.position();
+        self.expect("(")?;
+        let components = self.parameter_list()?;
+        for component in &components {
+            if component.is_final {
+                return component
+                    .position
+                    .syntax("the components of a record cannot have modifiers");
+            }
+            if matches!(
+                &*component.name,
+                "clone"
+                    | "finalize"
+                    | "getClass"
+                    | "hashCode"
+                    | "notify"
+                    | "notifyAll"
+                    | "toString"
+                    | "wait"
+            ) {
+                return component.position.semantic(format!(
+                    "a component of a record cannot have the name `{}`",
+                    component.name
+                ));
+            }
+        }
+        let constructor = Constructor {
+            position,
+            is_private: false,
+            parameters: components.clone(),
+            body: component_assignments(position, &components)?,
+        };
+        Ok(Record {
+            components,
+            constructor,
+        })
+    }
+
+    /// Reads the constants of an enum and adds what every enum has.
+    fn enum_constants(&mut self, class: &mut Class) -> Result<()> {
+        let own_type = TypeName {
+            position: class.position,
+            base: BaseType::Class(vec![class.name.clone()]),
+            dimensions: 0,
+        };
+        let mut ordinal = 0;
+        while !self.is_symbol(";") && !self.is_symbol("}") {
+            while self.is_symbol("@") {
+                self.annotation(&mut Modifiers::default())?;
+            }
+            let position = self.position();
+            let name = self.identifier()?;
+            let arguments = if self.eat("(") {
+                self.arguments()?
+            } else {
+                Vec::new()
+            };
+            let body = if self.eat("{") {
+                Some(self.constant_body(class, position)?)
+            } else {
+                None
+            };
+            let kind = ExpressionKind::EnumConstant {
+                name: name.clone(),
+                ordinal,
+                arguments,
+                body,
+            };
+            class.fields.push(Field {
+                name,
+                position,
+                is_private: false,
+                is_final: true,
+                is_static: true,
+                ty: own_type.clone(),
+                value: Some(self.build(position, kind)?),
+            });
+            ordinal += 1;
+            if !self.eat(",") {
+                break;
+            }
+        }
+        if !self.eat(";") && !self.is_symbol("}") {
+            return self.expected("`,`, `;` or `}`");
+        }
+        // Without other objects, an enum may leave methods to its constants.
+        class.is_abstract = !class.nested.is_empty() && class.nested.len() == class.fields.len();
+        class.is_final = class.nested.is_empty();
+
+        let names: Vec<&str> = class.fields.iter().map(|field| &*field.name).collect();
+        let text = format!(
+            "private static final {name}[] $VALUES = {{{names}}};
+             public static {name}[] values() {{
+                 {name}[] $copy = new {name}[$VALUES.length];
+                 for (int $i = 0; $i < $copy.length; $i++) $copy[$i] = $VALUES[$i];
+                 return $copy;
+             }}
+             public static {name} valueOf(String $name) {{
+                 for ({name} $value : $VALUES) if ($value.name().equals($name)) return $value;
+                 $missing($name, \"{path}\");
+                 return null;
+             }}
+             public final int compareTo({name} $other) {{ return ordinal() - $other.ordinal(); }}",
+            name = class.name,
+            names = names.join(", "),
+            path = self.path.join("."),
+        );
+        add_members(class, &text)
+    }
+
+    /// Reads the body of an enum constant after the opening brace. Returns the name of
+    /// the class for it, which is a number as in Java, so that programs cannot use it.
+    fn constant_body(&mut self, class: &mut Class, position: Position) -> Result<String> {
+        let name = (class.nested.len() + 1).to_string();
+        let mut body = Class {
+            name: name.clone(),
+            position,
+            form: ClassForm::ConstantBody,
+            is_interface: false,
+            is_abstract: false,
+            is_final: true,
+            superclass: None,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            static_blocks: Vec::new(),
+            constructors: Vec::new(),
+            methods: Vec::new(),
+            nested: Vec::new(),
+        };
+        self.path.push(name.clone());
+        self.nested(|parser| parser.members(&mut body))?;
+        self.path.pop();
+        class.nested.push(body);
+        Ok(name)
     }
 
     fn member(&mut self, class: &mut Class) -> Result<()> {
         let mut modifiers = self.modifiers()?;
         let position = self.position();
+        let is_record = self.is_record();
         match self.peek() {
             TokenKind::Keyword("class") if !modifiers.is_static && !class.is_interface => {
                 return position.unsupported("inner classes (add `static`)");
             }
-            TokenKind::Keyword("class" | "interface" | "enum") => {
+            _ if is_record
+                || matches!(
+                    self.peek(),
+                    TokenKind::Keyword("class" | "interface" | "enum")
+                ) =>
+            {
                 let nested = self.nested(|parser| parser.class_after_modifiers(&modifiers))?;
                 class.nested.push(nested);
                 return Ok(());
             }
-            TokenKind::Symbol("{") => return position.unsupported("initializer blocks"),
+            TokenKind::Symbol("{") => {
+                if class.is_interface || class.record().is_some() && !modifiers.is_static {
+                    return position.syntax("initializer blocks are not allowed here");
+                }
+                if modifiers.is_public
+                    || modifiers.is_private
+                    || modifiers.is_final
+                    || modifiers.is_abstract
+                {
+                    return position.syntax("an initializer block cannot have this modifier");
+                }
+                if !modifiers.is_static {
+                    return position.unsupported("initializer blocks without `static`");
+                }
+                class.static_blocks.push(StaticBlock {
+                    position,
+                    field_count: class.fields.len(),
+                    body: self.block()?,
+                });
+                return Ok(());
+            }
             TokenKind::Symbol("<") => return position.unsupported("generic methods"),
+            TokenKind::Identifier(name)
+                if *name == class.name && class.record().is_some() && self.is_symbol_at(1, "{") =>
+            {
+                self.bump();
+                let mut body = self.block()?;
+                if let Some(record) = class.record() {
+                    let parameters = record.components.clone();
+                    body.extend(component_assignments(position, &parameters)?);
+                    class.constructors.push(Constructor {
+                        position,
+                        is_private: modifiers.is_private,
+                        parameters,
+                        body,
+                    });
+                }
+                return Ok(());
+            }
             TokenKind::Identifier(name) if self.is_symbol_at(1, "(") => {
                 if *name != class.name || class.is_interface {
                     return position.syntax("a method needs a result type");
@@ -342,12 +583,15 @@ impl Parser {
                 if modifiers.is_static || modifiers.is_final {
                     return position.syntax("a constructor cannot have this modifier");
                 }
+                if class.is_enum() && modifiers.is_public {
+                    return position.syntax("the constructors of an enum are private");
+                }
                 self.bump();
                 self.bump();
                 let parameters = self.parameters()?;
                 class.constructors.push(Constructor {
                     position,
-                    is_private: modifiers.is_private,
+                    is_private: modifiers.is_private || class.is_enum(),
                     parameters,
                     body: self.block()?,
                 });
@@ -369,6 +613,9 @@ impl Parser {
             if class.is_interface {
                 modifiers.is_static = true;
                 modifiers.is_final = true;
+            }
+            if class.record().is_some() && !modifiers.is_static {
+                return position.syntax("fields of a record besides its components must be static");
             }
             return self.fields(&modifiers, &ty, position, name, &mut class.fields);
         }
@@ -407,21 +654,32 @@ impl Parser {
 
     /// Reads parameters and a `throws` clause after the opening parenthesis.
     fn parameters(&mut self) -> Result<Vec<Parameter>> {
-        let mut parameters = Vec::new();
-        if !self.eat(")") {
-            loop {
-                parameters.push(self.parameter()?);
-                if self.eat(")") {
-                    break;
-                }
-                self.expect(",")?;
-            }
-        }
+        let parameters = self.parameter_list()?;
         // Without `try`, declaring exceptions has no effect.
         if self.eat_keyword("throws") {
             self.qualified_name()?;
             while self.eat(",") {
                 self.qualified_name()?;
+            }
+        }
+        Ok(parameters)
+    }
+
+    /// Reads parameters after the opening parenthesis.
+    fn parameter_list(&mut self) -> Result<Vec<Parameter>> {
+        let mut parameters = Vec::new();
+        if !self.eat(")") {
+            loop {
+                let parameter = self.parameter()?;
+                let (position, is_variable) = (parameter.position, parameter.is_variable);
+                parameters.push(parameter);
+                if self.eat(")") {
+                    break;
+                }
+                self.expect(",")?;
+                if is_variable {
+                    return position.syntax("only the last parameter can have `...`");
+                }
             }
         }
         Ok(parameters)
@@ -468,7 +726,9 @@ impl Parser {
         ty.dimensions += usize::from(is_variable);
         let position = self.position();
         let name = self.identifier()?;
-        self.brackets(&mut ty);
+        if !is_variable {
+            self.brackets(&mut ty);
+        }
         Ok(Parameter {
             name,
             position,
@@ -735,6 +995,9 @@ impl Parser {
     fn declaration(&mut self) -> Result<Option<Statement>> {
         if self.is_yield() {
             return Ok(None);
+        }
+        if self.is_record() {
+            return self.position().unsupported("local classes");
         }
         let position = self.position();
         let is_final = self.eat_keyword("final");
@@ -1035,6 +1298,7 @@ impl Parser {
             | ExpressionKind::SuperCall { arguments, .. }
             | ExpressionKind::New(_, arguments)
             | ExpressionKind::NewArray(_, arguments)
+            | ExpressionKind::EnumConstant { arguments, .. }
             | ExpressionKind::Elements(_, arguments) => {
                 height(&arguments.iter().collect::<Vec<_>>())
             }
@@ -1366,6 +1630,99 @@ impl Parser {
             _ => self.expected("an expression"),
         }
     }
+}
+
+/// Adds members that the compiler writes to a class.
+fn add_members(class: &mut Class, text: &str) -> Result<()> {
+    let mut parser = Parser::generated(class.position, text)?;
+    while *parser.peek() != TokenKind::End {
+        parser.member(class)?;
+    }
+    Ok(())
+}
+
+/// Creates the statements that assign a record's fields at the end of its constructor.
+fn component_assignments(position: Position, components: &[Parameter]) -> Result<Vec<Statement>> {
+    let assignments: String = components
+        .iter()
+        .map(|component| format!("this.{0} = {0}; ", component.name))
+        .collect();
+    Parser::generated(position, &format!("{{ {assignments}}}"))?.block()
+}
+
+/// Adds the methods that a record has unless it declares them itself.
+fn add_record_methods(class: &mut Class) -> Result<()> {
+    let components = match class.record() {
+        Some(record) => record.components.clone(),
+        None => return Ok(()),
+    };
+    let declares = |class: &Class, name: &str| {
+        let mut methods = class.methods.iter();
+        methods.any(|method| method.name == name && method.parameters.is_empty())
+    };
+    for component in &components {
+        if !declares(class, &component.name) {
+            let name = &component.name;
+            add_members(
+                class,
+                &format!("public void {name}() {{ return this.{name}; }}"),
+            )?;
+            if let Some(accessor) = class.methods.last_mut() {
+                accessor.result = Some(component.ty.clone());
+            }
+        }
+    }
+
+    let record = class.name.clone();
+    if !declares(class, "toString") {
+        let mut text = String::new();
+        for (index, component) in components.iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            // Arrays are shown like any other object.
+            let cast = if component.ty.dimensions > 0 {
+                "(Object) "
+            } else {
+                ""
+            };
+            text += &format!("{separator}{0}=\" + {cast}this.{0} + \"", component.name);
+        }
+        let text = format!("public String toString() {{ return \"{record}[{text}]\"; }}");
+        add_members(class, &text)?;
+    }
+    if !declares(class, "hashCode") {
+        let steps: String = components
+            .iter()
+            .map(|component| format!("$hash = $hash * 31 + $hash(this.{}); ", component.name))
+            .collect();
+        let text = format!("public int hashCode() {{ int $hash = 0; {steps}return $hash; }}");
+        add_members(class, &text)?;
+    }
+    let takes_object = |parameter: &Parameter| {
+        parameter.ty.dimensions == 0
+            && matches!(&parameter.ty.base, BaseType::Class(path) if *path == ["Object"])
+    };
+    let has_equals = class.methods.iter().any(|method| {
+        method.name == "equals"
+            && matches!(&method.parameters[..], [parameter] if takes_object(parameter))
+    });
+    if !has_equals {
+        let steps: String = components
+            .iter()
+            .map(|component| {
+                let name = &component.name;
+                format!("if (!$same(this.{name}, $that.{name})) return false; ")
+            })
+            .collect();
+        let text = format!(
+            "public boolean equals(Object $other) {{
+                 if (!($other instanceof {record} $that)) return false;
+                 {steps}
+                 return true;
+             }}"
+        );
+        add_members(class, &text)?;
+    }
+    Ok(())
 }
 
 /// Checks that an expression can be the target of an assignment.

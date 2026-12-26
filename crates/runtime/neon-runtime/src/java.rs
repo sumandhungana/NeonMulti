@@ -233,6 +233,28 @@ pub unsafe extern "C" fn neon_java_parse_f64(text: Reference) -> f64 {
     parse_double(unsafe { units(text) }).unwrap_or(f64::NAN)
 }
 
+/// Implements `neon_abi::runtime::JAVA_BITS_F32`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_bits_f32(value: f32) -> i32 {
+    let bits = if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        value.to_bits()
+    };
+    bits.cast_signed()
+}
+
+/// Implements `neon_abi::runtime::JAVA_BITS_F64`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_bits_f64(value: f64) -> i64 {
+    let bits = if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        value.to_bits()
+    };
+    bits.cast_signed()
+}
+
 /// Parses a decimal number like `Double.parseDouble`.
 fn parse_double(units: &[u16]) -> Option<f64> {
     let text = String::from_utf16(units).ok()?;
@@ -370,6 +392,17 @@ mod tests {
         ] {
             assert_eq!(parse(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn returns_the_same_bits_for_every_nan() {
+        assert_eq!(neon_java_bits_f32(-1.5), 0xbfc0_0000_u32.cast_signed());
+        assert_eq!(neon_java_bits_f32(f32::from_bits(0xffc0_0001)), 0x7fc0_0000);
+        assert_eq!(neon_java_bits_f64(-0.0), i64::MIN);
+        assert_eq!(
+            neon_java_bits_f64(f64::from_bits(0xfff8_0000_0000_0001)),
+            0x7ff8_0000_0000_0000
+        );
     }
 
     #[test]

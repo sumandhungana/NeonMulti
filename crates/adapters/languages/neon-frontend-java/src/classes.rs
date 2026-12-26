@@ -238,11 +238,21 @@ impl<'a> Classes<'a> {
                     .unsupported(format!("the class `{}`", path.join("."))),
             },
         };
-        let mut superclass = (index.0 != 0).then_some(ClassIndex(0));
+        let mut superclass = match source.form {
+            ast::ClassForm::Plain => (index.0 != 0).then_some(OBJECT_CLASS),
+            ast::ClassForm::Enum => self.in_library("Enum"),
+            ast::ClassForm::Record(_) => self.in_library("Record"),
+            ast::ClassForm::ConstantBody => self.list[index.0].outer,
+        };
         if let Some(name) = &source.superclass {
             let class = find(name)?;
             let info = self.list[class.0].source;
-            if info.is_interface || info.is_final {
+            let is_implicit = [self.in_library("Enum"), self.in_library("Record")];
+            if info.is_interface
+                || info.is_final
+                || info.is_enum()
+                || is_implicit.contains(&Some(class))
+            {
                 return name.position.semantic(format!(
                     "`{}` is not a class that can be extended",
                     info.name
@@ -310,11 +320,6 @@ impl<'a> Classes<'a> {
                     .position
                     .semantic(format!("field `{}` is already defined", field.name));
             }
-            if field.is_static && field.is_final && field.value.is_none() {
-                return field
-                    .position
-                    .unsupported("final static fields without an initial value");
-            }
             let member = (!field.is_static).then(|| FieldIndex::from_raw(members));
             members += u32::from(member.is_some());
             fields.push(Field {
@@ -377,23 +382,17 @@ impl<'a> Classes<'a> {
 
         let mut constructors: Vec<Method<'a>> = Vec::new();
         for constructor in &source.constructors {
-            constructors.push(Method {
-                name: &source.name,
-                parameters: self.resolve_parameters(&constructor.parameters, index)?,
-                result: None,
-                is_private: constructor.is_private,
-                is_static: false,
-                is_public: false,
-                is_abstract: false,
-                is_final: false,
-                is_variable: constructor
-                    .parameters
-                    .iter()
-                    .any(|parameter| parameter.is_variable),
-                code: Code::Constructor(Some(constructor)),
-                target: Target::Function(Cell::new(None)),
-            });
+            constructors.push(self.constructor(index, constructor)?);
             require_new(&constructors, constructor.position)?;
+        }
+        if let Some(record) = source.record() {
+            check_accessors(record, &fields, &methods, source)?;
+            let implicit = self.constructor(index, &record.constructor)?;
+            let is_canonical = |other: &Method<'_>| other.parameters == implicit.parameters;
+            match constructors.iter().position(is_canonical) {
+                Some(canonical) => check_names(record, &source.constructors[canonical])?,
+                None => constructors.push(implicit),
+            }
         }
         if constructors.is_empty() {
             constructors.push(Method {
@@ -416,6 +415,29 @@ impl<'a> Classes<'a> {
         class.methods = methods;
         class.constructors = constructors;
         Ok(())
+    }
+
+    fn constructor(
+        &self,
+        class: ClassIndex,
+        source: &'a ast::Constructor,
+    ) -> Result<Method<'a>, JavaError> {
+        Ok(Method {
+            name: &self.list[class.0].source.name,
+            parameters: self.resolve_parameters(&source.parameters, class)?,
+            result: None,
+            is_private: source.is_private,
+            is_static: false,
+            is_public: false,
+            is_abstract: false,
+            is_final: false,
+            is_variable: source
+                .parameters
+                .iter()
+                .any(|parameter| parameter.is_variable),
+            code: Code::Constructor(Some(source)),
+            target: Target::Function(Cell::new(None)),
+        })
     }
 
     fn resolve_parameters(
@@ -661,6 +683,12 @@ impl<'a> Classes<'a> {
                     method.name
                 ));
             }
+            // `@Override` is also allowed on the methods that return a record's components.
+            is_overriding |= class.source.record().is_some_and(|record| {
+                let mut components = record.components.iter();
+                method.parameters.is_empty()
+                    && components.any(|component| component.name == method.name)
+            });
             if let Some(position) = source.override_position.filter(|_| !is_overriding) {
                 return position.semantic(format!(
                     "method `{}` does not override another one",
@@ -746,13 +774,28 @@ impl<'a> Classes<'a> {
     /// Whether creating an object of a class involves running a constructor.
     pub(crate) fn needs_constructor(&self, class: ClassIndex) -> bool {
         let info = &self.list[class.0];
-        let is_initialized =
-            |field: &Field<'_>| field.member.is_some() && field.source.value.is_some();
         !info.source.constructors.is_empty()
-            || info.fields.iter().any(is_initialized)
+            || info.source.record().is_some()
+            || self.initializes_fields(class)
             || info
                 .superclass
                 .is_some_and(|class| self.needs_constructor(class))
+    }
+
+    /// Whether a class gives initial values to fields of its objects.
+    pub(crate) fn initializes_fields(&self, class: ClassIndex) -> bool {
+        let is_initialized =
+            |field: &Field<'_>| field.member.is_some() && field.source.value.is_some();
+        self.list[class.0].fields.iter().any(is_initialized)
+    }
+
+    /// The class of a type, if it is an enum.
+    pub(crate) fn enumeration(&self, ty: JavaType) -> Option<ClassIndex> {
+        let JavaType::Class(class) = ty else {
+            return None;
+        };
+        let class = ClassIndex(class.index as usize);
+        self.list[class.0].source.is_enum().then_some(class)
     }
 
     /// Requests all methods and constructors of the program, so that all of them are
@@ -763,7 +806,11 @@ impl<'a> Classes<'a> {
                 continue;
             }
             let index = ClassIndex(index);
-            let has_constructor = !class.source.is_interface && self.needs_constructor(index);
+            let has_constructor = if class.source.is_constant_body() {
+                self.initializes_fields(index)
+            } else {
+                !class.source.is_interface && self.needs_constructor(index)
+            };
             let constructors = class.constructors.iter().filter(|_| has_constructor);
             let methods = class.methods.iter().filter(|method| !method.is_abstract);
             for method in methods.chain(constructors) {
@@ -817,8 +864,11 @@ impl<'a> Classes<'a> {
             let superclass = self.list[index].superclass;
             let depends = superclass.is_some_and(|class| initializers.contains(&class.0));
             let class = &mut self.list[index];
+            let blocks = &class.source.static_blocks;
+            let first_block = blocks.first().map(|block| block.field_count);
             let mut needs_code = false;
-            for field in &mut class.fields {
+            for (position, field) in class.fields.iter_mut().enumerate() {
+                needs_code |= first_block.is_some_and(|first| first <= position);
                 if field.constant.is_some() || field.member.is_some() {
                     continue;
                 }
@@ -835,7 +885,7 @@ impl<'a> Classes<'a> {
                     initial: initial.unwrap_or_else(|| field.ty.zero()),
                 });
             }
-            if needs_code || depends {
+            if needs_code || depends || first_block.is_some() {
                 initializers.push(index);
             }
         }
@@ -877,7 +927,7 @@ impl<'a> Classes<'a> {
         own.or_else(|| self.in_library(name).filter(|_| !name.starts_with('$')))
     }
 
-    fn find_nested(&self, outer: ClassIndex, name: &str) -> Option<ClassIndex> {
+    pub(crate) fn find_nested(&self, outer: ClassIndex, name: &str) -> Option<ClassIndex> {
         let is_match = |class: &Class<'_>| class.outer == Some(outer) && class.source.name == name;
         self.list.iter().position(is_match).map(ClassIndex)
     }
@@ -979,6 +1029,43 @@ fn require_new(methods: &[Method<'_>], position: Position) -> Result<(), JavaErr
     Ok(())
 }
 
+/// Checks the methods that a record declares to return its components, which are its
+/// first fields.
+fn check_accessors(
+    record: &ast::Record,
+    fields: &[Field<'_>],
+    methods: &[Method<'_>],
+    source: &ast::Class,
+) -> Result<(), JavaError> {
+    for (component, field) in record.components.iter().zip(fields) {
+        let is_accessor =
+            |method: &Method<'_>| method.name == component.name && method.parameters.is_empty();
+        if let Some(index) = methods.iter().position(is_accessor)
+            && let method = &methods[index]
+            && (!method.is_public || method.is_static || method.result != Some(field.ty))
+        {
+            return source.methods[index].position.semantic(format!(
+                "method `{}` must be public, not static, and return {}, like the component",
+                component.name, field.ty
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a constructor names its parameters like the components of the record.
+fn check_names(record: &ast::Record, constructor: &ast::Constructor) -> Result<(), JavaError> {
+    for (component, parameter) in record.components.iter().zip(&constructor.parameters) {
+        if component.name != parameter.name {
+            return parameter.position.semantic(format!(
+                "this parameter must be called `{}`, like the component of the record",
+                component.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Finds the runtime function behind a native library method.
 fn native(name: &str) -> Option<&'static RuntimeFunction> {
     runtime::find(&format!("neon_math_{name}"))
@@ -1011,6 +1098,7 @@ fn may_be_constant(expression: &ast::Expression) -> bool {
         | ast::ExpressionKind::Elements(..)
         | ast::ExpressionKind::Assign { .. }
         | ast::ExpressionKind::Step { .. }
+        | ast::ExpressionKind::EnumConstant { .. }
         | ast::ExpressionKind::Switch(_) => false,
     }
 }

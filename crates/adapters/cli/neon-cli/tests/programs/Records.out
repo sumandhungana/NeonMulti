@@ -1,0 +1,12 @@
+Point[x=3, y=4] 345.0Point[x=4, y=5]Point[x=0, y=0]
+true falsefalsefalsefalse97 true
+Range[low=2, high=9] 200 2true2 71
+All[a=true, b=-3, c=x, d=300, e=-70000, f=1099511627776, g=1.5, h=-0.1, i=text, j=null] -526534680
+-2075484508
+true false-2147483648 2146959360
+Square[side=1.5] has 2.25; Circle!2.0 has 12.0; true7false
+Pair[first=Pair[first=a, second=null], second=Pair[first=Point[x=3, y=4], second=HIGH]] truefalse3104
+Empty[] true0
+list: a b2none:truefalsetrue
+Text[s=t]Text[s=none]true
+Entry[level=LOW, at=Point[x=3, y=4]] truetrue

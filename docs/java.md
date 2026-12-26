@@ -15,10 +15,16 @@ To install and use it, see [getting-started.md](getting-started.md).
   number of classes per file; overloading and recursion.
 - Inheritance, abstract classes, interfaces with `default`, `static` and `private`
   methods, `super`, `@Override` and Java's rules for overriding.
+- Enums with fields, constructors, methods and bodies for constants; `values`, `valueOf`,
+  `name`, `ordinal` and `compareTo`; `switch` on them, without `default` in an expression
+  that lists all constants.
+- Records, with all constructors and methods that Java adds, and compact constructors.
+- Methods and constructors with a variable number of arguments, as in `int... numbers`.
 - `Object` with `equals`, `hashCode` and `toString`; the null-safe methods of `Objects`.
 - `instanceof`, also with a variable as in `o instanceof String s`, and casts.
 - `StringBuilder`.
-- Static fields, with initial values and the order in which Java initializes classes.
+- Static fields and `static` blocks, with initial values and the order in which Java
+  initializes classes.
 - `String`: literals, `+` and `+=`, `==`, `switch`, and the methods `length`, `charAt`,
   `isEmpty`, `isBlank`, `equals`, `equalsIgnoreCase`, `compareTo`, `hashCode`, `indexOf`,
   `lastIndexOf`, `contains`, `startsWith`, `endsWith`, `substring`, `trim`, `strip`,
@@ -31,7 +37,7 @@ To install and use it, see [getting-started.md](getting-started.md).
   and explicit conversions, constant expressions.
 - `if`, `while`, `do`, `for`, `break` and `continue` with labels, `return`.
 - `switch` as a statement and as an expression, with `:` and `->`, on `int`, `short`,
-  `byte` and `char`.
+  `byte`, `char`, `String` and enums.
 - From `Math`: `abs`, `max`, `min`, `signum`, `floor`, `ceil`, `rint`, `round`, `sqrt`,
   `cbrt`, `pow`, `exp`, `log`, `log10`, the trigonometric functions, `floorDiv`,
   `floorMod`, `toRadians`, `toDegrees`, `PI` and `E`.
@@ -60,7 +66,10 @@ Everything else is reported as "not supported yet" with its position.
 - `toUpperCase` and `toLowerCase` know a newer version of Unicode than Java 21 does. This
   affects 24 rare characters.
 - `Double.parseDouble` does not accept hexadecimal numbers.
-- Varargs methods can only be called with an array.
+- Numbers cannot be passed to a parameter like `Object... values`, nor can arrays of a class
+  whose superclass it takes.
+- Initializer blocks without `static`, and `getDeclaringClass` of enums, are missing.
+- `Enum` and `Record` can be used as types, but not `Comparable`.
 - Output is always UTF-8. Java may use another encoding on Windows.
 - Errors at run time do not print a stack trace. An error while a class is initialized
   is not wrapped in `ExceptionInInitializerError`.
@@ -80,7 +89,7 @@ Everything else is reported as "not supported yet" with its position.
 | J3 (done) | `String` values, arrays, `for` over arrays, program arguments | A managed heap in the runtime; arrays in the LLVM backend |
 | J4a (done) | Classes: fields, constructors, methods, static nested classes; `StringBuilder` | Objects in the LLVM backend |
 | J4b (done) | Inheritance, interfaces, abstract classes, `Object`, `instanceof` | Subtyping and type information in NIR |
-| J4c | Enums, records, `static` blocks, varargs | - |
+| J4c (done) | Enums, records, `static` blocks, varargs | - |
 | J5 | `throw`, `try`, `catch`, stack traces | Unwinding in the runtime and backend |
 | J6 | Generics, lambdas, core collections | J4 and J5 |
 

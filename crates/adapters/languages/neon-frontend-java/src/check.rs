@@ -106,10 +106,12 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
 
 /// Checks that final fields have a value if there is no constructor to assign it.
 fn check_final_fields(class: &Class<'_>) -> Result<()> {
-    if !class.source.constructors.is_empty() {
+    // The constructors of a record always assign its components.
+    if !class.source.constructors.is_empty() || class.source.record().is_some() {
         return Ok(());
     }
-    let is_blank = |field: &&ast::Field| field.is_final && field.value.is_none();
+    let is_blank =
+        |field: &&ast::Field| field.is_final && !field.is_static && field.value.is_none();
     match class.source.fields.iter().find(is_blank) {
         Some(field) => field.position.semantic(format!(
             "final field `{}` might not have been assigned",
@@ -242,17 +244,31 @@ pub(crate) enum Receiver {
     Text(hir::Expression),
 }
 
+/// The fields from a position on, either the static ones or those of objects. The two are
+/// initialized at different times.
+#[derive(Clone, Copy)]
+pub(crate) struct Pending {
+    pub(crate) first: usize,
+    pub(crate) is_static: bool,
+}
+
 pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) classes: &'c Classes<'a>,
     pub(crate) class: ClassIndex,
     /// The variable that holds the object, if the code belongs to one.
     pub(crate) this: Option<LocalId>,
     pub(crate) is_constructor: bool,
+    /// Whether the code belongs to the creation of an object, including the initial
+    /// values of its fields.
+    pub(crate) is_creating: bool,
+    /// Whether the code is a block that initializes the class.
+    pub(crate) is_static_block: bool,
     pub(crate) blanks: Vec<Blank>,
     /// Variables of `instanceof` patterns that still have to be declared in HIR.
     pub(crate) pattern_variables: Vec<LocalId>,
-    /// While initializing a field, its position. Later ones cannot be read yet.
-    pub(crate) field: Option<usize>,
+    /// While initializing a field or running a static block, the fields that cannot be
+    /// read yet.
+    pub(crate) pending: Option<Pending>,
     /// Whether this only looks for constants, so that no code may be requested.
     pub(crate) is_probing: bool,
     pub(crate) result: Option<JavaType>,
@@ -272,9 +288,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             class,
             this: None,
             is_constructor: false,
+            is_creating: false,
+            is_static_block: false,
             blanks: Vec::new(),
             pattern_variables: Vec::new(),
-            field: None,
+            pending: None,
             is_probing: false,
             result: None,
             locals: Vec::new(),
@@ -312,12 +330,23 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         is_constant.then_some(value)
     }
 
-    /// Checks the initial values of static fields. Returns statements that assign them,
-    /// except those of constants.
+    /// Checks the initial values of static fields and the static blocks. Returns statements
+    /// that assign the values, except those of constants, and run the blocks.
     pub(crate) fn static_values(&mut self) -> Result<Vec<hir::Statement>> {
         let classes = self.classes;
+        let class = &classes.list[self.class.0];
+        for (index, field) in class.fields.iter().enumerate() {
+            if field.source.is_static && field.source.is_final && field.source.value.is_none() {
+                let assigned = self.new_local(&field.source.name, JavaType::Boolean, false);
+                self.declare_blank(Variable::Static(self.class, index), assigned);
+            }
+        }
         let mut body = Vec::new();
-        for (index, field) in classes.list[self.class.0].fields.iter().enumerate() {
+        let mut blocks = class.source.static_blocks.iter().peekable();
+        for (index, field) in class.fields.iter().enumerate() {
+            while let Some(block) = blocks.next_if(|block| block.field_count <= index) {
+                body.push(self.static_block(block)?);
+            }
             let Some(value) = field
                 .source
                 .value
@@ -326,16 +355,39 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             else {
                 continue;
             };
-            self.field = Some(index);
+            self.pending = Some(Pending {
+                first: index,
+                is_static: true,
+            });
             let value = self.assigned_expression(value, field.ty)?;
             if let Some(global) = field.global {
                 let kind = hir::ExpressionKind::AssignGlobal(global, Box::new(value));
                 body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
             }
         }
-        self.field = None;
+        for block in blocks {
+            body.push(self.static_block(block)?);
+        }
+        self.pending = None;
+        self.check_blank_fields(class.source.position)?;
         self.declare_pattern_variables(&mut body);
         Ok(body)
+    }
+
+    fn static_block(&mut self, block: &'a ast::StaticBlock) -> Result<hir::Statement> {
+        self.pending = Some(Pending {
+            first: block.field_count,
+            is_static: true,
+        });
+        self.is_static_block = true;
+        let body = self.block(&block.body)?;
+        self.is_static_block = false;
+        if self.state.is_none() {
+            return block
+                .position
+                .semantic("a static block must be able to reach its end");
+        }
+        Ok(hir::Statement::Block(body))
     }
 
     /// Creates the function that initializes the class when it is first used.
@@ -406,6 +458,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         source: Option<&'a ast::Constructor>,
     ) -> Result<hir::Function> {
         let class = &self.classes.list[self.class.0];
+        self.is_creating = true;
         let this = self.declare_this();
         let mut types = String::new();
         if let Some(source) = source {
@@ -427,12 +480,34 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             call = Some((first.position, *is_super, &arguments[..]));
         }
         let is_delegated = matches!(call, Some((_, false, _)));
+        if let Some((position, true, _)) = call
+            && class.source.is_enum()
+        {
+            return position.semantic("the constructors of an enum cannot call `super(...)`");
+        }
+        if class.source.record().is_some() {
+            // The components are the fields of the object.
+            let components = class.fields.iter().filter(|field| field.member.is_some());
+            let parameters = self.locals[1..parameter_count].iter().map(|local| local.ty);
+            let is_canonical = components.map(|field| field.ty).eq(parameters);
+            if is_canonical && call.is_some() {
+                return position
+                    .semantic("the constructor for all components cannot call another one");
+            }
+            if !is_canonical && !is_delegated {
+                return position
+                    .semantic("other constructors of a record must begin with `this(...)`");
+            }
+        }
         // Without a call, the constructor of the superclass takes no arguments.
         let (position, _, arguments) = call.unwrap_or((position, true, &[]));
         let target = if is_delegated {
             Some(self.class)
         } else {
-            class.superclass
+            // Enums call their own constructor before that of a constant's body.
+            class
+                .superclass
+                .filter(|_| !class.source.is_constant_body())
         };
         if target == Some(OBJECT_CLASS) && !arguments.is_empty() {
             return position.semantic("the constructor of `Object` takes no arguments");
@@ -476,12 +551,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let (Some(member), Some(value)) = (field.member, &field.source.value) else {
                 continue;
             };
-            self.field = Some(index);
+            self.pending = Some(Pending {
+                first: index,
+                is_static: false,
+            });
             let value = Box::new(self.assigned_expression(value, field.ty)?);
             let kind = hir::ExpressionKind::SetField(Box::new(this.clone()), member, value);
             body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
         }
-        self.field = None;
+        self.pending = None;
         self.scope = scope;
         self.declare_pattern_variables(&mut body);
         Ok(body)
@@ -775,6 +853,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 return position.semantic("`{...}` needs a variable with an array type");
             }
             ExpressionKind::Switch(switch) => self.switch_expression(position, switch, None)?,
+            ExpressionKind::EnumConstant {
+                name,
+                ordinal,
+                arguments,
+                body,
+            } => self.enum_constant(position, (name, *ordinal), arguments, body.as_deref())?,
             ExpressionKind::Call { name, .. }
             | ExpressionKind::MethodCall { name, .. }
             | ExpressionKind::SuperCall { name, .. } => match self.call(source)? {

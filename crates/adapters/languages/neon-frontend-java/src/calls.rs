@@ -2,7 +2,7 @@
 //! make at run time.
 
 use neon_hir as hir;
-use neon_nir::{Constant, IntPredicate, Type};
+use neon_nir::{Constant, FieldIndex, IntPredicate, Type};
 
 use crate::ast::{self, Expression, ExpressionKind};
 use crate::check::{MethodChecker, Receiver, Result};
@@ -219,8 +219,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok((types, values))
     }
 
-    /// Chooses the method or constructor that takes arguments of the given types.
-    /// The first `hidden` types are not shown in messages.
+    /// Chooses the method or constructor that takes arguments of the given types. Also
+    /// returns whether the last arguments have to be collected in an array. The first
+    /// `hidden` types are not shown in messages.
     pub(crate) fn select(
         &self,
         position: Position,
@@ -228,24 +229,63 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         candidates: &[(ClassIndex, &Method<'a>)],
         types: &[JavaType],
         hidden: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         let widens = |from: &[JavaType], to: &[JavaType]| {
             from.len() == to.len() && from.iter().zip(to).all(|(from, to)| from.widens_to(*to))
         };
-        let applicable: Vec<_> = candidates
+        // Whether Java would also accept arguments that need an unsupported conversion.
+        let matches = |from: &[JavaType], to: &[JavaType], boxes: bool| {
+            let converts = |(from, to): (&JavaType, &JavaType)| {
+                from.widens_to(*to)
+                    || is_array_widening(*from, *to)
+                    || (boxes && !from.is_reference() && *to == OBJECT)
+            };
+            from.len() == to.len() && from.iter().zip(to).all(converts)
+        };
+        let accessible: Vec<_> = candidates
             .iter()
             .enumerate()
             .filter(|(_, (declaring, method))| !method.is_private || self.is_friend(*declaring))
-            .filter(|(_, (_, method))| widens(types, &method.parameters))
+            .map(|(index, (_, method))| (index, *method))
             .collect();
+        let mut applicable: Vec<_> = accessible
+            .iter()
+            .filter(|(_, method)| widens(types, &method.parameters))
+            .map(|(index, method)| (*index, method.parameters.clone()))
+            .collect();
+        // Java prefers methods that take the arguments as they are. Only without any does
+        // it collect the last ones in an array, after considering boxed numbers.
+        let collects = applicable.is_empty();
+        let mut others: Vec<Vec<JavaType>> = accessible
+            .iter()
+            .map(|(_, method)| &method.parameters)
+            .filter(|to| matches(types, to, collects) && !widens(types, to))
+            .cloned()
+            .collect();
+        if collects && others.is_empty() {
+            for (index, method) in &accessible {
+                // One more than there are arguments, which breaks ties.
+                let Some(expanded) = expanded(method, types.len() + 1) else {
+                    continue;
+                };
+                let used = &expanded[..types.len()];
+                if widens(types, used) {
+                    applicable.push((*index, expanded));
+                } else if matches(types, used, true) {
+                    others.push(expanded);
+                }
+            }
+        }
         // The most specific method could pass its arguments on to all others.
-        let method = applicable.iter().find(|(_, (_, method))| {
+        let mut specific = applicable.iter().filter(|(_, parameters)| {
             applicable
                 .iter()
-                .all(|(_, (_, other))| widens(&method.parameters, &other.parameters))
+                .all(|(_, other)| widens(parameters, other))
         });
-        if let Some((method, _)) = method {
-            return Ok(*method);
+        if let (Some((method, parameters)), None) = (specific.next(), specific.next())
+            && others.iter().all(|other| matches(parameters, other, false))
+        {
+            return Ok((*method, collects));
         }
         let info = &self.classes.list[class.0];
         let class_name = info.name.trim_start_matches('$');
@@ -254,6 +294,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .map_or(class_name, |(_, method)| method.name);
         let shown: Vec<String> = types[hidden..].iter().map(ToString::to_string).collect();
         let call = format!("{name}({})", shown.join(", "));
+        if !others.is_empty() {
+            return position.unsupported(format!(
+                "the method `{class_name}.{call}`, whose arguments need a conversion"
+            ));
+        }
         if !applicable.is_empty() {
             return position.semantic(format!("the call `{call}` is ambiguous"));
         }
@@ -262,9 +307,6 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         };
         if info.is_library || candidates.iter().any(takes_objects) {
             return position.unsupported(format!("the method `{class_name}.{call}`"));
-        }
-        if candidates.iter().any(|(_, method)| method.is_variable) {
-            return position.unsupported("calls with a variable number of arguments");
         }
         position.semantic(format!(
             "class `{class_name}` has no accessible method that matches `{call}`"
@@ -291,6 +333,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .collect();
         if candidates.is_empty() {
             let is_inherited = ["getClass", "clone", "notify", "notifyAll", "wait"].contains(&name);
+            let is_inherited =
+                is_inherited || (class.source.is_enum() && name == "getDeclaringClass");
             let is_incomplete = class.is_library && index != OBJECT_CLASS;
             return if is_incomplete || is_inherited {
                 position.unsupported(format!("the method `{class_name}.{name}`"))
@@ -325,7 +369,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let (argument_types, argument_values) = self.arguments(arguments)?;
         types.extend(argument_types);
         values.extend(argument_values);
-        let chosen = self.select(position, index, &candidates, &types, hidden)?;
+        let (chosen, collects) = self.select(position, index, &candidates, &types, hidden)?;
         let (declaring, method) = candidates[chosen];
         if is_super && method.is_abstract {
             return position.semantic(format!("method `{name}` of the superclass is abstract"));
@@ -338,11 +382,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return position.semantic(format!("method `{name}` needs an object"));
         }
 
-        let mut arguments: Vec<hir::Expression> = values
-            .into_iter()
-            .zip(types.iter().zip(&method.parameters))
-            .map(|(value, (&from, &to))| convert(value, from, to))
-            .collect();
+        let mut arguments = self.pass(method, collects, &types, values);
         // The class is initialized, and the object checked, after the arguments are
         // evaluated.
         let initialization = method
@@ -369,6 +409,42 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         };
         call.location = self.location(position);
         Ok((method.result, sequence(before, call)))
+    }
+
+    /// Converts arguments to the types of a method's parameters. If `collects`, the last
+    /// parameter takes an array of all arguments from there on.
+    fn pass(
+        &mut self,
+        method: &Method<'a>,
+        collects: bool,
+        types: &[JavaType],
+        mut values: Vec<hir::Expression>,
+    ) -> Vec<hir::Expression> {
+        let mut collected = None;
+        if collects
+            && let Some((&array, first)) = method.parameters.split_last()
+            && let Some(element) = array.element()
+        {
+            let rest = values.split_off(first.len());
+            let length = Box::new(constant(Constant::I64(
+                i64::try_from(rest.len()).unwrap_or(i64::MAX),
+            )));
+            let kind = hir::ExpressionKind::NewArray(array.heap_type(), length);
+            let mut statements = Vec::new();
+            let array = self.hold(array, expression(array.nir(), kind), &mut statements);
+            for (index, (value, &from)) in (0..).zip(rest.into_iter().zip(&types[first.len()..])) {
+                let index = Box::new(constant(Constant::I64(index)));
+                let value = Box::new(convert(value, from, element));
+                let kind = hir::ExpressionKind::ArraySet(Box::new(array.clone()), index, value);
+                statements.push(hir::Statement::Expression(expression(element.nir(), kind)));
+            }
+            collected = Some(sequence(statements, array));
+        }
+        let values = values.into_iter().zip(types.iter().zip(&method.parameters));
+        values
+            .map(|(value, (&from, &to))| convert(value, from, to))
+            .chain(collected)
+            .collect()
     }
 
     /// Calls exactly the given method on an object.
@@ -617,14 +693,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .map(|method| (class, method))
             .collect();
         let (types, values) = self.arguments(arguments)?;
-        let constructor = candidates[self.select(position, class, &candidates, &types, 0)?].1;
+        let (chosen, collects) = self.select(position, class, &candidates, &types, 0)?;
+        let constructor = candidates[chosen].1;
         if !classes.needs_constructor(class) {
             return Ok(None);
         }
-        let values = values
-            .into_iter()
-            .zip(types.iter().zip(&constructor.parameters))
-            .map(|(value, (&from, &to))| convert(value, from, to));
+        let values = self.pass(constructor, collects, &types, values);
         let arguments = [object].into_iter().chain(values).collect();
         let mut call = self.callee(class, constructor, arguments);
         call.location = self.location(position);
@@ -643,6 +717,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return self.new_string(position, ty, arguments);
         };
         let class = ClassIndex(class.index as usize);
+        if self.classes.list[class.0].source.is_enum() {
+            return position.semantic(format!("cannot create objects of {ty}, which is an enum"));
+        }
         if self.classes.list[class.0].source.is_abstract {
             return position.semantic(format!("cannot create objects of {ty}, which is abstract"));
         }
@@ -652,6 +729,71 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let call = self.construct(position, class, object.clone(), arguments)?;
         statements.extend(call.map(hir::Statement::Expression));
         Ok((ty, sequence(statements, object)))
+    }
+
+    /// Checks the creation of an enum constant, given its name and number, the arguments of
+    /// the constructor and the class for its body.
+    pub(crate) fn enum_constant(
+        &mut self,
+        position: Position,
+        (name, ordinal): (&str, i32),
+        arguments: &'a [Expression],
+        body: Option<&str>,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let classes = self.classes;
+        let own_type = classes.class_type(self.class);
+        let class = body
+            .and_then(|body| classes.find_nested(self.class, body))
+            .unwrap_or(self.class);
+        let ty = classes.class_type(class);
+        let mut statements: Vec<_> = self.initialization(class).into_iter().collect();
+        let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
+        let object = self.hold(ty, object, &mut statements);
+        let name = string(&name.encode_utf16().collect::<Vec<_>>());
+        for (field, value) in [
+            ("name", name),
+            ("ordinal", constant(Constant::I32(ordinal))),
+        ] {
+            let (field, ty) = self.enum_field(field);
+            let kind =
+                hir::ExpressionKind::SetField(Box::new(object.clone()), field, Box::new(value));
+            statements.push(hir::Statement::Expression(expression(ty.nir(), kind)));
+        }
+        let own = as_type(object.clone(), own_type);
+        let call = self.construct(position, self.class, own.clone(), arguments)?;
+        statements.extend(call.map(hir::Statement::Expression));
+        if class != self.class && classes.initializes_fields(class) {
+            let constructor = &classes.list[class.0].constructors[0];
+            let call = self.callee(class, constructor, vec![object]);
+            statements.push(hir::Statement::Expression(call));
+        }
+        Ok((own_type, sequence(statements, own)))
+    }
+
+    /// Finds a field of the library's class `Enum`.
+    fn enum_field(&self, name: &str) -> (FieldIndex, JavaType) {
+        let class = self.classes.in_library("Enum");
+        class
+            .and_then(|class| self.classes.find_field(class, name))
+            .and_then(|(class, field)| {
+                let field = &self.classes.list[class.0].fields[field];
+                Some((field.member?, field.ty))
+            })
+            .expect("the library has the fields that the compiler uses")
+    }
+
+    /// Creates an expression for the number of an enum constant, which is checked for null.
+    pub(crate) fn ordinal(
+        &mut self,
+        ty: JavaType,
+        value: hir::Expression,
+    ) -> Result<hir::Expression> {
+        let mut statements = Vec::new();
+        let value = self.hold(ty, value, &mut statements);
+        statements.push(self.check_null(&value)?);
+        let (field, ty) = self.enum_field("ordinal");
+        let kind = hir::ExpressionKind::GetField(Box::new(value), field);
+        Ok(sequence(statements, expression(ty.nir(), kind)))
     }
 
     /// Checks `new String(...)`, which always creates another string.
@@ -691,5 +833,29 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return self.switch_argument(source.position, switch);
         }
         self.expression(source)
+    }
+}
+
+/// The types of a method's parameters if the last one is replaced by its elements, as
+/// often as it takes to have `count` in total. `None` unless it was declared with `...`
+/// and at most the last of the `count` belongs to an argument that is missing.
+fn expanded(method: &Method<'_>, count: usize) -> Option<Vec<JavaType>> {
+    let (last, first) = method.parameters.split_last()?;
+    if !method.is_variable || first.len() >= count {
+        return None;
+    }
+    let element = last.element()?;
+    let rest = std::iter::repeat_n(element, count - first.len());
+    Some(first.iter().copied().chain(rest).collect())
+}
+
+/// Whether Java converts between two array types because it converts between the types of
+/// their elements, which is not supported yet.
+fn is_array_widening(from: JavaType, to: JavaType) -> bool {
+    match (from.element(), to.element()) {
+        (Some(from), Some(to)) => {
+            from.is_reference() && from != to && (from.widens_to(to) || is_array_widening(from, to))
+        }
+        _ => false,
     }
 }

@@ -41,15 +41,22 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         self.state.as_ref().is_none_or(certain)
     }
 
-    /// Checks that the constructor has assigned all final fields.
+    /// Checks that the constructor, or the initialization of the class, has assigned all
+    /// final fields.
     pub(crate) fn check_blank_fields(&self, position: Position) -> Result<()> {
         for blank in &self.blanks {
-            if let Variable::Member(class, index) = blank.variable
-                && !self.is_certain(blank.assigned)
-            {
-                let name = &self.classes.list[class.0].fields[index].source.name;
-                return position
-                    .semantic(format!("final field `{name}` might not have been assigned"));
+            let (class, index, is_static) = match blank.variable {
+                Variable::Member(class, index) => (class, index, false),
+                Variable::Static(class, index) => (class, index, true),
+                Variable::Local(_) => continue,
+            };
+            if !self.is_certain(blank.assigned) {
+                let field = self.classes.list[class.0].fields[index].source;
+                let position = if is_static { field.position } else { position };
+                return position.semantic(format!(
+                    "final field `{}` might not have been assigned",
+                    field.name
+                ));
             }
         }
         Ok(())
@@ -62,7 +69,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         name: &str,
         position: Position,
     ) -> Result<()> {
-        let found = self.blanks.iter().find(|blank| blank.variable == variable);
+        // Final static fields can only be assigned by their name alone.
+        let is_qualified = matches!(variable, Variable::Static(..)) && name.contains('.');
+        let mut blanks = self.blanks.iter().filter(|_| !is_qualified);
+        let found = blanks.find(|blank| blank.variable == variable);
         let Some(blank) = found.filter(|blank| self.is_certain(blank.unassigned)) else {
             return position.semantic(format!("cannot assign the final variable `{name}`"));
         };
@@ -247,9 +257,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         // at different times, so only fields of the same kind matter.
         let is_early = class == self.class
             && path.len() == 1
-            && self.field.is_some_and(|current| {
-                let current_field = &self.classes.list[self.class.0].fields[current];
-                index >= current && current_field.member.is_some() == field.member.is_some()
+            && self.pending.is_some_and(|pending| {
+                index >= pending.first && pending.is_static == field.member.is_none()
             });
         if is_early {
             let name = path.join(".");
@@ -259,12 +268,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if let Some(value) = &field.constant {
             return Ok((ty, expression(ty.nir(), value.clone())));
         }
+        self.check_enum_field(variable, position)?;
+        let mut blanks = self.blanks.iter();
+        let is_unassigned = blanks
+            .find(|blank| blank.variable == variable)
+            .is_some_and(|blank| !self.is_certain(blank.assigned));
+        if is_unassigned && (field.member.is_some() || path.len() == 1) {
+            return unassigned("final field");
+        }
         let kind = match (field.member, field.global) {
             (Some(member), _) => {
-                let blank = self.blanks.iter().find(|blank| blank.variable == variable);
-                if blank.is_some_and(|blank| !self.is_certain(blank.assigned)) {
-                    return unassigned("final field");
-                }
                 hir::ExpressionKind::GetField(Box::new(self.this(position)?), member)
             }
             (None, Some(global)) => hir::ExpressionKind::Global(global),
@@ -272,6 +285,27 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             (None, None) => return position.semantic("this field is not constant"),
         };
         Ok((ty, expression(ty.nir(), kind)))
+    }
+
+    /// Checks that code which creates the constants of an enum does not use its static
+    /// fields, since those are initialized later.
+    fn check_enum_field(&self, variable: Variable, position: Position) -> Result<()> {
+        let Variable::Static(class, index) = variable else {
+            return Ok(());
+        };
+        let info = &self.classes.list[class.0];
+        let field = &info.fields[index];
+        if self.is_creating
+            && class == self.class
+            && info.source.is_enum()
+            && field.constant.is_none()
+        {
+            return position.semantic(format!(
+                "the static field `{}` cannot be used while the constants of the enum are created",
+                field.source.name
+            ));
+        }
+        Ok(())
     }
 
     /// The object that this code belongs to.
@@ -312,6 +346,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             _ => return position.syntax("only variables can be assigned"),
         };
+        self.check_enum_field(variable, position)?;
         let (is_final, ty) = match variable {
             Variable::Local(local) => {
                 let local = &self.locals[local.0];
