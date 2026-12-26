@@ -1,0 +1,14 @@
+# Rust
+/target/
+
+# Editors
+.idea/
+*.iml
+.vscode/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Operating systems
+.DS_Store
+Thumbs.db

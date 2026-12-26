@@ -1,0 +1,10 @@
+[package]
+name = "neon-nir"
+description = "NeonMulti typed SSA intermediate representation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

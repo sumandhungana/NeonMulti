@@ -1,0 +1,10 @@
+[package]
+name = "neon-abi"
+description = "NeonMulti native ABI contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
