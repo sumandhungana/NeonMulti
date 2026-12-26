@@ -423,7 +423,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Checks a value that has to be an `int` after promotion.
     pub(crate) fn int(&mut self, source: &'a Expression, usage: &str) -> Result<hir::Expression> {
-        let (ty, value) = self.expression(source)?;
+        let value = self.expression(source)?;
+        let (ty, value) = self.unbox(value);
         if ty.promoted() != JavaType::Int {
             return source
                 .position
@@ -602,9 +603,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Returns a call that initializes a class, if using it from here might be
     /// what triggers that.
     pub(crate) fn initialization(&self, class: ClassIndex) -> Option<hir::Statement> {
-        let initializer = self.classes.list[class.0].initializer?.function;
         // Code of a class runs after it and its superclasses have been initialized.
-        (!self.classes.is_subclass(self.class, class)).then(|| call_statement(initializer))
+        if self.classes.is_subclass(self.class, class) {
+            return None;
+        }
+        self.classes.initializer(class).map(call_statement)
     }
 
     /// Makes sure that the class of a variable is initialized before `value` is

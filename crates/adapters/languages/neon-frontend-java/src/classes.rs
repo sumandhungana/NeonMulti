@@ -104,12 +104,13 @@ pub(crate) struct Class<'a> {
     pub(crate) methods: Vec<Method<'a>>,
     pub(crate) constructors: Vec<Method<'a>>,
     pub(crate) initializer: Option<Initializer>,
+    /// The function that does so, once something requests it.
+    initializer_function: Cell<Option<FunctionIndex>>,
 }
 
 /// How a class is initialized if that needs code.
 #[derive(Clone, Copy)]
 pub(crate) struct Initializer {
-    pub(crate) function: FunctionIndex,
     /// The variable that keeps it from running twice.
     pub(crate) started: GlobalIndex,
     /// The variable for whether it ended with an exception.
@@ -223,6 +224,7 @@ impl<'a> Classes<'a> {
             ancestors: Vec::new(),
             member_count: 0,
             initializer: None,
+            initializer_function: Cell::new(None),
         });
         for (position, nested) in source.nested.iter().enumerate() {
             if source.nested[..position]
@@ -972,13 +974,23 @@ impl<'a> Classes<'a> {
                 });
                 GlobalIndex(self.globals.len() - 1)
             });
-            let function = self.request(ClassIndex(index), Code::Initializer);
-            self.list[index].initializer = Some(Initializer {
-                function,
-                started,
-                failed,
-            });
+            self.list[index].initializer = Some(Initializer { started, failed });
+            // Those of the library are requested when their class is used.
+            if !self.list[index].is_library {
+                self.initializer(ClassIndex(index));
+            }
         }
+    }
+
+    /// Returns the function that initializes a class, if there is one.
+    pub(crate) fn initializer(&self, class: ClassIndex) -> Option<FunctionIndex> {
+        let info = &self.list[class.0];
+        info.initializer?;
+        Some(info.initializer_function.get().unwrap_or_else(|| {
+            let function = self.request(class, Code::Initializer);
+            info.initializer_function.set(Some(function));
+            function
+        }))
     }
 
     fn request(&self, class: ClassIndex, code: Code<'a>) -> FunctionIndex {

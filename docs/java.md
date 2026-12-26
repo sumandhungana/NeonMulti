@@ -27,7 +27,11 @@ To install and use it, see [getting-started.md](getting-started.md).
   and `printStackTrace`; the common exceptions of `java.lang`, and `IOException`,
   `UncheckedIOException`, `FileNotFoundException`, `NoSuchElementException`,
   `InputMismatchException`, `ConcurrentModificationException` and `EmptyStackException`.
-- `Object` with `equals`, `hashCode` and `toString`; the null-safe methods of `Objects`.
+- Automatic conversion between primitive types and their classes, as in `Object o = 1`,
+  with the same shared objects for small numbers as in Java; the values, comparisons and
+  hash codes of `Integer`, `Double` and the others, and `Number`.
+- `Object` with `equals`, `hashCode` and `toString`; the null-safe methods of `Objects`,
+  and `Objects.hash`.
 - `instanceof`, also with a variable as in `o instanceof String s`, and casts.
 - `StringBuilder`.
 - Static fields and `static` blocks, with initial values and the order in which Java
@@ -65,15 +69,13 @@ Everything else is reported as "not supported yet" with its position.
   it eventually; see [ADR 11](adr/0011-allocate-without-freeing.md).
 - A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
   not name the modules of the classes. Arrays are only called `array` in messages.
-- Numbers cannot be converted to `Object`, nor arrays of a class to arrays of its
-  superclass.
+- Arrays of a class cannot be converted to arrays of its superclass.
+- An `Object` cannot be compared to a number with `==` without a cast.
 - Text joined from constant floating-point numbers, as in `"v" + 1.5`, is not a constant
   expression. It cannot be a `case` label, and `==` can differ.
 - `toUpperCase` and `toLowerCase` know a newer version of Unicode than Java 21 does. This
   affects 24 rare characters.
 - `Double.parseDouble` does not accept hexadecimal numbers.
-- Numbers cannot be passed to a parameter like `Object... values`, nor can arrays of a class
-  whose superclass it takes.
 - Initializer blocks without `static`, and `getDeclaringClass` of enums, are missing.
 - `Enum` and `Record` can be used as types, but not `Comparable`.
 - Output is always UTF-8. Java may use another encoding on Windows.
@@ -99,7 +101,10 @@ Everything else is reported as "not supported yet" with its position.
 | J4b (done) | Inheritance, interfaces, abstract classes, `Object`, `instanceof` | Subtyping and type information in NIR |
 | J4c (done) | Enums, records, `static` blocks, varargs | - |
 | J5 (done) | `throw`, `try`, `catch`, stack traces | Exceptions in HIR |
-| J6 | Generics, lambdas, core collections | J4 and J5 |
+| J6a (done) | Numbers and other primitive values as objects | J4 |
+| J6b | Generic classes and methods | J6a |
+| J6c | Lambdas, method references, anonymous classes | J6b |
+| J6d | Core collections, and `for` over them | J5 and J6b |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run
 for long, and can be added at any point after J4.

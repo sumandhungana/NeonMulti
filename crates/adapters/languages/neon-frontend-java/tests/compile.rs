@@ -302,10 +302,6 @@ fn rejects_invalid_switches() {
             "cannot convert boolean to int",
         ),
         (
-            "var x = switch (i) { case 1 -> 1; default -> true; };",
-            "unrelated types",
-        ),
-        (
             "i = switch (i) { default -> 1L; };",
             "cannot convert long to int",
         ),
@@ -861,7 +857,6 @@ fn compiles_calls_to_a_choice_only_where_there_is_one() {
 fn reports_unsupported_features_instead_of_guessing() {
     for (statements, about) in [
         ("Thread s = null;", "the class `Thread`"),
-        ("Object o = 1;", "converting int to Object"),
         (
             "Object[] o = new String[1];",
             "converting String[] to Object[]",
@@ -877,7 +872,6 @@ fn reports_unsupported_features_instead_of_guessing() {
         ),
         ("int[] a = {}; a.clone();", "the method `clone` of int[]"),
         ("\"a\".split(\",\");", "the method `String.split`"),
-        ("\"a\".equals(1);", "the method `String.equals(int)`"),
         ("i = $String.units(\"\");", "the method `$String.units`"),
         ("new Thread();", "the class `Thread`"),
         ("new T() { };", "anonymous classes"),
@@ -887,7 +881,6 @@ fn reports_unsupported_features_instead_of_guessing() {
             "a final variable in a loop",
         ),
         ("new T().getClass();", "the method `T.getClass`"),
-        ("new T().equals(1);", "the method `T.equals(int)`"),
         ("int[][][][][][][][][] a;", "this many dimensions"),
         ("java.util.List<String> s = null;", "generic types"),
         ("d = Math.random();", "the method `Math.random`"),
@@ -946,14 +939,9 @@ fn reports_unsupported_features_instead_of_guessing() {
             "class T { static void f(Thread s) {} }",
             "the class `Thread`",
         ),
-        // Java would create objects for the numbers.
         (
-            "class T { static void f(Object... s) { f(1, 2); } }",
-            "the method `T.f(int, int)`",
-        ),
-        (
-            "class T { static void f(int... s) {} static void f(Object o) { f(1); } }",
-            "the method `T.f(int)`",
+            "class T { boolean f(Object o) { return o == 1; } }",
+            "comparing Object to int",
         ),
         // Java would pass the array on, not put it into another one.
         (
@@ -1229,6 +1217,64 @@ fn checks_for_exceptions_only_after_calls_that_can_throw() {
     let caller = text.split("function @\"T.f()\"").nth(1).unwrap();
     let caller = caller.split("function").next().unwrap();
     assert!(caller.contains("call @"), "{text}");
+}
+
+#[test]
+fn accepts_boxing() {
+    assert_accepted(&[
+        "class T { Integer a = 1; Byte b = 2; Character c = 65; Short s = 'a'; Object o = 1, p = 'c'; Number n = 1.5; Long l = 1L; }",
+        "class T { void f(Integer a, Double d, Boolean b) { int i = a; long l = a; double x = a; if (b && !b) a++; d += a; a = b ? 1 : null; } }",
+        "class T { int f(Object o) { return (int) o + (Integer) o + (int) (Integer) 5; } long g(Integer i) { return (long) i; } }",
+        "class T { static void f(Object... s) { f(1, 2); f('a'); } static void g(int... s) { } static void g(Object o) { g(1); } }",
+        "class T { boolean f(Integer a, int b, Object o) { return a == b && a != null && o == a && a.equals(1) && a <= b; } }",
+        "class T { int f(Character c, Integer i) { switch (c) { case 'a': return 1; } return switch (i) { case 1 -> i; default -> 2; }; } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_boxing() {
+    for (statements, about) in [
+        ("Long x = 1;", "cannot convert int to Long"),
+        ("Integer x = 1L;", "cannot convert long to Integer"),
+        ("Byte x = 200;", "cannot convert int to Byte"),
+        ("Character x = i;", "cannot convert int to Character"),
+        ("Integer x = 'a';", "cannot convert char to Integer"),
+        ("Double x = 1;", "cannot convert int to Double"),
+        (
+            "Integer x = 1; byte y = x;",
+            "cannot convert Integer to byte",
+        ),
+        ("Integer x = 1; x += 1L;", "cannot convert long to Integer"),
+        ("Byte x = 1; x += 1;", "cannot convert int to Byte"),
+        (
+            "Integer x = 1; byte y = (byte) x;",
+            "cannot convert Integer to byte",
+        ),
+        ("Long x = (Long) 1;", "cannot convert int to Long"),
+        (
+            "b = (Integer) 1 == (Long) 1L;",
+            "does not apply to Integer and Long",
+        ),
+        ("Integer x = 1; if (x) v();", "must be boolean, not int"),
+        ("Boolean x = true; x++;", "need a numeric variable"),
+        ("Integer x = true;", "cannot convert boolean to Integer"),
+        ("Object x = 1; i = x;", "cannot convert Object to int"),
+        (
+            "Object x = 1; i = x + 1;",
+            "does not apply to Object and int",
+        ),
+        (
+            "Long x = 1L; int[] y = {1}; i = y[x];",
+            "must be an int, not long",
+        ),
+        (
+            "Long x = 1L; switch (x) { }",
+            "cannot switch on a value of type long",
+        ),
+        ("i = b ? 1 : \"a\";", "cannot convert Object to int"),
+    ] {
+        assert_rejected(compile_body(statements), Semantic, about);
+    }
 }
 
 #[test]

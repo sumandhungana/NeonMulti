@@ -12,6 +12,340 @@ class Object {
     }
 }
 
+// The classes from here to `Boolean` must stay in this order. The compiler creates their
+// objects with `valueOf` and reads the first field.
+abstract class Number {
+    public abstract int intValue();
+    public abstract long longValue();
+    public abstract float floatValue();
+    public abstract double doubleValue();
+    public byte byteValue() { return (byte) intValue(); }
+    public short shortValue() { return (short) intValue(); }
+}
+
+final class Byte extends Number {
+    private final byte value;
+    public Byte(byte value) { this.value = value; }
+    public byte byteValue() { return (byte) value; }
+    public short shortValue() { return (short) value; }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+    static Byte valueOf(byte a) {
+            if ($Cache.bytes == null) $Cache.bytes = new Byte[256];
+            Byte object = $Cache.bytes[(int) a + 128];
+            if (object == null) $Cache.bytes[(int) a + 128] = object = new Byte(a);
+            return object;
+    }
+    static int hashCode(byte a) { return a; }
+    static int compare(byte a, byte b) { return a - b; }
+    public boolean equals(Object other) { return other instanceof Byte that && value == that.value; }
+    static String toString(byte a) { return "" + a; }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Byte other) { return compare(value, other.value); }
+
+    static final byte MIN_VALUE = -128;
+    static final byte MAX_VALUE = 127;
+    static final int SIZE = 8;
+    static final int BYTES = 1;
+}
+
+final class Short extends Number {
+    private final short value;
+    public Short(short value) { this.value = value; }
+    public byte byteValue() { return (byte) value; }
+    public short shortValue() { return (short) value; }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+    static Short valueOf(short a) {
+        if (a >= -128 && a < 128) {
+            if ($Cache.shorts == null) $Cache.shorts = new Short[256];
+            Short object = $Cache.shorts[(int) a + 128];
+            if (object == null) $Cache.shorts[(int) a + 128] = object = new Short(a);
+            return object;
+        }
+        return new Short(a);
+    }
+    static int hashCode(short a) { return a; }
+    static int compare(short a, short b) { return a - b; }
+    public boolean equals(Object other) { return other instanceof Short that && value == that.value; }
+    static String toString(short a) { return "" + a; }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Short other) { return compare(value, other.value); }
+
+    static final short MIN_VALUE = -32768;
+    static final short MAX_VALUE = 32767;
+    static final int SIZE = 16;
+    static final int BYTES = 2;
+}
+
+final class Character {
+    private final char value;
+    public Character(char value) { this.value = value; }
+    public char charValue() { return value; }
+    static Character valueOf(char a) {
+        if (a < 128) {
+            if ($Cache.characters == null) $Cache.characters = new Character[128];
+            Character object = $Cache.characters[a];
+            if (object == null) $Cache.characters[a] = object = new Character(a);
+            return object;
+        }
+        return new Character(a);
+    }
+    static int hashCode(char a) { return a; }
+    static int compare(char a, char b) { return a - b; }
+    public boolean equals(Object other) { return other instanceof Character that && value == that.value; }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Character other) { return compare(value, other.value); }
+
+    static final char MIN_VALUE = '\u0000';
+    static final char MAX_VALUE = '\uffff';
+    static final int SIZE = 16;
+    static final int BYTES = 2;
+
+    static boolean isDigit(char c) { return $Text.digit(c) >= 0; }
+    static boolean isWhitespace(char c) {
+        return switch (c) {
+            case 9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 0x1680, 0x2028, 0x2029, 0x205f, 0x3000 -> true;
+            default -> c >= 0x2000 && c <= 0x200a && c != 0x2007;
+        };
+    }
+    static char toUpperCase(char c) {
+        // Greek letters with an iota below become two letters in text, but one here.
+        if (c >= 0x1f80 && c <= 0x1faf) return (char) (c | 8);
+        if (c == 0x1fb3 || c == 0x1fc3 || c == 0x1ff3) return (char) (c + 9);
+        String upper = $String.of(c).toUpperCase();
+        return upper.length() == 1 ? upper.charAt(0) : c;
+    }
+    static char toLowerCase(char c) {
+        if (c == 0x130) return 'i';
+        String lower = $String.of(c).toLowerCase();
+        return lower.length() == 1 ? lower.charAt(0) : c;
+    }
+    static String toString(char c) { return $String.of(c); }
+}
+
+final class Integer extends Number {
+    private final int value;
+    public Integer(int value) { this.value = value; }
+    public byte byteValue() { return (byte) value; }
+    public short shortValue() { return (short) value; }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+    static Integer valueOf(int a) {
+        if (a >= -128 && a < 128) {
+            if ($Cache.integers == null) $Cache.integers = new Integer[256];
+            Integer object = $Cache.integers[(int) a + 128];
+            if (object == null) $Cache.integers[(int) a + 128] = object = new Integer(a);
+            return object;
+        }
+        return new Integer(a);
+    }
+    static int hashCode(int a) { return a; }
+    static int compare(int a, int b) { return a < b ? -1 : a == b ? 0 : 1; }
+    public boolean equals(Object other) { return other instanceof Integer that && value == that.value; }
+    static Integer valueOf(String text) { return valueOf(parseInt(text)); }
+    static int signum(int a) { return a > 0 ? 1 : a < 0 ? -1 : 0; }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Integer other) { return compare(value, other.value); }
+
+    static final int MIN_VALUE = 0x80000000;
+    static final int MAX_VALUE = 0x7fffffff;
+    static final int SIZE = 32;
+    static final int BYTES = 4;
+
+    static int max(int a, int b) { return Math.max(a, b); }
+    static int min(int a, int b) { return Math.min(a, b); }
+    static int sum(int a, int b) { return a + b; }
+    static String toString(int a) { return "" + a; }
+    static int parseInt(String text) {
+        long value = $Text.parse(text);
+        if (value != (int) value) $Throw.number(text);
+        return (int) value;
+    }
+    static String toBinaryString(int a) { return $Text.bits(a & 0xffffffffL, 1); }
+    static String toOctalString(int a) { return $Text.bits(a & 0xffffffffL, 3); }
+    static String toHexString(int a) { return $Text.bits(a & 0xffffffffL, 4); }
+}
+
+final class Long extends Number {
+    private final long value;
+    public Long(long value) { this.value = value; }
+    public byte byteValue() { return (byte) value; }
+    public short shortValue() { return (short) value; }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+    static Long valueOf(long a) {
+        if (a >= -128 && a < 128) {
+            if ($Cache.longs == null) $Cache.longs = new Long[256];
+            Long object = $Cache.longs[(int) a + 128];
+            if (object == null) $Cache.longs[(int) a + 128] = object = new Long(a);
+            return object;
+        }
+        return new Long(a);
+    }
+    static int hashCode(long a) { return (int) (a ^ a >>> 32); }
+    static int compare(long a, long b) { return a < b ? -1 : a == b ? 0 : 1; }
+    public boolean equals(Object other) { return other instanceof Long that && value == that.value; }
+    static Long valueOf(String text) { return valueOf(parseLong(text)); }
+    static int signum(long a) { return a > 0 ? 1 : a < 0 ? -1 : 0; }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Long other) { return compare(value, other.value); }
+
+    static final long MIN_VALUE = 0x8000000000000000L;
+    static final long MAX_VALUE = 0x7fffffffffffffffL;
+    static final int SIZE = 64;
+    static final int BYTES = 8;
+
+    static long max(long a, long b) { return Math.max(a, b); }
+    static long min(long a, long b) { return Math.min(a, b); }
+    static long sum(long a, long b) { return a + b; }
+    static String toString(long a) { return "" + a; }
+    static long parseLong(String text) { return $Text.parse(text); }
+    static String toBinaryString(long a) { return $Text.bits(a, 1); }
+    static String toOctalString(long a) { return $Text.bits(a, 3); }
+    static String toHexString(long a) { return $Text.bits(a, 4); }
+}
+
+final class Float extends Number {
+    private final float value;
+    public Float(float value) { this.value = value; }
+    public byte byteValue() { return (byte) value; }
+    public short shortValue() { return (short) value; }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+    static Float valueOf(float a) { return new Float(a); }
+    static int floatToIntBits(float a) { return $Text.bits_f32(a); }
+    static int hashCode(float a) { return Record.$hash(a); }
+    static int compare(float a, float b) {
+        if (a < b) return -1;
+        if (a > b) return 1;
+        int x = floatToIntBits(a), y = floatToIntBits(b);
+        return x == y ? 0 : x < y ? -1 : 1;
+    }
+    public boolean equals(Object other) { return other instanceof Float that && Record.$same(value, that.value); }
+    public boolean isNaN() { return value != value; }
+    public boolean isInfinite() { return isInfinite(value); }
+    static String toString(float a) { return "" + a; }
+    static float sum(float a, float b) { return a + b; }
+    static float max(float a, float b) { return Math.max(a, b); }
+    static float min(float a, float b) { return Math.min(a, b); }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Float other) { return compare(value, other.value); }
+
+    static final float MIN_VALUE = 1.4e-45f;
+    static final float MAX_VALUE = 3.4028235e+38f;
+    static final float MIN_NORMAL = 1.17549435e-38f;
+    static final float POSITIVE_INFINITY = 1.0f / 0.0f;
+    static final float NEGATIVE_INFINITY = -1.0f / 0.0f;
+    static final float NaN = 0.0f / 0.0f;
+    static final int SIZE = 32;
+    static final int BYTES = 4;
+
+    static boolean isNaN(float a) { return a != a; }
+    static boolean isInfinite(float a) { return a == POSITIVE_INFINITY || a == NEGATIVE_INFINITY; }
+    static boolean isFinite(float a) { return a - a == 0; }
+}
+
+final class Double extends Number {
+    private final double value;
+    public Double(double value) { this.value = value; }
+    public byte byteValue() { return (byte) value; }
+    public short shortValue() { return (short) value; }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+    static Double valueOf(double a) { return new Double(a); }
+    static long doubleToLongBits(double a) { return $Text.bits_f64(a); }
+    static int hashCode(double a) { return Record.$hash(a); }
+    static int compare(double a, double b) {
+        if (a < b) return -1;
+        if (a > b) return 1;
+        long x = doubleToLongBits(a), y = doubleToLongBits(b);
+        return x == y ? 0 : x < y ? -1 : 1;
+    }
+    public boolean equals(Object other) { return other instanceof Double that && Record.$same(value, that.value); }
+    public boolean isNaN() { return value != value; }
+    public boolean isInfinite() { return isInfinite(value); }
+    static Double valueOf(String text) { return new Double(parseDouble(text)); }
+    static double sum(double a, double b) { return a + b; }
+    static double max(double a, double b) { return Math.max(a, b); }
+    static double min(double a, double b) { return Math.min(a, b); }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Double other) { return compare(value, other.value); }
+
+    static final double MIN_VALUE = 4.9e-324;
+    static final double MAX_VALUE = 1.7976931348623157e+308;
+    static final double MIN_NORMAL = 2.2250738585072014e-308;
+    static final double POSITIVE_INFINITY = 1.0 / 0.0;
+    static final double NEGATIVE_INFINITY = -1.0 / 0.0;
+    static final double NaN = 0.0 / 0.0;
+    static final int SIZE = 64;
+    static final int BYTES = 8;
+
+    static boolean isNaN(double a) { return a != a; }
+    static boolean isInfinite(double a) { return a == POSITIVE_INFINITY || a == NEGATIVE_INFINITY; }
+    static boolean isFinite(double a) { return a - a == 0; }
+    static String toString(double a) { return "" + a; }
+    static double parseDouble(String text) {
+        if (text.trim().isEmpty()) {
+            throw new NumberFormatException("empty String");
+        }
+        if ($Text.is_number(text) == 0) {
+            throw new NumberFormatException("For input string: \"" + text.trim() + "\"");
+        }
+        return $Text.parse_f64(text);
+    }
+}
+
+final class Boolean {
+    private final boolean value;
+    public Boolean(boolean value) { this.value = value; }
+    public boolean booleanValue() { return value; }
+    static final Boolean TRUE = new Boolean(true);
+    static final Boolean FALSE = new Boolean(false);
+    static Boolean valueOf(boolean a) { return a ? TRUE : FALSE; }
+    static Boolean valueOf(String text) { return valueOf(parseBoolean(text)); }
+    static int hashCode(boolean a) { return Record.$hash(a); }
+    static int compare(boolean a, boolean b) { return a == b ? 0 : a ? 1 : -1; }
+    static boolean logicalAnd(boolean a, boolean b) { return a & b; }
+    static boolean logicalOr(boolean a, boolean b) { return a | b; }
+    static boolean logicalXor(boolean a, boolean b) { return a ^ b; }
+    public boolean equals(Object other) { return other instanceof Boolean that && value == that.value; }
+    public int hashCode() { return hashCode(value); }
+    public String toString() { return "" + value; }
+    public int compareTo(Boolean other) { return compare(value, other.value); }
+
+    static boolean parseBoolean(String text) { return "true".equalsIgnoreCase(text); }
+    static String toString(boolean a) { return "" + a; }
+}
+
+// The objects for small numbers, of which there is only one each.
+class $Cache {
+    static Byte[] bytes;
+    static Short[] shorts;
+    static Character[] characters;
+    static Integer[] integers;
+    static Long[] longs;
+}
+
 class $Type {
     static native int identity(Object object);
     static native String type_name(Object object);
@@ -137,129 +471,6 @@ class Math {
     static native double cbrt(double a);
     static native double atan2(double y, double x);
     static native double pow(double base, double exponent);
-}
-
-class Byte {
-    static final byte MIN_VALUE = -128;
-    static final byte MAX_VALUE = 127;
-    static final int SIZE = 8;
-    static final int BYTES = 1;
-}
-
-class Short {
-    static final short MIN_VALUE = -32768;
-    static final short MAX_VALUE = 32767;
-    static final int SIZE = 16;
-    static final int BYTES = 2;
-}
-
-class Character {
-    static final char MIN_VALUE = '\u0000';
-    static final char MAX_VALUE = '\uffff';
-    static final int SIZE = 16;
-    static final int BYTES = 2;
-
-    static boolean isDigit(char c) { return $Text.digit(c) >= 0; }
-    static boolean isWhitespace(char c) {
-        return switch (c) {
-            case 9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 0x1680, 0x2028, 0x2029, 0x205f, 0x3000 -> true;
-            default -> c >= 0x2000 && c <= 0x200a && c != 0x2007;
-        };
-    }
-    static char toUpperCase(char c) {
-        // Greek letters with an iota below become two letters in text, but one here.
-        if (c >= 0x1f80 && c <= 0x1faf) return (char) (c | 8);
-        if (c == 0x1fb3 || c == 0x1fc3 || c == 0x1ff3) return (char) (c + 9);
-        String upper = $String.of(c).toUpperCase();
-        return upper.length() == 1 ? upper.charAt(0) : c;
-    }
-    static char toLowerCase(char c) {
-        if (c == 0x130) return 'i';
-        String lower = $String.of(c).toLowerCase();
-        return lower.length() == 1 ? lower.charAt(0) : c;
-    }
-    static String toString(char c) { return $String.of(c); }
-}
-
-class Integer {
-    static final int MIN_VALUE = 0x80000000;
-    static final int MAX_VALUE = 0x7fffffff;
-    static final int SIZE = 32;
-    static final int BYTES = 4;
-
-    static int max(int a, int b) { return Math.max(a, b); }
-    static int min(int a, int b) { return Math.min(a, b); }
-    static int sum(int a, int b) { return a + b; }
-    static String toString(int a) { return "" + a; }
-    static int parseInt(String text) {
-        long value = $Text.parse(text);
-        if (value != (int) value) $Throw.number(text);
-        return (int) value;
-    }
-    static String toBinaryString(int a) { return $Text.bits(a & 0xffffffffL, 1); }
-    static String toOctalString(int a) { return $Text.bits(a & 0xffffffffL, 3); }
-    static String toHexString(int a) { return $Text.bits(a & 0xffffffffL, 4); }
-}
-
-class Long {
-    static final long MIN_VALUE = 0x8000000000000000L;
-    static final long MAX_VALUE = 0x7fffffffffffffffL;
-    static final int SIZE = 64;
-    static final int BYTES = 8;
-
-    static long max(long a, long b) { return Math.max(a, b); }
-    static long min(long a, long b) { return Math.min(a, b); }
-    static long sum(long a, long b) { return a + b; }
-    static String toString(long a) { return "" + a; }
-    static long parseLong(String text) { return $Text.parse(text); }
-    static String toBinaryString(long a) { return $Text.bits(a, 1); }
-    static String toOctalString(long a) { return $Text.bits(a, 3); }
-    static String toHexString(long a) { return $Text.bits(a, 4); }
-}
-
-class Float {
-    static final float MIN_VALUE = 1.4e-45f;
-    static final float MAX_VALUE = 3.4028235e+38f;
-    static final float MIN_NORMAL = 1.17549435e-38f;
-    static final float POSITIVE_INFINITY = 1.0f / 0.0f;
-    static final float NEGATIVE_INFINITY = -1.0f / 0.0f;
-    static final float NaN = 0.0f / 0.0f;
-    static final int SIZE = 32;
-    static final int BYTES = 4;
-
-    static boolean isNaN(float a) { return a != a; }
-    static boolean isInfinite(float a) { return a == POSITIVE_INFINITY || a == NEGATIVE_INFINITY; }
-    static boolean isFinite(float a) { return a - a == 0; }
-}
-
-class Double {
-    static final double MIN_VALUE = 4.9e-324;
-    static final double MAX_VALUE = 1.7976931348623157e+308;
-    static final double MIN_NORMAL = 2.2250738585072014e-308;
-    static final double POSITIVE_INFINITY = 1.0 / 0.0;
-    static final double NEGATIVE_INFINITY = -1.0 / 0.0;
-    static final double NaN = 0.0 / 0.0;
-    static final int SIZE = 64;
-    static final int BYTES = 8;
-
-    static boolean isNaN(double a) { return a != a; }
-    static boolean isInfinite(double a) { return a == POSITIVE_INFINITY || a == NEGATIVE_INFINITY; }
-    static boolean isFinite(double a) { return a - a == 0; }
-    static String toString(double a) { return "" + a; }
-    static double parseDouble(String text) {
-        if (text.trim().isEmpty()) {
-            throw new NumberFormatException("empty String");
-        }
-        if ($Text.is_number(text) == 0) {
-            throw new NumberFormatException("For input string: \"" + text.trim() + "\"");
-        }
-        return $Text.parse_f64(text);
-    }
-}
-
-class Boolean {
-    static boolean parseBoolean(String text) { return "true".equalsIgnoreCase(text); }
-    static String toString(boolean a) { return "" + a; }
 }
 
 class String {
@@ -997,6 +1208,12 @@ final class StringBuilder {
 }
 
 class Objects {
+    static int hash(Object... values) {
+        if (values == null) return 0;
+        int hash = 1;
+        for (Object value : values) hash = 31 * hash + hashCode(value);
+        return hash;
+    }
     static boolean equals(Object a, Object b) { return a == b || a != null && a.equals(b); }
     static int hashCode(Object a) { return a == null ? 0 : a.hashCode(); }
     static String toString(Object a) { return "" + a; }

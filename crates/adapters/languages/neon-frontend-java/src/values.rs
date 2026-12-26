@@ -168,9 +168,7 @@ pub(crate) fn assignable(
         Ok(convert(value, from, to))
     } else {
         let elements = from.element().zip(to.element());
-        if (to == OBJECT && !from.is_reference())
-            || elements.is_some_and(|(from, to)| from.is_reference() && from.widens_to(to))
-        {
+        if elements.is_some_and(|(from, to)| from.is_reference() && from.widens_to(to)) {
             return position.unsupported(format!("converting {from} to {to}"));
         }
         position.semantic(format!("cannot convert {from} to {to} implicitly"))
@@ -194,18 +192,12 @@ pub(crate) fn narrows((from, value): (JavaType, Option<i64>), to: JavaType) -> b
             .is_some_and(|(low, high)| (low..=high).contains(&value))
 }
 
-/// The type of `?:`, given the types of both results and their constant values.
+/// The type of `?:` between primitive types, given their constant values.
 pub(crate) fn conditional_type(
     left: (JavaType, Option<i64>),
     right: (JavaType, Option<i64>),
 ) -> Option<JavaType> {
     if left.0 == right.0 {
-        return Some(left.0);
-    }
-    if left.0.is_reference() && left.0.widens_to(right.0) {
-        return Some(right.0);
-    }
-    if right.0.is_reference() && right.0.widens_to(left.0) {
         return Some(left.0);
     }
     if !left.0.is_numeric() || !right.0.is_numeric() {

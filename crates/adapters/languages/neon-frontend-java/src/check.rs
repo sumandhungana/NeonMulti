@@ -22,8 +22,8 @@ use crate::fold::{fold, integer_value};
 use crate::statements::{Expected, JumpTarget, State, merge};
 use crate::types::{JavaType, LONG};
 use crate::values::{
-    add_pieces, array_get, as_type, assignable, compare, conditional_type, constant, convert,
-    expression, runtime_statement, sequence, string, type_index, unary,
+    add_pieces, array_get, as_type, compare, conditional_type, constant, convert, expression,
+    runtime_statement, sequence, string, type_index, unary,
 };
 use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
@@ -189,8 +189,7 @@ fn start(classes: &Classes<'_>, class: ClassIndex, main: FunctionIndex) -> hir::
     let array = hir::ExpressionKind::NewArray(frames.heap_type(), length);
     let array = Box::new(expression(frames.nir(), array));
     let array = hir::ExpressionKind::AssignGlobal(call_stack(classes)[0], array);
-    let initializer = classes.list[class.0].initializer;
-    let initializer = initializer.map(|initializer| call_statement(initializer.function));
+    let initializer = classes.initializer(class).map(call_statement);
     let arguments = hir::Expression {
         ty: JavaType::String.array().map(JavaType::nir),
         kind: hir::ExpressionKind::RuntimeCall(
@@ -468,14 +467,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let class = &self.classes.list[self.class.0];
         let superclass = class
             .superclass
-            .and_then(|class| self.classes.list[class.0].initializer);
+            .and_then(|class| self.classes.initializer(class));
         if let Some(superclass) = superclass {
-            body.insert(0, call_statement(superclass.function));
+            body.insert(0, call_statement(superclass));
         }
-        if let Some(Initializer {
-            started, failed, ..
-        }) = class.initializer
-        {
+        if let Some(Initializer { started, failed }) = class.initializer {
             let set = |global| {
                 let kind = hir::ExpressionKind::AssignGlobal(
                     global,
@@ -972,7 +968,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
             },
             ExpressionKind::Unary(op, operand) if *op != UnaryOp::Not => {
-                let (ty, operand) = self.expression(operand)?;
+                let operand = self.expression(operand)?;
+                let (ty, operand) = self.unbox(operand);
                 unary(position, *op, ty, operand)?
             }
             ExpressionKind::Binary(BinaryOp::And | BinaryOp::Or, ..)
@@ -1009,16 +1006,23 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let value = checker.expression(value)?;
                 let (result, mut value) = checker.binary(position, *op, (ty, previous), value)?;
                 value.location = checker.location(position);
-                Ok(convert(value, result, ty))
+                if ty.is_reference() && result.boxed() != Some(ty) {
+                    return position.semantic(format!("cannot convert {result} to {ty}"));
+                }
+                Ok(if ty.is_reference() {
+                    checker.adapt(value, result, ty)
+                } else {
+                    convert(value, result, ty)
+                })
             })?,
             ExpressionKind::Step {
                 target,
                 is_increment,
                 is_prefix,
             } => self.update(target, !is_prefix, |checker, ty, previous| {
-                if !ty.is_numeric() {
+                let Some(primitive) = ty.primitive().filter(|ty| ty.is_numeric()) else {
                     return position.semantic("`++` and `--` need a numeric variable");
-                }
+                };
                 let op = if *is_increment {
                     BinaryOp::Add
                 } else {
@@ -1026,7 +1030,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 };
                 let one = (JavaType::Int, constant(Constant::I32(1)));
                 let (result, next) = checker.binary(position, op, (ty, previous), one)?;
-                Ok(convert(next, result, ty))
+                let next = convert(next, result, primitive);
+                Ok(checker.adapt(next, primitive, ty))
             })?,
             ExpressionKind::Cast(name, operand) => {
                 let ty = self.resolve(name)?;
@@ -1038,26 +1043,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let (from, operand) = self.expression(operand)?;
                 (ty, self.cast(operand, from, ty, position)?)
             }
-            ExpressionKind::Conditional(condition, then_value, else_value) => {
-                let (condition, if_true, if_false) = self.condition(condition)?;
-                self.state = if_true;
-                let (then_type, then_value) = self.expression(then_value)?;
-                let after_then = std::mem::replace(&mut self.state, if_false);
-                let (else_type, else_value) = self.expression(else_value)?;
-                self.state = merge(after_then, self.state.take());
-                let Some(ty) = conditional_type(
-                    (then_type, integer_value(&then_value)),
-                    (else_type, integer_value(&else_value)),
-                ) else {
-                    return position
-                        .unsupported(format!("`?:` between {then_type} and {else_type}"));
-                };
-                let kind = hir::ExpressionKind::Conditional(
-                    Box::new(condition),
-                    Box::new(convert(then_value, then_type, ty)),
-                    Box::new(convert(else_value, else_type, ty)),
-                );
-                (ty, fold(expression(ty.nir(), kind)))
+            ExpressionKind::Conditional(..) => {
+                let (ty, value, _) = self.conditional(source, None)?;
+                (ty, value)
             }
         };
         checked.location = self.location(position);
@@ -1087,24 +1075,101 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let (_, value) = self.switch_expression(source.position, switch, expected)?;
             return Ok(value);
         }
-        if let ExpressionKind::Conditional(condition, then_value, else_value) = &source.kind
-            && ty.is_reference()
-        {
-            // Each result is converted on its own.
-            let (condition, if_true, if_false) = self.condition(condition)?;
-            self.state = if_true;
-            let then_value = self.assigned_expression(then_value, ty)?;
-            let after_then = std::mem::replace(&mut self.state, if_false);
-            let else_value = self.assigned_expression(else_value, ty)?;
-            self.state = merge(after_then, self.state.take());
-            let kind = hir::ExpressionKind::Conditional(
-                Box::new(condition),
-                Box::new(then_value),
-                Box::new(else_value),
-            );
-            return Ok(expression(ty.nir(), kind));
+        if matches!(source.kind, ExpressionKind::Conditional(..)) && ty.is_reference() {
+            let (from, value, is_converted) = self.conditional(source, Some(ty))?;
+            return if is_converted {
+                Ok(value)
+            } else {
+                self.assignable(value, from, ty, source.position)
+            };
         }
         let (from, value) = self.expression(source)?;
-        assignable(value, from, ty, source.position)
+        self.assignable(value, from, ty, source.position)
+    }
+
+    /// Checks `?:`. If its results are neither all numbers nor all boolean, each is converted
+    /// to `expected` on its own, if that is given; also returns whether that is so.
+    fn conditional(
+        &mut self,
+        source: &'a Expression,
+        expected: Option<JavaType>,
+    ) -> Result<(JavaType, hir::Expression, bool)> {
+        let ExpressionKind::Conditional(condition, then_value, else_value) = &source.kind else {
+            if let (ExpressionKind::Switch(_), Some(ty)) = (&source.kind, expected) {
+                return Ok((ty, self.assigned_expression(source, ty)?, true));
+            }
+            let (ty, value) = self.expression(source)?;
+            return Ok((ty, value, false));
+        };
+        let position = source.position;
+        let (condition, if_true, if_false) = self.condition(condition)?;
+        self.state = if_true;
+        let (then_type, mut then_checked, then_converted) =
+            self.conditional(then_value, expected)?;
+        let after_then = std::mem::replace(&mut self.state, if_false);
+        let (else_type, mut else_checked, else_converted) =
+            self.conditional(else_value, expected)?;
+        self.state = merge(after_then, self.state.take());
+
+        let mut is_converted = then_converted || else_converted;
+        let mut ty = None;
+        if then_type == else_type {
+            ty = Some(then_type);
+        } else if let (Some(left), Some(right)) = (then_type.primitive(), else_type.primitive()) {
+            let left = (left, integer_value(&then_checked));
+            ty = conditional_type(left, (right, integer_value(&else_checked)));
+        }
+        if is_converted {
+            ty = None;
+        }
+        let ty = match (ty, expected) {
+            (Some(ty), _) => ty,
+            (None, Some(expected)) => {
+                if !then_converted {
+                    let position = then_value.position;
+                    then_checked = self.assignable(then_checked, then_type, expected, position)?;
+                }
+                if !else_converted {
+                    let position = else_value.position;
+                    else_checked = self.assignable(else_checked, else_type, expected, position)?;
+                }
+                is_converted = true;
+                expected
+            }
+            (None, None) => match then_type.common(else_type) {
+                Some(ty) => ty,
+                None => {
+                    return position
+                        .unsupported(format!("`?:` between {then_type} and {else_type}"));
+                }
+            },
+        };
+        if !is_converted {
+            then_checked = self.fit(then_checked, then_type, ty);
+            else_checked = self.fit(else_checked, else_type, ty);
+        }
+        let kind = hir::ExpressionKind::Conditional(
+            Box::new(condition),
+            Box::new(then_checked),
+            Box::new(else_checked),
+        );
+        let mut value = fold(expression(ty.nir(), kind));
+        value.location = self.location(position);
+        Ok((ty, value, is_converted))
+    }
+
+    /// Converts a result of `?:` or `switch` to the type of all results. Constants may
+    /// become narrower.
+    pub(crate) fn fit(
+        &mut self,
+        value: hir::Expression,
+        from: JavaType,
+        to: JavaType,
+    ) -> hir::Expression {
+        if from.is_reference() || to.is_reference() {
+            self.adapt(value, from, to)
+        } else {
+            convert(value, from, to)
+        }
     }
 }

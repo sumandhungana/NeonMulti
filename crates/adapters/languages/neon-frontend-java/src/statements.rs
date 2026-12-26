@@ -412,7 +412,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if expected.is_none() {
             self.set_type(local, ty);
             let mut types = found.iter().map(|&(from, _)| from);
-            convert_results(&mut statements, local, &mut types, ty);
+            convert_results(
+                &mut statements,
+                local,
+                ty,
+                &mut |value| match types.next() {
+                    Some(from) => self.fit(value, from, ty),
+                    None => value,
+                },
+            );
         }
         statements.insert(0, hir::Statement::Declare(local, None));
         let value = Box::new(expression(ty.nir(), hir::ExpressionKind::Local(local)));
@@ -428,7 +436,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         switch: &'a Switch,
         id: LoopId,
     ) -> Result<(Vec<hir::Statement>, State)> {
-        let (ty, value) = self.expression(&switch.value)?;
+        let value = self.expression(&switch.value)?;
+        let (ty, value) = self.unbox(value);
         let is_text = ty == JavaType::String;
         let enumeration = self.classes.enumeration(ty);
         if !is_text && enumeration.is_none() && (!ty.is_integral() || ty == JavaType::Long) {
@@ -755,21 +764,21 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         };
         let variable = self.declare(&statement.name, statement.position, ty, statement.is_final)?;
         self.assign(variable);
+        let local = self.new_local("element", element, true);
+        let value = expression(element.nir(), hir::ExpressionKind::Local(local));
+        let value = self.assignable(value, element, ty, statement.position)?;
         let id = self.push_target(&statement.labels, TargetKind::Loop(None));
         let body = self.body(&statement.body)?;
         let at_break = self.targets.pop().and_then(|target| target.at_break);
         // The array may be empty.
         self.state = merge(before, at_break);
 
-        if !element.widens_to(ty) {
-            return statement
-                .position
-                .semantic(format!("cannot convert {element} to {ty} implicitly"));
-        }
         checked.extend(self.for_each_index(id, &array, |index| {
             let kind = hir::ExpressionKind::ArrayGet(Box::new(array.clone()), Box::new(index));
-            let value = convert(expression(element.nir(), kind), element, ty);
-            let mut statements = vec![hir::Statement::Declare(variable, Some(value))];
+            let mut statements = vec![
+                hir::Statement::Declare(local, Some(expression(element.nir(), kind))),
+                hir::Statement::Declare(variable, Some(value)),
+            ];
             statements.extend(body);
             statements
         }));
@@ -835,7 +844,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 (test.0, self.state.clone(), if_false)
             }
             _ => {
-                let (ty, value) = self.expression(source)?;
+                let value = self.expression(source)?;
+                let (ty, value) = self.unbox(value);
                 if ty != JavaType::Boolean {
                     return source
                         .position
@@ -924,14 +934,19 @@ fn common_type(results: &[(JavaType, Option<i64>)]) -> Option<JavaType> {
     if results.iter().all(|&(ty, _)| ty == first) {
         return Some(first);
     }
-    if results.iter().all(|(ty, _)| ty.is_reference()) {
-        // One of the types that all others extend.
-        let mut types = results.iter().map(|&(ty, _)| ty);
-        return types.find(|&ty| results.iter().all(|(other, _)| other.widens_to(ty)));
-    }
-    if !results.iter().all(|(ty, _)| ty.is_numeric()) {
-        return None;
-    }
+    let primitive: Option<ResultTypes> = results
+        .iter()
+        .map(|&(ty, value)| Some((ty.primitive()?, value)))
+        .collect();
+    let is_boolean = |&(ty, _): &(JavaType, Option<i64>)| ty == JavaType::Boolean;
+    let results = match &primitive {
+        Some(results) if results.iter().all(is_boolean) => return Some(JavaType::Boolean),
+        Some(results) if !results.iter().any(is_boolean) => results,
+        _ => {
+            let mut types = results.iter().map(|&(ty, _)| ty);
+            return types.try_fold(JavaType::Null, JavaType::common);
+        }
+    };
     let contains = |wanted: JavaType| results.iter().any(|&(ty, _)| ty == wanted);
     for ty in [JavaType::Double, JavaType::Float, JavaType::Long] {
         if contains(ty) {
@@ -953,47 +968,46 @@ fn common_type(results: &[(JavaType, Option<i64>)]) -> Option<JavaType> {
 }
 
 /// Converts the values that a switch expression assigns to its result variable,
-/// given their types in textual order. Assignments of the same variable cannot
+/// using a function that is called for each in textual order. Assignments of the same variable cannot
 /// occur within expressions.
 fn convert_results(
     statements: &mut [hir::Statement],
     result: LocalId,
-    types: &mut impl Iterator<Item = JavaType>,
     to: JavaType,
+    convert: &mut dyn FnMut(hir::Expression) -> hir::Expression,
 ) {
     for statement in statements {
         match statement {
             hir::Statement::Expression(assignment) => {
                 if let hir::ExpressionKind::Assign(local, value) = &mut assignment.kind
                     && *local == result
-                    && let Some(from) = types.next()
                 {
                     let zero = expression(Type::Bool, hir::ExpressionKind::Local(result));
                     let previous = std::mem::replace(&mut **value, zero);
-                    **value = convert(previous, from, to);
+                    **value = convert(previous);
                     assignment.ty = Some(to.nir());
                 }
             }
-            hir::Statement::Block(statements) => convert_results(statements, result, types, to),
+            hir::Statement::Block(statements) => convert_results(statements, result, to, convert),
             hir::Statement::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                convert_results(then_body, result, types, to);
-                convert_results(else_body, result, types, to);
+                convert_results(then_body, result, to, convert);
+                convert_results(else_body, result, to, convert);
             }
             hir::Statement::Loop(statement) => {
-                convert_results(&mut statement.body, result, types, to);
+                convert_results(&mut statement.body, result, to, convert);
             }
             hir::Statement::Switch(switch) => {
                 for case in &mut switch.cases {
-                    convert_results(&mut case.body, result, types, to);
+                    convert_results(&mut case.body, result, to, convert);
                 }
             }
             hir::Statement::Try(statement) => {
-                convert_results(&mut statement.body, result, types, to);
-                convert_results(&mut statement.handler, result, types, to);
+                convert_results(&mut statement.body, result, to, convert);
+                convert_results(&mut statement.handler, result, to, convert);
             }
             hir::Statement::Declare(..)
             | hir::Statement::Throw(_)

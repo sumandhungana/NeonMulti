@@ -31,6 +31,22 @@ pub(crate) const OBJECT: JavaType = JavaType::Class(ClassType {
     ancestors: &[],
 });
 
+/// The primitive types with the classes for their values as objects. These follow `Object`
+/// and `Number` in the library, in this order.
+const WRAPPERS: [(JavaType, &str); 8] = [
+    (JavaType::Byte, "Byte"),
+    (JavaType::Short, "Short"),
+    (JavaType::Char, "Character"),
+    (JavaType::Int, "Integer"),
+    (JavaType::Long, "Long"),
+    (JavaType::Float, "Float"),
+    (JavaType::Double, "Double"),
+    (JavaType::Boolean, "Boolean"),
+];
+
+/// The position of the first of these classes.
+const FIRST_WRAPPER: u32 = 2;
+
 /// How many dimensions an array can have.
 const MAXIMUM_DIMENSIONS: u8 = 8;
 
@@ -246,6 +262,64 @@ impl JavaType {
             Self::Array(scalar, dimensions) => Some(Self::Array(scalar, dimensions - 1)),
             _ => None,
         }
+    }
+
+    /// The class for values of a primitive type as objects.
+    pub(crate) fn boxed(self) -> Option<Self> {
+        let mut wrappers = (FIRST_WRAPPER..).zip(WRAPPERS);
+        let (index, (_, name)) = wrappers.find(|&(_, (ty, _))| ty == self)?;
+        let is_number = !matches!(self, Self::Char | Self::Boolean);
+        Some(Self::Class(ClassType {
+            index,
+            is_interface: false,
+            is_final: true,
+            name,
+            ancestors: if is_number { &[0, 1] } else { &[0] },
+        }))
+    }
+
+    /// The primitive type whose values the objects of a class hold.
+    pub(crate) fn unboxed(self) -> Option<Self> {
+        let Self::Class(class) = self else {
+            return None;
+        };
+        let index = class.index.checked_sub(FIRST_WRAPPER)?;
+        let (ty, _) = WRAPPERS.get(usize::try_from(index).ok()?)?;
+        Some(*ty)
+    }
+
+    /// The type itself if it is primitive, or that of the values in its objects.
+    pub(crate) fn primitive(self) -> Option<Self> {
+        if self.is_reference() {
+            self.unboxed()
+        } else {
+            Some(self)
+        }
+    }
+
+    /// Whether a value converts implicitly, also between primitive types and objects.
+    pub(crate) fn adapts_to(self, to: Self) -> bool {
+        let adapts = |ty: Option<Self>| ty.is_some_and(|ty| ty.widens_to(to));
+        self.widens_to(to) || adapts(self.boxed()) || adapts(self.unboxed())
+    }
+
+    /// The type that suits two others for `?:` and `switch`, or `None` if that is not
+    /// known or cannot be expressed.
+    pub(crate) fn common(self, other: Self) -> Option<Self> {
+        let (left, right) = (self.boxed().unwrap_or(self), other.boxed().unwrap_or(other));
+        if left.widens_to(right) {
+            return Some(right);
+        }
+        if right.widens_to(left) {
+            return Some(left);
+        }
+        if let (Self::Class(left), Self::Class(right)) = (left, right) {
+            let mut shared = left.ancestors.iter();
+            if shared.any(|class| *class != 0 && right.ancestors.contains(class)) {
+                return None;
+            }
+        }
+        Some(OBJECT)
     }
 
     pub(crate) const fn is_reference(self) -> bool {

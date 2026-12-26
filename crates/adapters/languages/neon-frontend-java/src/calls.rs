@@ -11,18 +11,22 @@ use crate::error::Position;
 use crate::fold::integer_value;
 use crate::types::{JavaType, OBJECT};
 use crate::values::{
-    array_get, array_length, as_type, binary, cast, compare, constant, convert, expression, join,
-    sequence, string, type_index,
+    array_get, array_length, as_type, assignable, binary, cast, compare, constant, convert,
+    expression, join, narrows, sequence, string, type_index,
 };
 impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Creates a statement that ends the program if a reference is null.
     pub(crate) fn check_null(&self, reference: &hir::Expression) -> Result<hir::Statement> {
+        Ok(self.null_check(reference))
+    }
+
+    fn null_check(&self, reference: &hir::Expression) -> hir::Statement {
         let null = match reference.ty {
             Some(Type::Ref(heap_type)) => constant(Constant::NullRef(heap_type)),
             _ => constant(Constant::NullPtr),
         };
         let is_null = compare(IntPredicate::Eq, reference.clone(), null);
-        Ok(self.fail_if(is_null, "nullPointer", Vec::new()))
+        self.fail_if(is_null, "nullPointer", Vec::new())
     }
 
     /// Creates statements that end the program unless an array has an element at an
@@ -85,14 +89,91 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         self.callee(index, method, arguments)
     }
 
+    /// Converts a value that [adapts](JavaType::adapts_to) to a type.
+    pub(crate) fn adapt(
+        &mut self,
+        value: hir::Expression,
+        from: JavaType,
+        to: JavaType,
+    ) -> hir::Expression {
+        if from == JavaType::Null || from.is_reference() == to.is_reference() {
+            return convert(value, from, to);
+        }
+        let location = value.location;
+        let mut converted = if let (Some(class), JavaType::Class(info)) =
+            (from.boxed(), from.boxed().unwrap_or(from))
+        {
+            let index = ClassIndex(info.index as usize);
+            let methods = &self.classes.list[index.0].methods;
+            let mut methods = methods.iter();
+            let method = methods
+                .find(|method| method.name == "valueOf" && method.parameters == [from])
+                .expect("the library has the methods that the compiler uses");
+            let call = self.callee(index, method, vec![value]);
+            let initialization = self.initialization(index).into_iter().collect();
+            convert(sequence(initialization, call), class, to)
+        } else if let Some(primitive) = from.unboxed() {
+            let mut statements = Vec::new();
+            let object = self.hold(from, value, &mut statements);
+            statements.push(self.null_check(&object));
+            let kind = hir::ExpressionKind::GetField(Box::new(object), FieldIndex::from_raw(0));
+            let value = sequence(statements, expression(primitive.nir(), kind));
+            convert(value, primitive, to)
+        } else {
+            value
+        };
+        converted.location = location;
+        converted
+    }
+
+    /// Replaces an object that holds a primitive value by that value.
+    pub(crate) fn unbox(
+        &mut self,
+        (ty, value): (JavaType, hir::Expression),
+    ) -> (JavaType, hir::Expression) {
+        match ty.unboxed() {
+            Some(primitive) => (primitive, self.adapt(value, ty, primitive)),
+            None => (ty, value),
+        }
+    }
+
+    /// Converts a value as an assignment does.
+    pub(crate) fn assignable(
+        &mut self,
+        value: hir::Expression,
+        from: JavaType,
+        to: JavaType,
+        position: Position,
+    ) -> Result<hir::Expression> {
+        if from.adapts_to(to) {
+            return Ok(self.adapt(value, from, to));
+        }
+        // As in `Character c = 65`.
+        if let Some(primitive) = to.unboxed()
+            && narrows((from, integer_value(&value)), primitive)
+        {
+            let value = convert(value, from, primitive);
+            return Ok(self.adapt(value, primitive, to));
+        }
+        assignable(value, from, to, position)
+    }
+
     /// Checks any binary operator except `&&` and `||`.
     pub(crate) fn binary(
-        &self,
+        &mut self,
         position: Position,
         op: ast::BinaryOp,
-        lhs: (JavaType, hir::Expression),
-        rhs: (JavaType, hir::Expression),
+        mut lhs: (JavaType, hir::Expression),
+        mut rhs: (JavaType, hir::Expression),
     ) -> Result<(JavaType, hir::Expression)> {
+        let is_equality = matches!(op, ast::BinaryOp::Equal | ast::BinaryOp::NotEqual);
+        if !(is_equality && lhs.0.is_reference() && rhs.0.is_reference()) {
+            if is_equality && (lhs.0 == OBJECT || rhs.0 == OBJECT) {
+                return position.unsupported(format!("comparing {} to {}", lhs.0, rhs.0));
+            }
+            lhs = self.unbox(lhs);
+            rhs = self.unbox(rhs);
+        }
         let (ty, mut value) = binary(position, op, lhs, rhs)?;
         if let hir::ExpressionKind::CheckedDivide { rhs, on_zero, .. } = &mut value.kind
             && integer_value(rhs).is_none_or(|divisor| divisor == 0)
@@ -253,12 +334,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let widens = |from: &[JavaType], to: &[JavaType]| {
             from.len() == to.len() && from.iter().zip(to).all(|(from, to)| from.widens_to(*to))
         };
+        // Like `widens`, but also between primitive types and objects.
+        let adapts = |from: &[JavaType], to: &[JavaType]| {
+            from.len() == to.len() && from.iter().zip(to).all(|(from, to)| from.adapts_to(*to))
+        };
         // Whether Java would also accept arguments that need an unsupported conversion.
         let matches = |from: &[JavaType], to: &[JavaType], boxes: bool| {
             let converts = |(from, to): (&JavaType, &JavaType)| {
                 from.widens_to(*to)
                     || is_array_widening(*from, *to)
-                    || (boxes && !from.is_reference() && *to == OBJECT)
+                    || (boxes && from.adapts_to(*to))
             };
             from.len() == to.len() && from.iter().zip(to).all(converts)
         };
@@ -273,13 +358,23 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .filter(|(_, method)| widens(types, &method.parameters))
             .map(|(index, method)| (*index, method.parameters.clone()))
             .collect();
-        // Java prefers methods that take the arguments as they are. Only without any does
-        // it collect the last ones in an array, after considering boxed numbers.
+        // Java prefers methods that take the arguments as they are, then those that take
+        // them as objects or primitive values. Only without any does it collect the last ones
+        // in an array.
+        let boxes = applicable.is_empty();
+        if boxes {
+            applicable = accessible
+                .iter()
+                .filter(|(_, method)| adapts(types, &method.parameters))
+                .map(|(index, method)| (*index, method.parameters.clone()))
+                .collect();
+        }
         let collects = applicable.is_empty();
         let mut others: Vec<Vec<JavaType>> = accessible
             .iter()
             .map(|(_, method)| &method.parameters)
-            .filter(|to| matches(types, to, collects) && !widens(types, to))
+            .filter(|to| matches(types, to, boxes))
+            .filter(|to| !widens(types, to) && !(boxes && adapts(types, to)))
             .cloned()
             .collect();
         if collects && others.is_empty() {
@@ -289,7 +384,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     continue;
                 };
                 let used = &expanded[..types.len()];
-                if widens(types, used) {
+                if adapts(types, used) {
                     applicable.push((*index, expanded));
                 } else if matches(types, used, true) {
                     others.push(expanded);
@@ -322,10 +417,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if !applicable.is_empty() {
             return position.semantic(format!("the call `{call}` is ambiguous"));
         }
-        let takes_objects = |(_, method): &(ClassIndex, &Method<'_>)| {
-            method.parameters.len() == types.len() && method.parameters.contains(&OBJECT)
-        };
-        if info.is_library || candidates.iter().any(takes_objects) {
+        if info.is_library {
             return position.unsupported(format!("the method `{class_name}.{call}`"));
         }
         position.semantic(format!(
@@ -455,7 +547,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let array = self.hold(array, expression(array.nir(), kind), &mut statements);
             for (index, (value, &from)) in (0..).zip(rest.into_iter().zip(&types[first.len()..])) {
                 let index = Box::new(constant(Constant::I64(index)));
-                let value = Box::new(convert(value, from, element));
+                let value = Box::new(self.adapt(value, from, element));
                 let kind = hir::ExpressionKind::ArraySet(Box::new(array.clone()), index, value);
                 statements.push(hir::Statement::Expression(expression(element.nir(), kind)));
             }
@@ -463,7 +555,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         let values = values.into_iter().zip(types.iter().zip(&method.parameters));
         values
-            .map(|(value, (&from, &to))| convert(value, from, to))
+            .map(|(value, (&from, &to))| self.adapt(value, from, to))
             .chain(collected)
             .collect()
     }
@@ -720,7 +812,17 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         to: JavaType,
         position: Position,
     ) -> Result<hir::Expression> {
-        if from.widens_to(to) || !from.can_be(to) {
+        if from.adapts_to(to) {
+            return Ok(self.adapt(value, from, to));
+        }
+        if let Some(class) = to.boxed().filter(|class| from.can_be(*class))
+            && from.unboxed().is_none()
+        {
+            // The object has to be of the class for exactly this type.
+            let object = self.cast(value, from, class, position)?;
+            return Ok(self.adapt(object, class, to));
+        }
+        if !from.can_be(to) {
             return cast(value, from, to, position);
         }
         let mut statements = Vec::new();
