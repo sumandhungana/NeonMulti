@@ -3,6 +3,14 @@
 use crate::error::Position;
 use crate::types::JavaType;
 
+/// A source file.
+#[derive(Debug)]
+pub(crate) struct File {
+    /// The names of the package, separated by dots in the source.
+    pub(crate) package: Vec<String>,
+    pub(crate) classes: Vec<Class>,
+}
+
 /// A type as it is written.
 #[derive(Debug, Clone)]
 pub(crate) struct TypeName {
@@ -24,6 +32,11 @@ pub(crate) enum BaseType {
 pub(crate) struct Class {
     pub(crate) name: String,
     pub(crate) position: Position,
+    pub(crate) is_interface: bool,
+    pub(crate) is_abstract: bool,
+    pub(crate) is_final: bool,
+    pub(crate) superclass: Option<TypeName>,
+    pub(crate) interfaces: Vec<TypeName>,
     pub(crate) fields: Vec<Field>,
     pub(crate) constructors: Vec<Constructor>,
     pub(crate) methods: Vec<Method>,
@@ -37,9 +50,13 @@ pub(crate) struct Method {
     pub(crate) is_public: bool,
     pub(crate) is_private: bool,
     pub(crate) is_static: bool,
+    pub(crate) is_abstract: bool,
+    pub(crate) is_final: bool,
+    /// Where `@Override` is, if the method has it.
+    pub(crate) override_position: Option<Position>,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) result: Option<TypeName>,
-    /// `None` for a native method, which only the library has.
+    /// `None` for an abstract method, or a native one, which only the library has.
     pub(crate) body: Option<Vec<Statement>>,
 }
 
@@ -206,6 +223,8 @@ pub(crate) enum ExpressionKind {
         arguments: Vec<Expression>,
     },
     This,
+    /// `super` in front of a field: the object as one of its superclass.
+    Super,
     /// `new` with the arguments of the constructor.
     New(TypeName, Vec<Expression>),
     /// `new` with the type of the array and the lengths of its first dimensions.
@@ -230,7 +249,25 @@ pub(crate) enum ExpressionKind {
     },
     Cast(TypeName, Box<Expression>),
     Conditional(Box<Expression>, Box<Expression>, Box<Expression>),
+    /// `value instanceof Type`, perhaps with a variable for the converted value.
+    InstanceOf {
+        value: Box<Expression>,
+        ty: TypeName,
+        binding: Option<Binding>,
+    },
+    /// `super.name(...)`.
+    SuperCall {
+        name: String,
+        arguments: Vec<Expression>,
+    },
     Switch(Box<Switch>),
+}
+
+#[derive(Debug)]
+pub(crate) struct Binding {
+    pub(crate) name: String,
+    pub(crate) position: Position,
+    pub(crate) is_final: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

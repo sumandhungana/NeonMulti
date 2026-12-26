@@ -166,18 +166,18 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             JavaType::Class(class) => {
                 let index = ClassIndex(class.index as usize);
-                let methods = &self.classes.list[index.0].methods;
-                let method = methods
-                    .iter()
-                    .find(|method| method.name == "toString" && method.parameters.is_empty());
-                let Some(method) = method else {
-                    return position.unsupported(format!("text of {ty}, which has no `toString`"));
+                let methods = self.classes.methods(index, "toString");
+                let is_plain = |&&method: &&(ClassIndex, usize)| {
+                    self.classes.method(method).parameters.is_empty()
+                };
+                let Some(&method) = methods.iter().find(is_plain) else {
+                    return position.semantic(format!("{ty} has no `toString`"));
                 };
                 let mut statements = Vec::new();
                 let object = self.hold(ty, value, &mut statements);
                 let null = constant(ty.zero());
                 let is_null = compare(IntPredicate::Eq, object.clone(), null);
-                let text = self.callee(index, method, vec![object]);
+                let text = self.virtual_call(index, method, object, Vec::new());
                 let text = self.library_call("$String", "of", &[JavaType::String], vec![text]);
                 let null = string(&"null".encode_utf16().collect::<Vec<_>>());
                 let kind = hir::ExpressionKind::Conditional(

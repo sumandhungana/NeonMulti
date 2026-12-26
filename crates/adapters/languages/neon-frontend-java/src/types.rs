@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
-use neon_nir::{Constant, ConvertOp, Field, HeapType, HeapTypeId, HeapTypeKind, Type};
+use neon_nir::{Constant, ConvertOp, HeapType, HeapTypeId, HeapTypeKind, Type};
 
 /// The types that arrays can consist of in the end, whatever their dimensions.
 const SCALARS: [JavaType; 9] = [
@@ -19,31 +19,68 @@ const SCALARS: [JavaType; 9] = [
     JavaType::String,
 ];
 
+/// The class that all others extend.
+pub(crate) const OBJECT: JavaType = JavaType::Class(ClassType {
+    index: 0,
+    is_interface: false,
+    is_final: false,
+    name: "Object",
+    ancestors: &[],
+});
+
 /// How many dimensions an array can have.
 const MAXIMUM_DIMENSIONS: u8 = 8;
 
-/// A class as a type.
+/// A class or interface as a type, with what is needed to compare it to others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ClassType {
-    /// The position among all classes.
+    /// The position among all classes. `Object` is the first.
     pub(crate) index: u32,
-    /// The name, for messages. It is kept here so that types can be shown without
-    /// access to the classes.
+    pub(crate) is_interface: bool,
+    pub(crate) is_final: bool,
     name: &'static str,
+    /// The positions of all superclasses and interfaces, direct or not.
+    ancestors: &'static [u32],
+}
+
+/// Stores a value for the rest of the process, once however often it is needed.
+fn intern<T: ?Sized + Eq + std::hash::Hash>(
+    values: &Mutex<Option<HashSet<&'static T>>>,
+    value: &T,
+    leak: impl FnOnce(&T) -> &'static T,
+) -> &'static T {
+    let mut values = values.lock().unwrap_or_else(PoisonError::into_inner);
+    let values = values.get_or_insert_default();
+    values.get(value).copied().unwrap_or_else(|| {
+        let value = leak(value);
+        values.insert(value);
+        value
+    })
 }
 
 impl ClassType {
-    pub(crate) fn new(index: u32, name: &str) -> Self {
+    pub(crate) fn new(
+        index: u32,
+        name: &str,
+        ancestors: &[u32],
+        is_interface: bool,
+        is_final: bool,
+    ) -> Self {
         static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-        // Each name is stored once and never freed, however often it is compiled.
-        let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-        let names = names.get_or_insert_default();
-        let name = names.get(name).copied().unwrap_or_else(|| {
-            let name: &'static str = Box::leak(name.to_owned().into_boxed_str());
-            names.insert(name);
-            name
-        });
-        Self { index, name }
+        static ANCESTORS: Mutex<Option<HashSet<&'static [u32]>>> = Mutex::new(None);
+        Self {
+            index,
+            is_interface,
+            is_final,
+            name: intern(&NAMES, name, |name| Box::leak(name.into())),
+            ancestors: intern(&ANCESTORS, ancestors, |ancestors| {
+                Box::leak(ancestors.into())
+            }),
+        }
+    }
+
+    fn extends(self, other: Self) -> bool {
+        self.index == other.index || self.ancestors.contains(&other.index)
     }
 }
 
@@ -72,18 +109,19 @@ const BASIC_HEAP_TYPES: u32 = 1 + SCALARS.len() as u32 * MAXIMUM_DIMENSIONS as u
 const CLASS_HEAP_TYPES: u32 = 1 + MAXIMUM_DIMENSIONS as u32;
 
 /// Describes the managed types behind all reference types, in the order that
-/// [`JavaType::heap_type`] assumes, given the classes and their fields.
+/// [`JavaType::heap_type`] assumes, given the classes with their shapes and supertypes.
 pub(crate) fn heap_types(
-    classes: impl IntoIterator<Item = (ClassType, Vec<Field>)>,
+    classes: impl IntoIterator<Item = (ClassType, HeapTypeKind, Vec<HeapTypeId>)>,
 ) -> Vec<HeapType> {
-    let mut types = vec![HeapType::array("String", Type::I16)];
+    let mut types = vec![HeapType::array("String", Type::I16).extends([OBJECT.heap_type()])];
     for scalar in SCALARS {
         add_arrays(scalar, &mut types);
     }
-    for (class, fields) in classes {
+    for (class, kind, supertypes) in classes {
         types.push(HeapType {
             name: class.name.to_owned(),
-            kind: HeapTypeKind::Object(fields),
+            kind,
+            supertypes,
         });
         add_arrays(JavaType::Class(class), &mut types);
     }
@@ -92,7 +130,8 @@ pub(crate) fn heap_types(
 
 fn add_arrays(mut ty: JavaType, types: &mut Vec<HeapType>) {
     while let Some(array) = ty.array() {
-        types.push(HeapType::array(array.to_string(), ty.nir()));
+        let array_type = HeapType::array(array.to_string(), ty.nir());
+        types.push(array_type.extends([OBJECT.heap_type()]));
         ty = array;
     }
 }
@@ -241,13 +280,27 @@ impl JavaType {
         self.is_numeric() && !self.is_floating()
     }
 
+    /// Whether a cast from a reference type to another can succeed for some object.
+    pub(crate) fn can_be(self, to: Self) -> bool {
+        let is_open = |ty| matches!(ty, Self::Class(class) if !class.is_final);
+        let is_interface = |ty| matches!(ty, Self::Class(class) if class.is_interface);
+        self.is_reference()
+            && to.is_reference()
+            && (self.widens_to(to)
+                || to.widens_to(self)
+                || (is_interface(self) && is_open(to))
+                || (is_interface(to) && is_open(self)))
+    }
+
     /// Whether a value converts implicitly, by identity or widening.
     pub(crate) fn widens_to(self, to: Self) -> bool {
         use JavaType::{Boolean, Byte, Char, Double, Float, Int, Long, Null, Short};
         self == to
             || match self {
                 Null => to.is_reference(),
-                Boolean | Double | Self::String | Self::Class(_) | Self::Array(..) => false,
+                Boolean | Double => false,
+                Self::Class(class) => matches!(to, Self::Class(to) if class.extends(to)),
+                Self::String | Self::Array(..) => to == OBJECT,
                 Byte => matches!(to, Short | Int | Long | Float | Double),
                 Short | Char => matches!(to, Int | Long | Float | Double),
                 Int => matches!(to, Long | Float | Double),

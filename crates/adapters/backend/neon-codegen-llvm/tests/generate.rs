@@ -162,7 +162,7 @@ fn accesses_fields_after_the_header() {
     for expected in [
         format!(
             "%v2 = call ptr addrspace(1) @neon_allocate_object(i64 ptrtoint \
-             (ptr getelementptr ({structure}, ptr null, i64 1) to i64))"
+             (ptr getelementptr ({structure}, ptr null, i64 1) to i64), i64 0)"
         ),
         format!("getelementptr inbounds {structure}, ptr addrspace(1) %v2, i32 0, i32 2"),
         format!("getelementptr inbounds {structure}, ptr addrspace(1) %v0, i32 0, i32 3"),
@@ -170,4 +170,20 @@ fn accesses_fields_after_the_header() {
     ] {
         assert!(text.contains(&expected), "{expected}\n{text}");
     }
+}
+
+#[test]
+fn tests_types_by_listing_the_subtypes() {
+    let source = "module m\ntype $A = object {}\ntype $B = object {} extends $A\n\
+                  type $C = object {} extends $B\ntype $D = object {}\n\
+                  function @f(%a: ref $A, %b: ref $B) -> bool {\nentry:\n\
+                  %x = cast $A, %b\n%y = instance_of $B, %a\nreturn %y\n}\n";
+    let text = definitions(source);
+    assert!(
+        text.contains("icmp eq i32 %t3, 1\n") && text.contains("icmp eq i32 %t3, 2\n"),
+        "{text}"
+    );
+    assert_eq!(text.matches("icmp eq i32").count(), 2, "{text}");
+    // The cast to a supertype needs no check.
+    assert!(!text.contains("trap"), "{text}");
 }

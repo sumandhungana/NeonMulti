@@ -168,8 +168,13 @@ impl Shared<'_> {
                     .collect(),
             ),
         };
+        let supertypes = source.supertypes.iter();
+        let supertypes = supertypes
+            .map(|&supertype| self.heap_type(supertype))
+            .collect();
         if let Some(heap_type) = self.module.heap_type_mut(id) {
             heap_type.kind = kind;
+            heap_type.supertypes = supertypes;
         }
         id
     }
@@ -671,6 +676,22 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                 self.statements(statements)?;
                 return self.expression(value);
             }
+            ExpressionKind::TypeOf(value) => InstructionKind::TypeOf(self.value(value)?),
+            ExpressionKind::TypeIndex(heap_type) => {
+                InstructionKind::TypeIndex(self.shared.heap_type(*heap_type))
+            }
+            ExpressionKind::InstanceOf(heap_type, value) => InstructionKind::InstanceOf {
+                heap_type: self.shared.heap_type(*heap_type),
+                value: self.value(value)?,
+            },
+            ExpressionKind::Cast(value) => {
+                let value = self.value(value)?;
+                let Some(Type::Ref(heap_type)) = expression.ty else {
+                    return Ok(Some(value));
+                };
+                let heap_type = self.shared.heap_type(heap_type);
+                InstructionKind::Cast { heap_type, value }
+            }
             ExpressionKind::NewObject(heap_type) => {
                 InstructionKind::NewObject(self.shared.heap_type(*heap_type))
             }
@@ -908,6 +929,7 @@ fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<Local
     match &expression.kind {
         ExpressionKind::Constant(_)
         | ExpressionKind::NewObject(_)
+        | ExpressionKind::TypeIndex(_)
         | ExpressionKind::DataArray(..)
         | ExpressionKind::Data(_)
         | ExpressionKind::Local(_)
@@ -938,6 +960,9 @@ fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<Local
         | ExpressionKind::Convert(_, operand)
         | ExpressionKind::NewArray(_, operand)
         | ExpressionKind::GetField(operand, _)
+        | ExpressionKind::TypeOf(operand)
+        | ExpressionKind::InstanceOf(_, operand)
+        | ExpressionKind::Cast(operand)
         | ExpressionKind::ArrayLength(operand) => {
             assigned_in_expression(operand, assigned);
         }

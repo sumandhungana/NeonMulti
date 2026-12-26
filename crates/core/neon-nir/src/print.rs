@@ -37,19 +37,24 @@ impl Display for Module {
         for heap_type in self.heap_types() {
             write!(f, "type ${} = ", Name(&heap_type.name))?;
             match &heap_type.kind {
-                HeapTypeKind::Object(fields) if fields.is_empty() => writeln!(f, "object {{}}")?,
+                HeapTypeKind::Object(fields) if fields.is_empty() => write!(f, "object {{}}")?,
                 HeapTypeKind::Object(fields) => {
                     let fields = fields
                         .iter()
                         .map(|field| (Name(&field.name), TypeName(self, field.ty)))
                         .map(|(name, ty)| format!("{name}: {ty}"));
-                    writeln!(f, "object {{ {} }}", CommaSeparated::new(fields))?;
+                    write!(f, "object {{ {} }}", CommaSeparated::new(fields))?;
                 }
                 HeapTypeKind::Array(element) => {
-                    writeln!(f, "array {}", TypeName(self, *element))?;
+                    write!(f, "array {}", TypeName(self, *element))?;
                 }
-                HeapTypeKind::Opaque => writeln!(f, "opaque")?,
+                HeapTypeKind::Opaque => write!(f, "opaque")?,
             }
+            for (index, &supertype) in heap_type.supertypes.iter().enumerate() {
+                f.write_str(if index == 0 { " extends " } else { ", " })?;
+                write!(f, "{}", HeapTypeName(self, supertype))?;
+            }
+            writeln!(f)?;
         }
 
         if !self.all_data().is_empty() {
@@ -406,6 +411,18 @@ impl<'a> FunctionPrinter<'a> {
             InstructionKind::NewArray { heap_type, length } => {
                 let heap_type = HeapTypeName(self.module, heap_type);
                 write!(f, "new_array {heap_type}, {}", self.value(length))
+            }
+            InstructionKind::TypeOf(value) => write!(f, "type_of {}", self.value(value)),
+            InstructionKind::TypeIndex(heap_type) => {
+                write!(f, "type_index {}", HeapTypeName(self.module, heap_type))
+            }
+            InstructionKind::InstanceOf { heap_type, value } => {
+                let heap_type = HeapTypeName(self.module, heap_type);
+                write!(f, "instance_of {heap_type}, {}", self.value(value))
+            }
+            InstructionKind::Cast { heap_type, value } => {
+                let heap_type = HeapTypeName(self.module, heap_type);
+                write!(f, "cast {heap_type}, {}", self.value(value))
             }
             InstructionKind::DataArray { heap_type, data } => {
                 let heap_type = HeapTypeName(self.module, heap_type);

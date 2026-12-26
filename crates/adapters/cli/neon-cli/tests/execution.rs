@@ -86,7 +86,7 @@ fn division_by_zero_ends_java_programs_like_an_exception() {
 }
 
 /// The messages are those of `java`, except that it adds details to a
-/// `NullPointerException`.
+/// `NullPointerException` and a `ClassCastException`.
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn failures_end_java_programs_like_exceptions() {
@@ -184,12 +184,12 @@ fn exit_codes_are_passed_on() {
 
 #[test]
 fn errors_name_the_file_and_position() {
-    let output = run_java("Broken", "\n  Object field;");
+    let output = run_java("Broken", "\n  Thread field;");
     assert_eq!(output.status.code(), Some(1));
     let errors = text(&output.stderr);
     assert!(errors.starts_with("error: "), "{errors}");
     assert!(
-        errors.ends_with("Broken.java:2:3: not supported yet: the class `Object`\n"),
+        errors.ends_with("Broken.java:2:3: not supported yet: the class `Thread`\n"),
         "{errors}"
     );
 }

@@ -494,6 +494,27 @@ fn checks_constant_arrays() {
 }
 
 #[test]
+fn rejects_invalid_supertypes() {
+    let mut module = Module::new("m");
+    let id = HeapTypeId::from_raw;
+    module.add_heap_type(HeapType::object("A", [("x", I32)]).extends([id(1)]));
+    module.add_heap_type(HeapType::object("B", [("x", I32)]).extends([id(0)]));
+    module.add_heap_type(HeapType::object("C", [("y", I32)]).extends([id(3)]));
+    module.add_heap_type(HeapType::object("D", [("x", I32)]).extends([id(9)]));
+    module.add_heap_type(HeapType::array("E", I32).extends([id(3)]));
+    assert_eq!(
+        errors_in(&module),
+        [
+            E::InvalidSupertype(id(1)),
+            E::InvalidSupertype(id(0)),
+            E::InvalidSupertype(id(3)),
+            E::UnknownHeapType(id(9)),
+            E::InvalidSupertype(id(3)),
+        ]
+    );
+}
+
+#[test]
 fn rejects_wrong_missing_and_superfluous_results() {
     let (mut f, entry) = single_block([]);
     f.push_value(entry, constant(0), Type::I64);

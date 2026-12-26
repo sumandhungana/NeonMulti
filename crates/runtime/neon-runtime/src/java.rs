@@ -1,6 +1,7 @@
 //! Services with Java semantics.
 
 use std::fmt::{Display, LowerExp};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::array::{Reference, elements, from_parts, from_slice};
 use crate::{fail, print, print_utf16};
@@ -27,6 +28,30 @@ pub extern "C" fn neon_java_pow(base: f64, exponent: f64) -> f64 {
     base.powf(exponent)
 }
 
+/// The type indices of strings and of arrays of characters.
+static STRING: AtomicI32 = AtomicI32::new(0);
+static CHARACTERS: AtomicI32 = AtomicI32::new(0);
+
+fn header(ty: &AtomicI32) -> i64 {
+    ty.load(Ordering::Relaxed).into()
+}
+
+/// Implements `neon_abi::runtime::JAVA_START`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_start(string: i32, characters: i32) {
+    STRING.store(string, Ordering::Relaxed);
+    CHARACTERS.store(characters, Ordering::Relaxed);
+}
+
+/// Implements `neon_abi::runtime::JAVA_IDENTITY`.
+#[unsafe(no_mangle)]
+#[allow(clippy::cast_possible_truncation, reason = "any bits will do")]
+pub extern "C" fn neon_java_identity(object: Reference) -> i32 {
+    // Objects do not move. All are aligned, so the lowest bits are always zero.
+    let address = object.map_or(0, |object| object.addr().get()) as u64;
+    ((address >> 3) ^ (address >> 34)) as i32 & i32::MAX
+}
+
 // Strings are arrays of UTF-16 code units. The functions below share this contract:
 // each reference must be null or refer to an array of 16-bit elements.
 
@@ -41,7 +66,7 @@ unsafe fn units<'a>(string: Reference) -> &'a [u16] {
 }
 
 fn string(text: &str) -> Reference {
-    from_slice(&text.encode_utf16().collect::<Vec<_>>())
+    from_slice(header(&STRING), &text.encode_utf16().collect::<Vec<_>>())
 }
 
 /// Implements `neon_abi::runtime::JAVA_PRINT_STRING`.
@@ -73,12 +98,12 @@ pub unsafe extern "C" fn neon_java_fail(message: Reference) {
 
 /// Implements `neon_abi::runtime::JAVA_ARGUMENTS`.
 #[unsafe(no_mangle)]
-pub extern "C" fn neon_java_arguments() -> Reference {
+pub extern "C" fn neon_java_arguments(array_type: i32) -> Reference {
     let arguments: Vec<Reference> = std::env::args_os()
         .skip(1)
         .map(|argument| string(&argument.to_string_lossy()))
         .collect();
-    from_slice(&arguments)
+    from_slice(array_type.into(), &arguments)
 }
 
 /// Implements `neon_abi::runtime::JAVA_JOIN`.
@@ -95,7 +120,7 @@ pub unsafe extern "C" fn neon_java_join(left: Reference, right: Reference) -> Re
             "Exception in thread \"main\" java.lang.OutOfMemoryError: Overflow: String length out of range",
         );
     }
-    from_parts([left, right])
+    from_parts(header(&STRING), [left, right])
 }
 
 /// Implements `neon_abi::runtime::JAVA_SLICE`.
@@ -111,7 +136,7 @@ pub unsafe extern "C" fn neon_java_slice(string: Reference, start: i32, length: 
         .ok()
         .zip(usize::try_from(length).ok())
         .and_then(|(start, length)| units.get(start..start.checked_add(length)?));
-    from_slice(range.unwrap_or_default())
+    from_slice(header(&STRING), range.unwrap_or_default())
 }
 
 /// Implements `neon_abi::runtime::JAVA_FROM_PART`.
@@ -137,7 +162,7 @@ pub unsafe extern "C" fn neon_java_from_part(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neon_java_from_chars(characters: Reference) -> Reference {
     // SAFETY: guaranteed by the caller.
-    from_slice(unsafe { units(characters) })
+    from_slice(header(&STRING), unsafe { units(characters) })
 }
 
 /// Implements `neon_abi::runtime::JAVA_TO_CHARS`.
@@ -148,7 +173,7 @@ pub unsafe extern "C" fn neon_java_from_chars(characters: Reference) -> Referenc
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neon_java_to_chars(string: Reference) -> Reference {
     // SAFETY: guaranteed by the caller.
-    from_slice(unsafe { units(string) })
+    from_slice(header(&CHARACTERS), unsafe { units(string) })
 }
 
 /// Implements `neon_abi::runtime::JAVA_TEXT_I64`.
@@ -171,7 +196,7 @@ pub extern "C" fn neon_java_text_i64(value: i64) -> Reference {
         start -= 1;
         units[start] = u16::from(b'-');
     }
-    from_slice(&units[start..])
+    from_slice(header(&STRING), &units[start..])
 }
 
 /// Implements `neon_abi::runtime::JAVA_TEXT_F32`.
@@ -268,7 +293,7 @@ fn map_text(units: &[u16], map: fn(&str) -> String) -> Reference {
         }
     }
     result.extend(map(&text).encode_utf16());
-    from_slice(&result)
+    from_slice(header(&STRING), &result)
 }
 
 /// Formats a number like `Double.toString` and `Float.toString` since Java 19:

@@ -1,16 +1,18 @@
 //! Checks statements, including the rules on reachability and on variables being
-//! assigned before use. The latter is slightly stricter than Java in that
-//! assignments within `&&`, `||` and `?:` count only if they always happen.
+//! assigned before use, and the conditions that decide them.
 
 use neon_hir::{self as hir, LocalId, LoopId};
 use neon_nir::{Constant, Type};
 
-use crate::ast::{Expression, ExpressionKind, ForEach, Loop, Statement, StatementKind, Switch};
+use crate::ast::{
+    BinaryOp, Binding, Expression, ExpressionKind, ForEach, Loop, Statement, StatementKind, Switch,
+    TypeName, UnaryOp,
+};
 use crate::check::{MethodChecker, Name, Result, Variable};
 use crate::error::Position;
-use crate::fold::{constant_value, integer_value};
+use crate::fold::{constant_value, fold, integer_value};
 use crate::types::JavaType;
-use crate::values::{assignable, cast, convert, expression, narrows, string, string_value};
+use crate::values::{assignable, convert, expression, narrows, string, string_value, unary};
 
 /// Which variables are certainly assigned, by identifier, or `None` where control
 /// cannot reach. Variables beyond the end are not assigned.
@@ -84,6 +86,22 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     fn statement(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
+        let outer = std::mem::take(&mut self.pattern_variables);
+        let mut checked = self.statement_kind(statement)?;
+        self.declare_pattern_variables(&mut checked);
+        self.pattern_variables = outer;
+        Ok(checked)
+    }
+
+    /// Begins the lifetime of the variables in `instanceof` patterns in front of
+    /// the code that has them.
+    pub(crate) fn declare_pattern_variables(&mut self, statements: &mut Vec<hir::Statement>) {
+        for local in self.pattern_variables.drain(..) {
+            statements.insert(0, hir::Statement::Declare(local, None));
+        }
+    }
+
+    fn statement_kind(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
         let position = statement.position;
         if self.state.is_none() {
             return position.semantic("unreachable statement");
@@ -116,12 +134,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     };
                     // Java already sees the variable in its own initial value,
                     // where it can be assigned but not read.
+                    let entry = self.scope.len();
                     self.scope.push((&variable.name, Name::BeingDeclared));
                     let (ty, checked) = match ty {
                         Some(ty) => (ty, self.assigned_expression(value, ty)?),
                         None => self.expression(value)?,
                     };
-                    self.scope.pop();
+                    // The initial value may have added variables of patterns after it.
+                    self.scope.remove(entry);
                     let local = self.declare(&variable.name, position, ty, *is_final)?;
                     self.assign(local);
                     if *is_final {
@@ -140,10 +160,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 then_body,
                 else_body,
             } => {
-                let condition = self.condition(condition)?;
-                let before = self.state.clone();
+                let (condition, if_true, if_false) = self.condition(condition)?;
+                self.state = if_true;
                 let then_body = self.body(then_body)?;
-                let after_then = std::mem::replace(&mut self.state, before);
+                let after_then = std::mem::replace(&mut self.state, if_false);
                 let else_body = match else_body {
                     Some(body) => self.body(body)?,
                     None => Vec::new(),
@@ -308,7 +328,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         switch: &'a Switch,
     ) -> Result<(JavaType, hir::Expression)> {
         let (ty, found, value) = self.switch_value(position, switch, None)?;
-        if found.iter().any(|&(other, _)| other != ty) {
+        if !ty.is_reference() && found.iter().any(|&(other, _)| other != ty) {
             return position
                 .unsupported("switch expressions with results of different types as arguments");
         }
@@ -497,7 +517,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         for (index, text) in (0..).zip(texts) {
             let types = [JavaType::String; 2];
             let arguments = vec![value.clone(), string(text)];
-            let condition = self.library_call("$String", "equals", &types, arguments);
+            let condition = self.library_call("$String", "same", &types, arguments);
             let found = hir::ExpressionKind::Assign(local, Box::new(number(index)));
             statements.push(hir::Statement::If {
                 condition,
@@ -534,7 +554,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 ),
                 _ => {
                     let (from, checked) = self.expression(value)?;
-                    (None, cast(checked, from, ty, value.position)?)
+                    (None, self.cast(checked, from, ty, value.position)?)
                 }
             },
             None => {
@@ -675,23 +695,115 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let Some(condition) = condition else {
             return Ok((None, None));
         };
-        let condition = self.condition(condition)?;
+        let (condition, if_true, if_false) = self.condition(condition)?;
+        self.state = if_true;
         let after = if is_constant(Some(&condition), true) {
             None
         } else {
-            self.state.clone()
+            if_false
         };
         Ok((Some(condition), after))
     }
 
-    pub(crate) fn condition(&mut self, expression: &'a Expression) -> Result<hir::Expression> {
-        let (ty, checked) = self.expression(expression)?;
-        if ty != JavaType::Boolean {
-            return expression
-                .position
-                .semantic(format!("a condition must be boolean, not {ty}"));
+    /// Checks a boolean expression. Also returns the states after it is true and after
+    /// it is false, since each can tell that different variables are assigned.
+    pub(crate) fn condition(
+        &mut self,
+        source: &'a Expression,
+    ) -> Result<(hir::Expression, State, State)> {
+        let mut checked = match &source.kind {
+            ExpressionKind::Binary(op @ (BinaryOp::And | BinaryOp::Or), lhs, rhs) => {
+                let is_and = *op == BinaryOp::And;
+                let (lhs, lhs_true, lhs_false) = self.condition(lhs)?;
+                // The second operand is only evaluated after one result of the first.
+                let (evaluated, skipped) = if is_and {
+                    (lhs_true, lhs_false)
+                } else {
+                    (lhs_false, lhs_true)
+                };
+                self.state = evaluated;
+                let (rhs, rhs_true, rhs_false) = self.condition(rhs)?;
+                let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+                if is_and {
+                    let value = expression(Type::Bool, hir::ExpressionKind::And(lhs, rhs));
+                    (fold(value), rhs_true, merge(skipped, rhs_false))
+                } else {
+                    let value = expression(Type::Bool, hir::ExpressionKind::Or(lhs, rhs));
+                    (fold(value), merge(skipped, rhs_true), rhs_false)
+                }
+            }
+            ExpressionKind::Unary(UnaryOp::Not, operand) => {
+                let (operand, if_true, if_false) = self.condition(operand)?;
+                let (_, value) = unary(source.position, UnaryOp::Not, JavaType::Boolean, operand)?;
+                (value, if_false, if_true)
+            }
+            ExpressionKind::InstanceOf { value, ty, binding } => {
+                let test = self.instance_of(source.position, value, ty, binding.as_ref())?;
+                let if_false = self.state.clone();
+                if let Some(local) = test.1 {
+                    self.assign(local);
+                }
+                (test.0, self.state.clone(), if_false)
+            }
+            _ => {
+                let (ty, value) = self.expression(source)?;
+                if ty != JavaType::Boolean {
+                    return source
+                        .position
+                        .semantic(format!("a condition must be boolean, not {ty}"));
+                }
+                (value, self.state.clone(), self.state.clone())
+            }
+        };
+        // Whatever would follow the impossible result never runs.
+        if is_constant(Some(&checked.0), true) {
+            checked.2 = self.all_assigned();
+        } else if is_constant(Some(&checked.0), false) {
+            checked.1 = self.all_assigned();
         }
         Ok(checked)
+    }
+
+    /// Checks `instanceof`. Returns the variable that is assigned if it is true.
+    fn instance_of(
+        &mut self,
+        position: Position,
+        value: &'a Expression,
+        name: &'a TypeName,
+        binding: Option<&'a Binding>,
+    ) -> Result<(hir::Expression, Option<LocalId>)> {
+        let (from, value) = self.expression(value)?;
+        let to = self.resolve(name)?;
+        if !from.can_be(to) {
+            return position.semantic(format!("a value of type {from} cannot be a {to}"));
+        }
+        let test = |value| {
+            let kind = hir::ExpressionKind::InstanceOf(to.heap_type(), Box::new(value));
+            expression(Type::Bool, kind)
+        };
+        let Some(binding) = binding else {
+            return Ok((test(value), None));
+        };
+        let mut statements = Vec::new();
+        let value = self.hold(from, value, &mut statements);
+        let local = self.declare(&binding.name, binding.position, to, binding.is_final)?;
+        self.mark_pattern_variable(local);
+        self.pattern_variables.push(local);
+        let converted = Box::new(convert(value.clone(), from, to));
+        let assignment = hir::ExpressionKind::Assign(local, converted);
+        let assignment = hir::Statement::Expression(expression(to.nir(), assignment));
+        let is_true = expression(
+            Type::Bool,
+            hir::ExpressionKind::Constant(Constant::Bool(true)),
+        );
+        let assigned = hir::ExpressionKind::Sequence(vec![assignment], Box::new(is_true));
+        let both = hir::ExpressionKind::And(
+            Box::new(test(value)),
+            Box::new(expression(Type::Bool, assigned)),
+        );
+        let both = Box::new(expression(Type::Bool, both));
+        let kind = hir::ExpressionKind::Sequence(statements, both);
+        Ok((expression(Type::Bool, kind), Some(local)))
     }
 
     fn expression_statement(&mut self, source: &'a Expression) -> Result<Vec<hir::Statement>> {
@@ -724,12 +836,9 @@ fn common_type(results: &[(JavaType, Option<i64>)]) -> Option<JavaType> {
         return Some(first);
     }
     if results.iter().all(|(ty, _)| ty.is_reference()) {
-        let mut others = results
-            .iter()
-            .map(|&(ty, _)| ty)
-            .filter(|&ty| ty != JavaType::Null);
-        let ty = others.next()?;
-        return others.all(|other| other == ty).then_some(ty);
+        // One of the types that all others extend.
+        let mut types = results.iter().map(|&(ty, _)| ty);
+        return types.find(|&ty| results.iter().all(|(other, _)| other.widens_to(ty)));
     }
     if !results.iter().all(|(ty, _)| ty.is_numeric()) {
         return None;

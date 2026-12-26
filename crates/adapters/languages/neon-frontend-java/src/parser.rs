@@ -1,8 +1,8 @@
 //! Parses tokens into the syntax tree.
 
 use crate::ast::{
-    BaseType, BinaryOp, Case, Class, Constructor, Expression, ExpressionKind, Field, ForEach,
-    Literal, Loop, Method, Parameter, Statement, StatementKind, Switch, TypeName, UnaryOp,
+    BaseType, BinaryOp, Binding, Case, Class, Constructor, Expression, ExpressionKind, Field, File,
+    ForEach, Literal, Loop, Method, Parameter, Statement, StatementKind, Switch, TypeName, UnaryOp,
     Variable,
 };
 use crate::error::{JavaError, Position};
@@ -16,16 +16,16 @@ type Result<T> = std::result::Result<T, JavaError>;
 const MAXIMUM_DEPTH: usize = 200;
 
 /// Parses a source file.
-pub(crate) fn parse(tokens: Vec<Token>) -> Result<Vec<Class>> {
+pub(crate) fn parse(tokens: Vec<Token>) -> Result<File> {
     parse_as(tokens, false)
 }
 
 /// Parses the source of the library, which may declare native methods.
-pub(crate) fn parse_library(tokens: Vec<Token>) -> Result<Vec<Class>> {
+pub(crate) fn parse_library(tokens: Vec<Token>) -> Result<File> {
     parse_as(tokens, true)
 }
 
-fn parse_as(tokens: Vec<Token>, is_library: bool) -> Result<Vec<Class>> {
+fn parse_as(tokens: Vec<Token>, is_library: bool) -> Result<File> {
     let mut parser = Parser {
         tokens,
         next: 0,
@@ -44,6 +44,10 @@ struct Modifiers {
     is_static: bool,
     is_final: bool,
     is_native: bool,
+    is_abstract: bool,
+    is_default: bool,
+    /// Where `@Override` is, if it is there.
+    override_position: Option<Position>,
 }
 
 struct Parser {
@@ -150,9 +154,10 @@ impl Parser {
 
     // Declarations
 
-    fn source_file(&mut self) -> Result<Vec<Class>> {
+    fn source_file(&mut self) -> Result<File> {
+        let mut package = Vec::new();
         if self.eat_keyword("package") {
-            self.qualified_name()?;
+            package = self.qualified_name()?;
             self.expect(";")?;
         }
         loop {
@@ -177,7 +182,7 @@ impl Parser {
                 classes.push(self.class()?);
             }
         }
-        Ok(classes)
+        Ok(File { package, classes })
     }
 
     /// Reads names separated by dots, stopping before a dot that no name follows.
@@ -200,16 +205,20 @@ impl Parser {
                 TokenKind::Keyword("static") => &mut modifiers.is_static,
                 TokenKind::Keyword("final") => &mut modifiers.is_final,
                 TokenKind::Keyword("native") if self.is_library => &mut modifiers.is_native,
+                TokenKind::Keyword("abstract") => &mut modifiers.is_abstract,
+                TokenKind::Keyword("default") => &mut modifiers.is_default,
                 // Neither affects what this subset can express.
                 TokenKind::Keyword("protected" | "strictfp") => {
                     self.bump();
                     continue;
                 }
                 TokenKind::Keyword(
-                    word @ ("abstract" | "native" | "synchronized" | "transient" | "volatile"
-                    | "default"),
+                    word @ ("native" | "synchronized" | "transient" | "volatile"),
                 ) => return position.unsupported(format!("the modifier `{word}`")),
-                TokenKind::Symbol("@") => return position.unsupported("annotations"),
+                TokenKind::Symbol("@") => {
+                    self.annotation(&mut modifiers)?;
+                    continue;
+                }
                 _ => return Ok(modifiers),
             };
             if *flag {
@@ -220,37 +229,85 @@ impl Parser {
         }
     }
 
-    fn class(&mut self) -> Result<Class> {
-        self.modifiers()?;
-        self.class_after_modifiers()
+    /// Reads an annotation. Except for `@Override`, those that only inform tools have no
+    /// effect.
+    fn annotation(&mut self, modifiers: &mut Modifiers) -> Result<()> {
+        let position = self.position();
+        self.bump();
+        if matches!(self.peek(), TokenKind::Keyword("interface")) {
+            return position.unsupported("annotation types");
+        }
+        let name = self.qualified_name()?.join(".");
+        match &*name {
+            "Override" => modifiers.override_position = Some(position),
+            "FunctionalInterface" | "SuppressWarnings" | "Deprecated" | "SafeVarargs" => {}
+            _ => return position.unsupported(format!("the annotation `@{name}`")),
+        }
+        if self.eat("(") {
+            let mut depth = 1;
+            while depth > 0 {
+                match self.peek() {
+                    TokenKind::Symbol("(") => depth += 1,
+                    TokenKind::Symbol(")") => depth -= 1,
+                    TokenKind::End => return self.expected("`)`"),
+                    _ => {}
+                }
+                self.bump();
+            }
+        }
+        Ok(())
     }
 
-    fn class_after_modifiers(&mut self) -> Result<Class> {
+    fn class(&mut self) -> Result<Class> {
+        let modifiers = self.modifiers()?;
+        self.class_after_modifiers(&modifiers)
+    }
+
+    fn class_after_modifiers(&mut self, modifiers: &Modifiers) -> Result<Class> {
         let position = self.position();
         match self.peek() {
-            TokenKind::Keyword("interface") => return position.unsupported("interfaces"),
             TokenKind::Keyword("enum") => return position.unsupported("enums"),
             TokenKind::Identifier(name) if name == "record" => {
                 return position.unsupported("records");
             }
+            TokenKind::Identifier(name) if name == "sealed" || name == "non" => {
+                return position.unsupported("sealed classes");
+            }
             _ => {}
         }
-        if !self.eat_keyword("class") {
+        let is_interface = self.eat_keyword("interface");
+        if !is_interface && !self.eat_keyword("class") {
             return self.expected("a class");
         }
         let position = self.position();
         let name = self.identifier()?;
-        match self.peek() {
-            TokenKind::Symbol("<") => return self.position().unsupported("generic classes"),
-            TokenKind::Keyword("extends" | "implements") => {
-                return self.position().unsupported("inheritance");
+        if self.is_symbol("<") {
+            return self.position().unsupported("generic classes");
+        }
+        let mut superclass = None;
+        let mut interfaces = Vec::new();
+        if !is_interface && self.eat_keyword("extends") {
+            superclass = Some(self.base_type()?);
+        }
+        if self.eat_keyword(if is_interface {
+            "extends"
+        } else {
+            "implements"
+        }) {
+            interfaces.push(self.base_type()?);
+            while self.eat(",") {
+                interfaces.push(self.base_type()?);
             }
-            _ => {}
         }
         self.expect("{")?;
         let mut class = Class {
             name,
             position,
+            is_interface,
+            is_abstract: modifiers.is_abstract || is_interface,
+            is_final: modifiers.is_final,
+            superclass,
+            interfaces,
             fields: Vec::new(),
             constructors: Vec::new(),
             methods: Vec::new(),
@@ -265,20 +322,21 @@ impl Parser {
     }
 
     fn member(&mut self, class: &mut Class) -> Result<()> {
-        let modifiers = self.modifiers()?;
+        let mut modifiers = self.modifiers()?;
         let position = self.position();
         match self.peek() {
-            TokenKind::Keyword("class") if !modifiers.is_static => {
+            TokenKind::Keyword("class") if !modifiers.is_static && !class.is_interface => {
                 return position.unsupported("inner classes (add `static`)");
             }
             TokenKind::Keyword("class" | "interface" | "enum") => {
-                class.nested.push(self.nested(Self::class_after_modifiers)?);
+                let nested = self.nested(|parser| parser.class_after_modifiers(&modifiers))?;
+                class.nested.push(nested);
                 return Ok(());
             }
             TokenKind::Symbol("{") => return position.unsupported("initializer blocks"),
             TokenKind::Symbol("<") => return position.unsupported("generic methods"),
             TokenKind::Identifier(name) if self.is_symbol_at(1, "(") => {
-                if *name != class.name {
+                if *name != class.name || class.is_interface {
                     return position.syntax("a method needs a result type");
                 }
                 if modifiers.is_static || modifiers.is_final {
@@ -308,10 +366,24 @@ impl Parser {
             let Some(ty) = result else {
                 return self.expected("`(`");
             };
+            if class.is_interface {
+                modifiers.is_static = true;
+                modifiers.is_final = true;
+            }
             return self.fields(&modifiers, &ty, position, name, &mut class.fields);
         }
         let parameters = self.parameters()?;
-        let body = if modifiers.is_native {
+        if class.is_interface {
+            modifiers.is_public = !modifiers.is_private;
+            let has_body = modifiers.is_default || modifiers.is_static || modifiers.is_private;
+            modifiers.is_abstract = !has_body;
+        }
+        if modifiers.is_abstract
+            && (modifiers.is_static || modifiers.is_private || modifiers.is_final)
+        {
+            return position.syntax("an abstract method cannot have these modifiers");
+        }
+        let body = if modifiers.is_native || modifiers.is_abstract {
             self.expect(";")?;
             None
         } else {
@@ -323,6 +395,9 @@ impl Parser {
             is_public: modifiers.is_public,
             is_private: modifiers.is_private,
             is_static: modifiers.is_static,
+            is_abstract: modifiers.is_abstract,
+            is_final: modifiers.is_final,
+            override_position: modifiers.override_position,
             parameters,
             result,
             body,
@@ -933,6 +1008,7 @@ impl Parser {
             | ExpressionKind::Step { .. }
             | ExpressionKind::Call { .. }
             | ExpressionKind::MethodCall { .. }
+            | ExpressionKind::SuperCall { .. }
             | ExpressionKind::New(..) => Ok(expression),
             _ => expression.position.syntax("not a statement"),
         }
@@ -951,8 +1027,12 @@ impl Parser {
                 .unwrap_or(0)
         };
         let depth = 1 + match &kind {
-            ExpressionKind::Literal(_) | ExpressionKind::Name(_) | ExpressionKind::This => 0,
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Name(_)
+            | ExpressionKind::This
+            | ExpressionKind::Super => 0,
             ExpressionKind::Call { arguments, .. }
+            | ExpressionKind::SuperCall { arguments, .. }
             | ExpressionKind::New(_, arguments)
             | ExpressionKind::NewArray(_, arguments)
             | ExpressionKind::Elements(_, arguments) => {
@@ -966,6 +1046,7 @@ impl Parser {
             ExpressionKind::Unary(_, operand)
             | ExpressionKind::Cast(_, operand)
             | ExpressionKind::Member(operand, _)
+            | ExpressionKind::InstanceOf { value: operand, .. }
             | ExpressionKind::Step {
                 target: operand, ..
             } => operand.depth,
@@ -1056,7 +1137,12 @@ impl Parser {
         loop {
             let position = self.position();
             let (op, precedence) = match self.peek() {
-                TokenKind::Keyword("instanceof") => return position.unsupported("`instanceof`"),
+                TokenKind::Keyword("instanceof") if RELATIONAL < minimum => return Ok(lhs),
+                TokenKind::Keyword("instanceof") => {
+                    self.bump();
+                    lhs = self.instance_of(position, lhs)?;
+                    continue;
+                }
                 TokenKind::Symbol(symbol) => match binary_operator(symbol) {
                     Some(operator) => operator,
                     None => return Ok(lhs),
@@ -1071,6 +1157,31 @@ impl Parser {
             let kind = ExpressionKind::Binary(op, Box::new(lhs), Box::new(rhs));
             lhs = self.build(position, kind)?;
         }
+    }
+
+    /// Parses what follows `instanceof`.
+    fn instance_of(&mut self, position: Position, value: Expression) -> Result<Expression> {
+        let is_final = self.eat_keyword("final");
+        let ty = self.ty()?;
+        if self.is_symbol("(") {
+            return self.position().unsupported("record patterns");
+        }
+        let binding_position = self.position();
+        let binding = if matches!(self.peek(), TokenKind::Identifier(_)) {
+            Some(Binding {
+                name: self.identifier()?,
+                position: binding_position,
+                is_final,
+            })
+        } else {
+            None
+        };
+        let kind = ExpressionKind::InstanceOf {
+            value: Box::new(value),
+            ty,
+            binding,
+        };
+        self.build(position, kind)
     }
 
     fn unary(&mut self) -> Result<Expression> {
@@ -1233,7 +1344,17 @@ impl Parser {
                 self.bump();
                 self.build(position, ExpressionKind::This)
             }
-            TokenKind::Keyword("super") => position.unsupported("`super`"),
+            TokenKind::Keyword("super") => {
+                self.bump();
+                self.expect(".")?;
+                let name = self.identifier()?;
+                if !self.eat("(") {
+                    let object = Box::new(self.build(position, ExpressionKind::Super)?);
+                    return self.build(position, ExpressionKind::Member(object, name));
+                }
+                let arguments = self.arguments()?;
+                self.build(position, ExpressionKind::SuperCall { name, arguments })
+            }
             TokenKind::Keyword("switch") => {
                 self.bump();
                 let outer = std::mem::replace(&mut self.tallest, 0);
@@ -1259,6 +1380,9 @@ fn assignable(target: Expression) -> Result<Expression> {
 
 /// The precedence of `|`, the lowest among operators that combine with `=`.
 const BITWISE_OR: u8 = 2;
+
+/// The precedence of `<` and `instanceof`.
+const RELATIONAL: u8 = 6;
 
 /// Finds a binary operator and how tightly it binds.
 fn binary_operator(symbol: &str) -> Option<(BinaryOp, u8)> {

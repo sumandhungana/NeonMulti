@@ -192,6 +192,16 @@ pub enum ExpressionKind {
     /// Runs statements and then evaluates an expression. The statements must not
     /// always leave the sequence.
     Sequence(Vec<Statement>, Box<Expression>),
+    /// The index of an object's type, as an `i32`. The reference must not be null.
+    TypeOf(Box<Expression>),
+    /// The index that `TypeOf` produces for objects of a type.
+    TypeIndex(HeapTypeId),
+    /// Whether a reference is not null and refers to an object of a type or one of
+    /// its subtypes.
+    InstanceOf(HeapTypeId, Box<Expression>),
+    /// Changes the type of a reference to that of the expression. It must be null or
+    /// refer to an object of that type or one of its subtypes.
+    Cast(Box<Expression>),
     /// Creates an object with fields that are zero or null.
     NewObject(HeapTypeId),
     /// A field of an object, which must not be null.

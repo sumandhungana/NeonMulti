@@ -171,14 +171,17 @@ mod tests {
         ];
         let _: [extern "C" fn(f64, f64) -> f64; 2] = [math::neon_math_atan2, java::neon_java_pow];
 
-        let _: extern "C" fn(i64, i64) -> Reference = array::neon_allocate_array;
+        let _: extern "C" fn(i64, i64, i64) -> Reference = array::neon_allocate_array;
         let _: [unsafe extern "C" fn(Reference); 2] =
             [java::neon_java_print_string, java::neon_java_fail];
-        let _: extern "C" fn() -> Reference = java::neon_java_arguments;
+        let _: extern "C" fn(i32) -> Reference = java::neon_java_arguments;
+        let _: extern "C" fn(i32, i32) = java::neon_java_start;
+        let _: extern "C" fn(Reference) -> i32 = java::neon_java_identity;
         let _: unsafe extern "C" fn(Reference, Reference) -> Reference = java::neon_java_join;
         let _: [unsafe extern "C" fn(Reference, i32, i32) -> Reference; 2] =
             [java::neon_java_slice, java::neon_java_from_part];
-        let _: extern "C" fn(i64) -> Option<std::ptr::NonNull<u8>> = array::neon_allocate_object;
+        let _: extern "C" fn(i64, i64) -> Option<std::ptr::NonNull<u8>> =
+            array::neon_allocate_object;
         let _: [unsafe extern "C" fn(Reference) -> Reference; 4] = [
             java::neon_java_from_chars,
             java::neon_java_to_chars,
@@ -225,7 +228,9 @@ mod tests {
                 ("neon_java_pow", &[F64, F64], Some(F64)),
                 ("neon_java_print_string", &[Ref], None),
                 ("neon_java_fail", &[Ref], None),
-                ("neon_java_arguments", &[], Some(Ref)),
+                ("neon_java_start", &[I32, I32], None),
+                ("neon_java_identity", &[Ref], Some(I32)),
+                ("neon_java_arguments", &[I32], Some(Ref)),
                 ("neon_java_join", &[Ref, Ref], Some(Ref)),
                 ("neon_java_slice", &[Ref, I32, I32], Some(Ref)),
                 ("neon_java_from_chars", &[Ref], Some(Ref)),

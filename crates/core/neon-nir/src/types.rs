@@ -101,6 +101,10 @@ pub struct HeapType {
     pub name: String,
     /// The shape of the type's instances.
     pub kind: HeapTypeKind,
+    /// The types whose operations also apply to instances of this one, without those
+    /// that follow from them. If one is an object type, the fields of this type start
+    /// with all of its fields.
+    pub supertypes: Vec<HeapTypeId>,
 }
 
 /// The shape of a managed heap type.
@@ -139,6 +143,7 @@ impl HeapType {
         Self {
             name: name.into(),
             kind: HeapTypeKind::Object(fields),
+            supertypes: Vec::new(),
         }
     }
 
@@ -147,6 +152,7 @@ impl HeapType {
         Self {
             name: name.into(),
             kind: HeapTypeKind::Array(element),
+            supertypes: Vec::new(),
         }
     }
 
@@ -155,7 +161,15 @@ impl HeapType {
         Self {
             name: name.into(),
             kind: HeapTypeKind::Opaque,
+            supertypes: Vec::new(),
         }
+    }
+
+    /// Declares supertypes.
+    #[must_use]
+    pub fn extends(mut self, supertypes: impl IntoIterator<Item = HeapTypeId>) -> Self {
+        self.supertypes.extend(supertypes);
+        self
     }
 
     /// Returns a field, or `None` if this is not an object or has no such field.

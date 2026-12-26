@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 /// this layout, which `neon_abi::layout` describes.
 #[repr(C)]
 pub struct Array {
-    header: u64,
+    header: i64,
     length: i64,
 }
 
@@ -18,14 +18,20 @@ const ELEMENTS: usize = size_of::<Array>();
 
 /// Implements `neon_abi::runtime::ALLOCATE_OBJECT`.
 #[unsafe(no_mangle)]
-pub extern "C" fn neon_allocate_object(size: i64) -> Option<NonNull<u8>> {
+pub extern "C" fn neon_allocate_object(size: i64, header: i64) -> Option<NonNull<u8>> {
     let memory = usize::try_from(size).ok().and_then(neon_memory::allocate);
-    memory.or_else(|| crate::fail("out of memory"))
+    let Some(memory) = memory else {
+        crate::fail("out of memory");
+    };
+    // SAFETY: the memory is aligned, not used by anything else, and has room for at
+    // least the header.
+    unsafe { memory.cast::<i64>().write(header) };
+    Some(memory)
 }
 
 /// Implements `neon_abi::runtime::ALLOCATE_ARRAY`.
 #[unsafe(no_mangle)]
-pub extern "C" fn neon_allocate_array(length: i64, element_size: i64) -> Reference {
+pub extern "C" fn neon_allocate_array(length: i64, element_size: i64, header: i64) -> Reference {
     let size = length
         .checked_mul(element_size)
         .and_then(|size| usize::try_from(size).ok())
@@ -35,22 +41,22 @@ pub extern "C" fn neon_allocate_array(length: i64, element_size: i64) -> Referen
     };
     let array = memory.cast::<Array>();
     // SAFETY: the memory is large enough, aligned and not used by anything else.
-    unsafe { array.write(Array { header: 0, length }) };
+    unsafe { array.write(Array { header, length }) };
     Some(array)
 }
 
-/// Creates an array with the given elements, which must not contain padding.
-pub(crate) fn from_slice<T: Copy>(elements: &[T]) -> Reference {
-    from_parts([elements])
+/// Creates an array with the given header and elements, which must not contain padding.
+pub(crate) fn from_slice<T: Copy>(header: i64, elements: &[T]) -> Reference {
+    from_parts(header, [elements])
 }
 
 /// Creates an array from the elements of several slices, one after the other. They
 /// must not contain padding.
-pub(crate) fn from_parts<T: Copy, const N: usize>(parts: [&[T]; N]) -> Reference {
+pub(crate) fn from_parts<T: Copy, const N: usize>(header: i64, parts: [&[T]; N]) -> Reference {
     let length = parts.iter().map(|part| part.len()).sum::<usize>();
     let length = i64::try_from(length).unwrap_or(i64::MAX);
     let size = i64::try_from(size_of::<T>()).unwrap_or(i64::MAX);
-    let array = neon_allocate_array(length, size)?;
+    let array = neon_allocate_array(length, size, header)?;
     // SAFETY: the array was just created with room for exactly these elements.
     unsafe {
         let mut next = array.byte_add(ELEMENTS).cast::<T>();
@@ -96,10 +102,10 @@ mod tests {
 
     #[test]
     fn arrays_keep_their_elements() {
-        let array = from_slice(&[1_u16, 2, 3]);
+        let array = from_slice(5, &[1_u16, 2, 3]);
         // SAFETY: the array was created with elements of this type.
         assert_eq!(unsafe { elements::<u16>(array) }, [1, 2, 3]);
-        let joined = from_parts([&[1_u8, 2][..], &[], &[3]]);
+        let joined = from_parts(5, [&[1_u8, 2][..], &[], &[3]]);
         // SAFETY: as above.
         assert_eq!(unsafe { elements::<u8>(joined) }, [1, 2, 3]);
         // SAFETY: null is allowed.

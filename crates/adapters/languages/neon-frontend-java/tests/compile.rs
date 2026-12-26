@@ -161,7 +161,7 @@ fn rejects_type_errors() {
         ("b = i == b;", "does not apply"),
         ("i = i & d;", "does not apply"),
         ("i = i << d;", "does not apply"),
-        ("i = !i;", "does not apply"),
+        ("i = !i;", "must be boolean"),
         ("i = -b;", "does not apply"),
         ("d = ~d;", "does not apply"),
         ("b++;", "numeric"),
@@ -661,11 +661,11 @@ fn rejects_misused_objects() {
         ),
         (
             "class T { String toString() { return null; } }",
-            "must be public",
+            "that one is public",
         ),
         (
             "class T { public int toString() { return 1; } }",
-            "must be public",
+            "result types do not match",
         ),
         ("class T { static int f() { return T; } }", "`T` is a class"),
         (
@@ -688,9 +688,185 @@ fn rejects_misused_objects() {
 }
 
 #[test]
+fn accepts_inheritance() {
+    for source in [
+        "class A { int x; A(int x) { this.x = x; } A f() { return this; } } class B extends A { B() { super(1); }
+           @Override B f() { return super.x > x ? (B) super.f() : this; } A g() { return new B().f(); } }",
+        "interface I { int K = 1 + 2; int f(); default int g() { return f() + K; } static int h() { return I.K; } private void p() {} }
+           class C implements I { public int f() { return K + C.K + I.h(); } } class D { I i = new C(); int x = i.g() + i.hashCode(); }",
+        "abstract class A { abstract int f(); int g() { return f(); } } abstract class B extends A { }
+           class C extends B { int f() { return 1; } static A a = new C(); }",
+        "interface I { void f(); } interface J extends I { void f(); void g(); } class A { public void f() {} }
+           class B extends A implements J { public void g() {} }",
+        "interface I { default int f() { return 1; } } interface J extends I { default int f() { return 2; } } class A implements I, J { }",
+        "class T { boolean f(Object o) { return o instanceof String s && s.length() > 1 || o instanceof T t && t.f(t); } }",
+        "class T { int f(Object o) { if (!(o instanceof String s)) return 0; return s.length(); } }",
+        "class T { int f(Object o) { if (o instanceof String s) return s.length(); else if (o instanceof T s) return s.f(s); return 1; } }",
+        "class T { int s; int f(Object o) { int n = o instanceof String s ? s.length() : s; while (!(o instanceof T t)) o = this; return n + s; } }",
+        "class T { static int n; static int f(T t) { t.n = 1; return t.n++ + (t.n += 2); } }",
+        "class T { Object o = null, p = \"a\", q = new int[1]; String s = (String) p; int[] a = (int[]) q; boolean b = o == p || q == a; }",
+        "class T { static class A { private int x; } static class B extends A { int f() { return super.x + ((A) this).x; } } }",
+        "class A { private int f() { return 1; } } class B extends A { private String f() { return null; } }",
+        "class A { static int f() { return 1; } } class B extends A { static int f() { return 2; } int g() { return A.f() + B.f() + f(); } }",
+        "class T { int f(boolean b) { int x; if (b && (x = 1) > 0) return x; if (!b || (x = 2) < 0) return 0; return x; } }",
+        "@SuppressWarnings({\"a\", \"b\"}) @FunctionalInterface interface I { void f(); }",
+    ] {
+        if let Err(error) = compile_file(source) {
+            panic!("{error} in: {source}");
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_inheritance() {
+    for (source, about) in [
+        ("class A extends A {}", "extends itself"),
+        (
+            "class A extends B {} class B extends A {}",
+            "extends itself",
+        ),
+        (
+            "interface I extends J {} interface J extends I {}",
+            "extends itself",
+        ),
+        (
+            "interface I {} class A extends I {}",
+            "not a class that can be extended",
+        ),
+        (
+            "final class A {} class B extends A {}",
+            "not a class that can be extended",
+        ),
+        ("class A {} class B implements A {}", "not an interface"),
+        ("class A extends String {}", "cannot extend"),
+        (
+            "abstract class A { abstract void f(); } class B extends A {}",
+            "implement the method `f`",
+        ),
+        (
+            "interface I { void f(); } class A implements I {}",
+            "implement the method `f`",
+        ),
+        (
+            "interface I { void f(); } class A implements I { void f() {} }",
+            "that one is public",
+        ),
+        (
+            "interface I { default void f() {} } interface J { default void f() {} } class A implements I, J { public void f(int x) {} }",
+            "must override them",
+        ),
+        (
+            "interface I { default void f() {} } interface J { void f(); } interface K extends I, J {}",
+            "must override them",
+        ),
+        ("class A { abstract void f(); }", "must be abstract"),
+        (
+            "class A { int f() { return 1; } } class B extends A { long f() { return 1; } }",
+            "result types",
+        ),
+        (
+            "class A { final void f() {} } class B extends A { void f() {} }",
+            "that one is final",
+        ),
+        (
+            "class A { static void f() {} } class B extends A { void f() {} }",
+            "one of them is static",
+        ),
+        ("class A { @Override void f() {} }", "does not override"),
+        (
+            "class A { A(int x) {} } class B extends A {}",
+            "no accessible method",
+        ),
+        (
+            "class A { A(int x) {} } class B extends A { B() {} }",
+            "no accessible method",
+        ),
+        (
+            "class A { private int x; } class B extends A { int f() { return x; } }",
+            "`x` is not defined",
+        ),
+        (
+            "class A { private void f() {} } class B extends A { void g() { f(); } }",
+            "no method `f`",
+        ),
+        (
+            "abstract class A { static A a = new A(); }",
+            "which is abstract",
+        ),
+        ("interface I { I i = new I(); }", "which is abstract"),
+        (
+            "abstract class A { abstract void f(); } class B extends A { void f() { super.f(); } }",
+            "superclass is abstract",
+        ),
+        (
+            "interface I { int X = 1; } class A implements I { void f() { X = 2; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class A {} class B extends A { B b = new A(); }",
+            "cannot convert A to B",
+        ),
+        (
+            "class A {} class B { A a = (A) new B(); }",
+            "cannot convert B to A",
+        ),
+        (
+            "class A { boolean b = \"a\" instanceof A; }",
+            "cannot be a A",
+        ),
+        (
+            "class A { boolean b = 1 instanceof Object; }",
+            "cannot be a Object",
+        ),
+        (
+            "class A { int f(Object o) { if (o instanceof String s || true) return s.length(); return 0; } }",
+            "`s` is not defined",
+        ),
+        (
+            "class A { int f(Object o) { if (o instanceof String s) {} return s.length(); } }",
+            "`s` is not defined",
+        ),
+        (
+            "class A { void f(Object o, int s) { boolean b = o instanceof String s; } }",
+            "already defined",
+        ),
+        (
+            "class A { static void f(Object o) { o.g(); } }",
+            "no method `g`",
+        ),
+        (
+            "class A {} class B { static boolean f(A a, String s) { return a == s; } }",
+            "does not apply",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    let source = "abstract class A { abstract final void f(); }";
+    assert_rejected(compile_file(source), Syntax, "cannot have these modifiers");
+}
+
+#[test]
+fn compiles_calls_to_a_choice_only_where_there_is_one() {
+    let classes = "abstract class A { abstract int f(); int g() { return 1; } }
+        class B extends A { int f() { return 2; } } class C extends A { int f() { return 3; } }";
+    let compile = |code: &str| {
+        let source = format!("{classes} class T {{ static int t(A a, B b) {{ return {code}; }} }}");
+        compile_file(&source).unwrap().to_string()
+    };
+    assert!(compile("a.f()").contains("virtual"));
+    assert!(!compile("a.g() + b.f() + b.g()").contains("virtual"));
+}
+
+#[test]
 fn reports_unsupported_features_instead_of_guessing() {
     for (statements, about) in [
-        ("Object s = null;", "the class `Object`"),
+        ("Thread s = null;", "the class `Thread`"),
+        ("Object o = 1;", "converting int to Object"),
+        (
+            "Object[] o = new String[1];",
+            "converting String[] to Object[]",
+        ),
+        ("b = \"\" instanceof T(int x);", "record patterns"),
         (
             "int[] a = {}; System.out.println(a);",
             "printing a value of type int[]",
@@ -703,19 +879,15 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("\"a\".split(\",\");", "the method `String.split`"),
         ("\"a\".equals(1);", "the method `String.equals(int)`"),
         ("i = $String.units(\"\");", "the method `$String.units`"),
-        ("i = new Object();", "the class `Object`"),
+        ("new Thread();", "the class `Thread`"),
         ("new T() { };", "anonymous classes"),
         ("new String(i, l);", "`new String(int, long)`"),
         (
             "final int x; while (b) x = 1;",
             "a final variable in a loop",
         ),
-        (
-            "String s = \"\" + new T();",
-            "text of T, which has no `toString`",
-        ),
-        ("new T().equals(null);", "the method `T.equals`"),
-        ("super.f();", "`super`"),
+        ("new T().getClass();", "the method `T.getClass`"),
+        ("new T().equals(1);", "the method `T.equals(int)`"),
         ("int[][][][][][][][][] a;", "this many dimensions"),
         ("java.util.List<String> s = null;", "generic types"),
         ("d = Math.random();", "the method `Math.random`"),
@@ -741,21 +913,25 @@ fn reports_unsupported_features_instead_of_guessing() {
         assert_rejected(compile_body(statements), Unsupported, about);
     }
     for (source, about) in [
-        ("class T extends U {}", "inheritance"),
+        ("class T extends U {}", "the class `U`"),
         (
             "class T { static final int X; }",
             "final static fields without",
         ),
-        ("class T { static Object x; }", "the class `Object`"),
+        ("class T { static Thread x; }", "the class `Thread`"),
+        ("class T extends Exception {}", "the class `Exception`"),
+        ("class T implements Comparable<T> {}", "generic types"),
+        ("@Test class T {}", "the annotation `@Test`"),
+        ("sealed class T {}", "sealed classes"),
+        ("enum T {}", "enums"),
         ("class T { static { } }", "initializer blocks"),
         ("class T { static native void f(); }", "`native`"),
         ("class T { class U {} }", "inner classes"),
-        ("class T { static interface U {} }", "interfaces"),
-        ("interface T {}", "interfaces"),
+        ("class T { static enum U {} }", "enums"),
         ("record T() {}", "records"),
         (
-            "class T { static void f(Object s) {} }",
-            "the class `Object`",
+            "class T { static void f(Thread s) {} }",
+            "the class `Thread`",
         ),
         (
             "class T { static void f(int... s) { f(1, 2); } }",
@@ -838,7 +1014,10 @@ fn damaged_source_never_panics() {
         public static void main(String[] args) { System.out.println(\"\\u0041\" + 1.5e3f); } \
         private static long s = Math.max(1, 2); static String[][] q = {{\"a\", null}, new String[2]}; \
         static int z(String t) { for (String[] r : q) t += r[0].trim() + new int[3][2][1].length; return t.length(); } \
-        static class N { final int v; N n; N(int v) { this.v = v; } N() { this(1); } N g() { n = new N(); return n.g().n; } } static int w(int i) { switch (i) { case 1: i++; default: break; } \
+        static class N { final int v; N n; N(int v) { this.v = v; } N() { this(1); } N g() { n = new N(); return n.g().n; } } \
+        interface I { int h(); default int k() { return h(); } } static abstract class V implements I { abstract int m(); } \
+        static class W extends V { W() { super(); } @Override int m() { return super.hashCode(); } public int h() { return 1; } \
+        boolean n(Object o) { return !(o instanceof W w) || (V) w == this && w.m() > 0; } } static int w(int i) { switch (i) { case 1: i++; default: break; } \
         return switch (i) { case 1, 2 -> T.f(1); default -> { yield 3; } }; } }";
     assert!(compile_file(source).is_ok());
     const THREADS: usize = 4;

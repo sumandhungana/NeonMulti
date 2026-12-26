@@ -2,13 +2,12 @@
 
 use neon_hir as hir;
 use neon_hir::LocalId;
-use neon_nir::FieldIndex;
 
 use crate::ast::{Expression, ExpressionKind};
-use crate::check::{Blank, MethodChecker, Name, Place, Result, Variable};
+use crate::check::{Blank, MethodChecker, Name, Place, Result, Variable, call_statement};
 use crate::classes::ClassIndex;
 use crate::error::Position;
-use crate::types::{ClassType, JavaType};
+use crate::types::JavaType;
 use crate::values::{array_get, array_length, convert, expression, sequence};
 impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Prepares the final fields that the constructor has to assign.
@@ -17,7 +16,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         for (index, field) in classes.list[self.class.0].fields.iter().enumerate() {
             if field.member.is_some() && field.source.is_final && field.source.value.is_none() {
                 let assigned = self.new_local(&field.source.name, JavaType::Boolean, false);
-                self.declare_blank(Variable::Member(index), assigned);
+                self.declare_blank(Variable::Member(self.class, index), assigned);
             }
         }
     }
@@ -45,10 +44,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Checks that the constructor has assigned all final fields.
     pub(crate) fn check_blank_fields(&self, position: Position) -> Result<()> {
         for blank in &self.blanks {
-            if let Variable::Member(index) = blank.variable
+            if let Variable::Member(class, index) = blank.variable
                 && !self.is_certain(blank.assigned)
             {
-                let name = &self.classes.list[self.class.0].fields[index].source.name;
+                let name = &self.classes.list[class.0].fields[index].source.name;
                 return position
                     .semantic(format!("final field `{name}` might not have been assigned"));
             }
@@ -82,9 +81,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// the names belong to it. The others are members of its value.
     pub(crate) fn find(&self, path: &[String], position: Position) -> Result<(Variable, usize)> {
         let first = &path[0];
-        match self.scope.iter().rev().find(|(name, _)| name == first) {
-            Some((_, Name::Local(local))) => return Ok((Variable::Local(*local), 1)),
-            Some((_, Name::BeingDeclared)) => {
+        match self.visible(first) {
+            Some(Name::Local(local)) => return Ok((Variable::Local(local), 1)),
+            Some(Name::BeingDeclared) => {
                 return position.unsupported("variables used in their own initial value");
             }
             None => {}
@@ -93,12 +92,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             if self.classes.list[class.0].fields[field].member.is_none() {
                 return Ok((Variable::Static(class, field), 1));
             }
-            if class != self.class || self.this.is_none() {
+            if !self.classes.is_subclass(self.class, class) || self.this.is_none() {
                 return position.semantic(format!(
                     "field `{first}` needs an object, but there is none here"
                 ));
             }
-            return Ok((Variable::Member(field), 1));
+            return Ok((Variable::Member(class, field), 1));
         }
         let Some((class, count)) = self.classes.find_path(path, self.class) else {
             return if path.len() == 1 {
@@ -110,7 +109,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let Some(name) = path.get(count) else {
             return position.semantic(format!("`{}` is a class", path.join(".")));
         };
-        let field = self.accessible_field(class, name, position)?;
+        let (class, field) = self.accessible_field(class, name, position)?;
         if self.classes.list[class.0].fields[field].member.is_some() {
             return position.semantic(format!("field `{name}` needs an object, not a class"));
         }
@@ -122,8 +121,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     pub(crate) fn find_visible_field(&self, name: &str) -> Option<(ClassIndex, usize)> {
         let mut surrounding = Some(self.class);
         while let Some(class) = surrounding {
-            if let Some(field) = self.find_field(class, name) {
-                return Some((class, field));
+            if let Some(found) = self.classes.find_field(class, name) {
+                return Some(found);
             }
             surrounding = self.classes.list[class.0].outer;
         }
@@ -136,18 +135,20 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         class: ClassIndex,
         name: &str,
         position: Position,
-    ) -> Result<usize> {
+    ) -> Result<(ClassIndex, usize)> {
         let info = &self.classes.list[class.0];
-        match self.find_field(class, name) {
-            Some(field) if info.fields[field].source.is_private && !self.is_friend(class) => {
-                position.semantic(format!("field `{}.{name}` is private", info.name))
-            }
-            Some(field) => Ok(field),
-            None if info.is_library => {
+        let Some((declaring, field)) = self.classes.find_field(class, name) else {
+            return if info.is_library {
                 position.unsupported(format!("the field `{}.{name}`", info.name))
-            }
-            None => position.semantic(format!("class `{}` has no field `{name}`", info.name)),
+            } else {
+                position.semantic(format!("class `{}` has no field `{name}`", info.name))
+            };
+        };
+        let info = &self.classes.list[declaring.0];
+        if info.fields[field].source.is_private && !self.is_friend(declaring) {
+            return position.semantic(format!("field `{}.{name}` is private", info.name));
         }
+        Ok((declaring, field))
     }
 
     /// Whether this code can use the private members of a class.
@@ -180,7 +181,18 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     ) -> Result<(JavaType, hir::Expression)> {
         let mut statements = Vec::new();
         if let JavaType::Class(class) = ty {
-            let (member, field) = self.object_field(position, class, name)?;
+            let (declaring, index) =
+                self.accessible_field(ClassIndex(class.index as usize), name, position)?;
+            let field = &self.classes.list[declaring.0].fields[index];
+            let Some(member) = field.member else {
+                // Java evaluates the object but does not use it.
+                let variable = Variable::Static(declaring, index);
+                let path = [String::new(), name.to_owned()];
+                let (ty, field) = self.read(variable, &path, position)?;
+                statements.push(hir::Statement::Expression(value));
+                return Ok((ty, sequence(statements, self.initialized(variable, field))));
+            };
+            let field = field.ty;
             let object = self.hold(ty, value, &mut statements);
             statements.push(self.check_null(&object)?);
             let kind = hir::ExpressionKind::GetField(Box::new(object), member);
@@ -195,34 +207,18 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok((JavaType::Int, sequence(statements, length)))
     }
 
-    /// Finds a field of an object by name and returns its position and type.
-    pub(crate) fn object_field(
-        &self,
-        position: Position,
-        class: ClassType,
-        name: &str,
-    ) -> Result<(FieldIndex, JavaType)> {
-        let class = ClassIndex(class.index as usize);
-        let field = self.accessible_field(class, name, position)?;
-        let field = &self.classes.list[class.0].fields[field];
-        match field.member {
-            Some(member) => Ok((member, field.ty)),
-            None => position.unsupported("static fields used through an object"),
-        }
-    }
-
     /// The position of a field if an expression is `this.name`. Such fields follow
     /// the same rules as those used by their name alone.
     pub(crate) fn own_field(&self, object: &Expression, name: &str) -> Option<Variable> {
         let is_this = matches!(object.kind, ExpressionKind::This) && self.this.is_some();
-        let field = self.find_field(self.class, name).filter(|_| is_this)?;
-        let info = &self.classes.list[self.class.0].fields[field];
-        info.member.is_some().then_some(Variable::Member(field))
-    }
-
-    pub(crate) fn find_field(&self, class: ClassIndex, name: &str) -> Option<usize> {
-        let fields = &self.classes.list[class.0].fields;
-        fields.iter().position(|field| field.source.name == name)
+        let (class, field) = self
+            .classes
+            .find_field(self.class, name)
+            .filter(|_| is_this)?;
+        let info = &self.classes.list[class.0].fields[field];
+        info.member
+            .is_some()
+            .then_some(Variable::Member(class, field))
     }
 
     /// Checks that a variable has a value and returns an expression for it, which
@@ -244,8 +240,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
                 return Ok(self.local(local));
             }
-            Variable::Static(class, index) => (class, index),
-            Variable::Member(index) => (self.class, index),
+            Variable::Static(class, index) | Variable::Member(class, index) => (class, index),
         };
         let field = &self.classes.list[class.0].fields[index];
         // The initial values of static fields and of an object's fields are computed
@@ -322,12 +317,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let local = &self.locals[local.0];
                 (local.is_final, local.ty)
             }
-            Variable::Static(class, index) => {
+            Variable::Static(class, index) | Variable::Member(class, index) => {
                 let field = &self.classes.list[class.0].fields[index];
-                (field.source.is_final, field.ty)
-            }
-            Variable::Member(index) => {
-                let field = &self.classes.list[self.class.0].fields[index];
                 (field.source.is_final, field.ty)
             }
         };
@@ -356,16 +347,24 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 format!("{ty} has no field `{name}`")
             });
         };
-        let (member, field) = self.object_field(position, class, name)?;
-        let fields = &self.classes.list[class.index as usize].fields;
-        if fields
-            .iter()
-            .any(|field| field.member == Some(member) && field.source.is_final)
-        {
+        let (declaring, index) =
+            self.accessible_field(ClassIndex(class.index as usize), name, position)?;
+        if self.classes.list[declaring.0].fields[index].source.is_final {
             return position.semantic(format!("cannot assign the final variable `{name}`"));
         }
+        let field = &self.classes.list[declaring.0].fields[index];
+        let field_type = field.ty;
+        let Some(member) = field.member else {
+            before.push(hir::Statement::Expression(object));
+            let variable = Variable::Static(declaring, index);
+            let place = Place::Variable {
+                variable,
+                final_name: None,
+            };
+            return Ok((place, field_type));
+        };
         let object = self.hold(ty, object, before);
-        Ok((Place::Member(object, member), field))
+        Ok((Place::Member(object, member), field_type))
     }
 
     /// Checks an array and an index and holds both in variables. Returns the type of
@@ -491,7 +490,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 };
                 let value = compute(self, ty, previous)?;
                 let stored = self.store(variable, ty, value, is_exchange, position)?;
-                return Ok((ty, self.initialized(variable, stored)));
+                return Ok((ty, sequence(before, self.initialized(variable, stored))));
             }
             Place::Member(object, member) => {
                 before.push(self.check_null(object)?);
@@ -543,9 +542,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     None => return Ok(*value),
                 }
             }
-            Variable::Member(index) => {
+            Variable::Member(class, index) => {
                 let this = Box::new(self.this(position)?);
-                let Some(member) = self.classes.list[self.class.0].fields[index].member else {
+                let Some(member) = self.classes.list[class.0].fields[index].member else {
                     return Ok(*value);
                 };
                 if is_exchange {
@@ -567,13 +566,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// what triggers that.
     pub(crate) fn initialization(&self, class: ClassIndex) -> Option<hir::Statement> {
         let (initializer, _) = self.classes.list[class.0].initializer?;
-        (class != self.class).then(|| {
-            hir::Statement::Expression(hir::Expression {
-                ty: None,
-                kind: hir::ExpressionKind::Call(initializer, Vec::new()),
-                location: None,
-            })
-        })
+        // Code of a class runs after it and its superclasses have been initialized.
+        (!self.classes.is_subclass(self.class, class)).then(|| call_statement(initializer))
     }
 
     /// Makes sure that the class of a variable is initialized before `value` is

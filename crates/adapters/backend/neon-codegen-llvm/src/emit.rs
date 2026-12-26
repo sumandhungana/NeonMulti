@@ -62,12 +62,12 @@ pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
     output.push_str(INTRINSICS);
     line!(
         output,
-        "declare {REFERENCE} @{}(i64)",
+        "declare {REFERENCE} @{}(i64, i64)",
         runtime::ALLOCATE_OBJECT.symbol
     );
     line!(
         output,
-        "declare {REFERENCE} @{}(i64, i64)",
+        "declare {REFERENCE} @{}(i64, i64, i64)",
         runtime::ALLOCATE_ARRAY.symbol
     );
     for function in module.functions() {
@@ -208,7 +208,8 @@ fn constant_arrays(output: &mut String, module: &Module) {
         line!(
             output,
             "{name} = private constant {{ i64, i64, [{count} x i{bits}] }} \
-             {{ i64 0, i64 {count}, [{count} x i{bits}] {elements} }}, align 8"
+             {{ i64 {}, i64 {count}, [{count} x i{bits}] {elements} }}, align 8",
+            heap_type.as_u32()
         );
     }
 }
@@ -321,6 +322,7 @@ impl<'a> FunctionEmitter<'a> {
                 InstructionKind::DataArray { heap_type, data } => {
                     array_symbol(module, heap_type, data).unwrap_or_default()
                 }
+                InstructionKind::TypeIndex(heap_type) => heap_type.as_u32().to_string(),
                 _ => continue,
             };
             if let Some(result) = instruction.result {
@@ -514,11 +516,34 @@ impl<'a> FunctionEmitter<'a> {
                 line!(
                     self.code,
                     "  {name} = call {REFERENCE} @{}(i64 {length}, i64 ptrtoint \
-                     (ptr getelementptr ({element}, ptr null, i64 1) to i64))",
-                    runtime::ALLOCATE_ARRAY.symbol
+                     (ptr getelementptr ({element}, ptr null, i64 1) to i64), i64 {})",
+                    runtime::ALLOCATE_ARRAY.symbol,
+                    heap_type.as_u32()
                 );
             }
-            InstructionKind::DataArray { .. } => {}
+            InstructionKind::DataArray { .. } | InstructionKind::TypeIndex(_) => {}
+            InstructionKind::TypeOf(value) => {
+                let value = self.operand(value);
+                let is_null = self.compute(&format!("icmp eq {REFERENCE} {value}, null"));
+                self.trap_if(&is_null);
+                line!(self.code, "  {name} = load i32, {REFERENCE} {value}");
+            }
+            InstructionKind::InstanceOf { heap_type, value } => {
+                let result = self.type_test(heap_type, value, false);
+                line!(self.code, "  {name} = or i1 {result}, false");
+            }
+            InstructionKind::Cast { heap_type, value } => {
+                let is_valid = self.type_test(heap_type, value, true);
+                if is_valid != "true" {
+                    let is_invalid = self.compute(&format!("xor i1 {is_valid}, true"));
+                    self.trap_if(&is_invalid);
+                }
+                let value = self.operand(value);
+                line!(
+                    self.code,
+                    "  {name} = getelementptr i8, {REFERENCE} {value}, i64 0"
+                );
+            }
             InstructionKind::ArrayLength(array) => {
                 let array = self.operand(array);
                 let length = self.array_length(&array);
@@ -546,8 +571,9 @@ impl<'a> FunctionEmitter<'a> {
                 line!(
                     self.code,
                     "  {name} = call {REFERENCE} @{}(i64 ptrtoint \
-                     (ptr getelementptr ({structure}, ptr null, i64 1) to i64))",
-                    runtime::ALLOCATE_OBJECT.symbol
+                     (ptr getelementptr ({structure}, ptr null, i64 1) to i64), i64 {})",
+                    runtime::ALLOCATE_OBJECT.symbol,
+                    heap_type.as_u32()
                 );
             }
             InstructionKind::GetField { object, field } => {
@@ -565,6 +591,45 @@ impl<'a> FunctionEmitter<'a> {
                 line!(self.code, "  store {value}, {REFERENCE} {address}");
             }
         }
+    }
+
+    /// Tests whether an object is of a type or one of its subtypes. The result for a
+    /// null reference is given.
+    fn type_test(&mut self, heap_type: HeapTypeId, value: ValueId, if_null: bool) -> String {
+        let module = self.module;
+        let is_known = matches!(self.nir_type(value), Type::Ref(from)
+            if module.is_subtype(from, heap_type));
+        if is_known && if_null {
+            return "true".to_owned();
+        }
+        let value = self.operand(value);
+        if is_known {
+            return self.compute(&format!("icmp ne {REFERENCE} {value}, null"));
+        }
+        let before = self.label.clone();
+        let is_null = self.compute(&format!("icmp eq {REFERENCE} {value}, null"));
+        self.next_temporary += 1;
+        let number = self.next_temporary;
+        line!(
+            self.code,
+            "  br i1 {is_null}, label %tested{number}, label %test{number}\ntest{number}:"
+        );
+        // The module contains all types there are, so they can be listed.
+        let index = self.compute(&format!("load i32, {REFERENCE} {value}"));
+        let mut matches = "false".to_owned();
+        for candidate in
+            (0..module.heap_types().len()).filter_map(|index| u32::try_from(index).ok())
+        {
+            if module.is_subtype(HeapTypeId::from_raw(candidate), heap_type) {
+                let is_match = self.compute(&format!("icmp eq i32 {index}, {candidate}"));
+                matches = self.compute(&format!("or i1 {matches}, {is_match}"));
+            }
+        }
+        self.label = format!("tested{number}");
+        line!(self.code, "  br label %{0}\n{0}:", self.label);
+        self.compute(&format!(
+            "phi i1 [ {if_null}, %{before} ], [ {matches}, %test{number} ]"
+        ))
     }
 
     /// The LLVM type of an object with its header.

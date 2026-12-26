@@ -3,6 +3,20 @@
 // the runtime; the frontend maps their names. Classes whose names start with `$` are
 // used by the compiler, and programs cannot see them.
 
+// Must stay the first class. Strings and arrays extend it as well.
+class Object {
+    public boolean equals(Object other) { return this == other; }
+    public int hashCode() { return $Type.identity(this); }
+    public String toString() {
+        return $Type.type_name(this) + "@" + Integer.toHexString(hashCode());
+    }
+}
+
+class $Type {
+    static native int identity(Object object);
+    static native String type_name(Object object);
+}
+
 class Math {
     static final double PI = 3.141592653589793;
     static final double E = 2.718281828459045;
@@ -215,6 +229,7 @@ class String {
     static String valueOf(float a) { return "" + a; }
     static String valueOf(double a) { return "" + a; }
     static String valueOf(String a) { return $String.of(a); }
+    static String valueOf(Object a) { return "" + a; }
     static String valueOf(char[] a) {
         int length = a.length;
         return $Text.from_chars(a);
@@ -240,6 +255,10 @@ class $Throw {
                 + ") out of bounds for length " + length);
     }
     static void negativeSize(int size) { exception("NegativeArraySizeException: " + size); }
+    static void classCast(Object object, String name) {
+        exception("ClassCastException: class " + $Type.type_name(object) + " cannot be cast to class "
+                + name);
+    }
     static void number(String text) {
         exception("NumberFormatException: For input string: \"" + text + "\"");
     }
@@ -332,8 +351,11 @@ class $String {
     static String toUpperCase(String text) { return upper(text); }
     static String toLowerCase(String text) { return lower(text); }
 
-    static boolean equals(String text, String other) {
-        return other != null && units(text) == units(other) && matches(text, 0, other);
+    static boolean equals(String text, Object other) {
+        return other instanceof String string && same(text, string);
+    }
+    static boolean same(String text, String other) {
+        return units(text) == units(other) && matches(text, 0, other);
     }
     static boolean equalsIgnoreCase(String text, String other) {
         if (other == null || units(text) != units(other)) return false;
@@ -484,7 +506,7 @@ class $String {
     }
 }
 
-class StringBuilder {
+final class StringBuilder {
     private char[] units;
     private int count;
 
@@ -536,7 +558,7 @@ class StringBuilder {
         for (char c : a) units[count++] = c;
         return this;
     }
-    StringBuilder append(StringBuilder a) { return append(a == null ? "null" : a.toString()); }
+    StringBuilder append(Object a) { return append("" + a); }
     StringBuilder append(boolean a) { return append("" + a); }
     StringBuilder append(int a) { return append("" + a); }
     StringBuilder append(long a) { return append("" + a); }
@@ -550,6 +572,7 @@ class StringBuilder {
         for (int i = 0; i < text.length(); i++) units[offset + i] = $String.unit(text, i);
         return this;
     }
+    StringBuilder insert(int offset, Object a) { return insert(offset, "" + a); }
     StringBuilder insert(int offset, boolean a) { return insert(offset, "" + a); }
     StringBuilder insert(int offset, char a) { return insert(offset, "" + a); }
     StringBuilder insert(int offset, int a) { return insert(offset, "" + a); }
@@ -619,4 +642,13 @@ class StringBuilder {
     int lastIndexOf(String text) { return toString().lastIndexOf(text); }
     int compareTo(StringBuilder other) { return toString().compareTo(other.toString()); }
     public String toString() { return $Text.from_part(units, 0, count); }
+}
+
+class Objects {
+    static boolean equals(Object a, Object b) { return a == b || a != null && a.equals(b); }
+    static int hashCode(Object a) { return a == null ? 0 : a.hashCode(); }
+    static String toString(Object a) { return "" + a; }
+    static String toString(Object a, String other) { return a == null ? other : a.toString(); }
+    static boolean isNull(Object a) { return a == null; }
+    static boolean nonNull(Object a) { return a != null; }
 }

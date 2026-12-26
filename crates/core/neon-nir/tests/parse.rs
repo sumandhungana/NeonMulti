@@ -140,6 +140,34 @@ fn round_trips_constant_arrays() {
 }
 
 #[test]
+fn round_trips_type_information() {
+    let text = "\
+module m
+
+type $Any = object {}
+type $Named = opaque extends $Any
+type $Animal = object { age: i32 } extends $Any
+type $Dog = object { age: i32, name: ref $Text } extends $Animal, $Named
+type $Text = array i16 extends $Any
+
+function @f(%x: ref $Any) -> ref $Dog {
+entry:
+    %1 = type_of %x
+    %2 = type_index $Dog
+    %3 = instance_of $Named, %x
+    %4 = cast $Dog, %x
+    return %4
+}
+";
+    let module = parse(text);
+    verify_module(&module).unwrap();
+    assert_eq!(module.to_string(), text);
+    let id = HeapTypeId::from_raw;
+    assert!(module.is_subtype(id(3), id(0)) && module.is_subtype(id(3), id(1)));
+    assert!(!module.is_subtype(id(2), id(3)) && !module.is_subtype(id(4), id(1)));
+}
+
+#[test]
 fn round_trips_globals() {
     let text = r#"module m
 

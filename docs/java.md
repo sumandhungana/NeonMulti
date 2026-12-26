@@ -13,8 +13,11 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 - Classes with fields, constructors, methods and `this`; `static` nested classes; any
   number of classes per file; overloading and recursion.
-- `StringBuilder`, except `append` and `insert` of arbitrary objects.
-- Text of objects through their `toString` method.
+- Inheritance, abstract classes, interfaces with `default`, `static` and `private`
+  methods, `super`, `@Override` and Java's rules for overriding.
+- `Object` with `equals`, `hashCode` and `toString`; the null-safe methods of `Objects`.
+- `instanceof`, also with a variable as in `o instanceof String s`, and casts.
+- `StringBuilder`.
 - Static fields, with initial values and the order in which Java initializes classes.
 - `String`: literals, `+` and `+=`, `==`, `switch`, and the methods `length`, `charAt`,
   `isEmpty`, `isBlank`, `equals`, `equalsIgnoreCase`, `compareTo`, `hashCode`, `indexOf`,
@@ -48,7 +51,10 @@ Everything else is reported as "not supported yet" with its position.
 
 - **Memory is never freed.** Programs that keep creating strings or arrays run out of
   it eventually; see [ADR 11](adr/0011-allocate-without-freeing.md).
-- A `NullPointerException` does not say what was `null`.
+- A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
+  not name the modules of the classes. Arrays are only called `array` in messages.
+- Numbers cannot be converted to `Object`, nor arrays of a class to arrays of its
+  superclass.
 - Text joined from constant floating-point numbers, as in `"v" + 1.5`, is not a constant
   expression. It cannot be a `case` label, and `==` can differ.
 - `toUpperCase` and `toLowerCase` know a newer version of Unicode than Java 21 does. This
@@ -62,9 +68,7 @@ Everything else is reported as "not supported yet" with its position.
   which Java permits.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
 - Endless recursion crashes instead of throwing `StackOverflowError`.
-- Assignments inside `&&`, `||` and `?:` count as assigning a variable only if
-  they always happen, and final variables cannot be assigned in loops, so a few valid
-  programs are rejected.
+- Final variables cannot be assigned in loops, so a few valid programs are rejected.
 - The existence of imported classes is not checked.
 
 ## Plan
@@ -75,7 +79,8 @@ Everything else is reported as "not supported yet" with its position.
 | J2 (done) | `switch`, static fields, `Math`, `Integer.MAX_VALUE` and the like | Global variables in NIR |
 | J3 (done) | `String` values, arrays, `for` over arrays, program arguments | A managed heap in the runtime; arrays in the LLVM backend |
 | J4a (done) | Classes: fields, constructors, methods, static nested classes; `StringBuilder` | Objects in the LLVM backend |
-| J4b | Inheritance, interfaces, abstract classes, `Object`, `instanceof`, enums, records | Subtyping, type information and virtual calls in NIR |
+| J4b (done) | Inheritance, interfaces, abstract classes, `Object`, `instanceof` | Subtyping and type information in NIR |
+| J4c | Enums, records, `static` blocks, varargs | - |
 | J5 | `throw`, `try`, `catch`, stack traces | Unwinding in the runtime and backend |
 | J6 | Generics, lambdas, core collections | J4 and J5 |
 

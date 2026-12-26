@@ -505,8 +505,19 @@ impl Parser {
         } else {
             return self.expected("`object`, `array` or `opaque`");
         };
+        let mut supertypes = Vec::new();
+        if self.eat_word("extends") {
+            supertypes.push(self.heap_type_reference()?);
+            while self.eat(',') {
+                supertypes.push(self.heap_type_reference()?);
+            }
+        }
         self.end_line()?;
-        Ok(HeapType { name, kind })
+        Ok(HeapType {
+            name,
+            kind,
+            supertypes,
+        })
     }
 
     /// Parses constant data after the `data` keyword.
@@ -1169,6 +1180,27 @@ impl<'a> BodyParser<'a> {
                 (InstructionKind::RuntimeCall { callee, arguments }, result)
             }
             "data_address" => (InstructionKind::DataAddress(self.data()?), known(Type::Ptr)),
+            "type_of" => (InstructionKind::TypeOf(self.value()?), known(Type::I32)),
+            "type_index" => {
+                let heap_type = self.parser.heap_type_reference()?;
+                (InstructionKind::TypeIndex(heap_type), known(Type::I32))
+            }
+            "instance_of" => {
+                let heap_type = self.parser.heap_type_reference()?;
+                let value = self.next_value()?;
+                (
+                    InstructionKind::InstanceOf { heap_type, value },
+                    known(Type::Bool),
+                )
+            }
+            "cast" => {
+                let heap_type = self.parser.heap_type_reference()?;
+                let value = self.next_value()?;
+                (
+                    InstructionKind::Cast { heap_type, value },
+                    known(Type::Ref(heap_type)),
+                )
+            }
             "data_array" => {
                 let heap_type = self.parser.heap_type_reference()?;
                 self.parser.expect(',')?;

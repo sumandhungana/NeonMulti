@@ -48,7 +48,9 @@ exit:
 6. **Managed references are not pointers.** `ref $T` and `ptr` never mix, and
    the verifier rejects placing a reference in native memory, where a collector
    could not find it.
-7. **Reference types are exact.** There is no subtyping or cast yet.
+7. **Reference types are exact.** A value of one type is never used as another without
+   an explicit `cast`, even to a supertype. Heap types can declare supertypes with
+   `extends`; an object type starts with the fields of its supertypes.
 8. **Runtime calls are distinct from ordinary calls**, both in the declaration
    and at the call site.
 9. **Construction is permissive, verification is strict.** Builders do not

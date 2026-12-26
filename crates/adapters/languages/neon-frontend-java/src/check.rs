@@ -4,20 +4,24 @@
 //! assigned before use. The latter is slightly stricter than Java in that
 //! assignments within `&&`, `||` and `?:` count only if they always happen.
 
+use std::sync::LazyLock;
+
 use neon_abi::runtime;
 use neon_hir as hir;
 use neon_hir::{FunctionIndex, LocalId, LoopId};
 use neon_nir::{Constant, FieldIndex, IntPredicate, SourceFileId, SourceLocation, Type};
 
-use crate::ast::{self, BinaryOp, Expression, ExpressionKind, Literal, Method, StatementKind};
-use crate::classes::{Class, ClassIndex, Classes, Code};
+use crate::ast::{
+    self, BinaryOp, Expression, ExpressionKind, Literal, Method, StatementKind, UnaryOp,
+};
+use crate::classes::{Class, ClassIndex, Classes, Code, OBJECT_CLASS};
 use crate::error::{JavaError, Position};
 use crate::fold::{fold, integer_value};
 use crate::statements::{Expected, JumpTarget, State, merge};
 use crate::types::JavaType;
 use crate::values::{
-    add_pieces, array_get, assignable, binary, cast, compare, conditional_type, constant, convert,
-    expression, sequence, string, unary,
+    add_pieces, array_get, as_type, assignable, binary, compare, conditional_type, constant,
+    convert, expression, runtime_statement, sequence, string, type_index, unary,
 };
 use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
@@ -29,9 +33,12 @@ const LIBRARY: &str = include_str!("../library/lang.java");
 const LIBRARY_PATH: &str = "<neon>/java/lang.java";
 
 /// Checks a source file.
-pub(crate) fn check(path: &str, program: &[ast::Class]) -> Result<hir::Program> {
-    let library = parser::parse_library(lexer::tokenize(LIBRARY)?)?;
-    let classes = Classes::new(program, &library)?;
+pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
+    // Parsed once, however many programs are compiled.
+    static PARSED: LazyLock<Result<ast::File>> =
+        LazyLock::new(|| parser::parse_library(lexer::tokenize(LIBRARY)?));
+    let library = PARSED.as_ref().map_err(Clone::clone)?;
+    let classes = Classes::new(program, library)?;
 
     // Some rules concern fields that no code may use.
     for index in (0..classes.list.len()).map(ClassIndex) {
@@ -63,6 +70,8 @@ pub(crate) fn check(path: &str, program: &[ast::Class]) -> Result<hir::Program> 
             }
             Code::Constructor(constructor) => checker.constructor(constructor)?,
             Code::Initializer => checker.initializer()?,
+            Code::Dispatch(class, index) => checker.dispatcher((class, index)),
+            Code::TypeName => checker.type_name(),
         });
     }
 
@@ -72,6 +81,8 @@ pub(crate) fn check(path: &str, program: &[ast::Class]) -> Result<hir::Program> 
     }
     let mut entry = Vec::new();
     if let Some((class, main)) = main {
+        entry.push(FunctionIndex(functions.len()));
+        functions.push(prepare());
         entry.extend(
             classes.list[class.0]
                 .initializer
@@ -82,6 +93,7 @@ pub(crate) fn check(path: &str, program: &[ast::Class]) -> Result<hir::Program> 
     }
     Ok(hir::Program {
         name: program
+            .classes
             .first()
             .map_or_else(|| "empty".to_owned(), |class| class.name.clone()),
         source_files,
@@ -107,11 +119,38 @@ fn check_final_fields(class: &Class<'_>) -> Result<()> {
     }
 }
 
+/// Calls a function that takes and returns nothing.
+pub(crate) fn call_statement(function: FunctionIndex) -> hir::Statement {
+    hir::Statement::Expression(hir::Expression {
+        ty: None,
+        kind: hir::ExpressionKind::Call(function, Vec::new()),
+        location: None,
+    })
+}
+
+/// The function that tells the runtime about the types it creates objects of.
+fn prepare() -> hir::Function {
+    let characters = JavaType::Char.array().unwrap_or(JavaType::String);
+    let arguments = vec![type_index(JavaType::String), type_index(characters)];
+    hir::Function {
+        name: "<prepare>".to_owned(),
+        parameter_count: 0,
+        locals: Vec::new(),
+        result: None,
+        body: vec![runtime_statement(&runtime::JAVA_START, arguments)],
+    }
+}
+
 /// The function that passes the program's arguments to `main`.
 fn start(main: FunctionIndex) -> hir::Function {
     let arguments = hir::Expression {
         ty: JavaType::String.array().map(JavaType::nir),
-        kind: hir::ExpressionKind::RuntimeCall(&runtime::JAVA_ARGUMENTS, Vec::new()),
+        kind: hir::ExpressionKind::RuntimeCall(
+            &runtime::JAVA_ARGUMENTS,
+            vec![type_index(
+                JavaType::String.array().unwrap_or(JavaType::String),
+            )],
+        ),
         location: None,
     };
     let call = hir::Expression {
@@ -131,6 +170,9 @@ fn start(main: FunctionIndex) -> hir::Function {
 pub(crate) struct Local {
     pub(crate) ty: JavaType,
     pub(crate) is_final: bool,
+    /// Whether it belongs to an `instanceof` pattern. Then it is only visible where it
+    /// is certainly assigned.
+    pub(crate) is_pattern: bool,
     /// The value of a final variable that Java treats as a constant.
     pub(crate) constant: Option<hir::ExpressionKind>,
 }
@@ -175,8 +217,8 @@ pub(crate) enum Variable {
     Local(LocalId),
     /// A static field, by its class and position.
     Static(ClassIndex, usize),
-    /// A field of `this`, by its position in the class.
-    Member(usize),
+    /// A field of `this`, by the class that declares it and its position there.
+    Member(ClassIndex, usize),
 }
 
 /// A final variable that is assigned after its declaration.
@@ -194,6 +236,8 @@ pub(crate) struct Blank {
 pub(crate) enum Receiver {
     None,
     This(hir::Expression),
+    /// `super`: the object itself, but without considering its class.
+    Super(hir::Expression),
     Object(hir::Expression),
     Text(hir::Expression),
 }
@@ -205,6 +249,8 @@ pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) this: Option<LocalId>,
     pub(crate) is_constructor: bool,
     pub(crate) blanks: Vec<Blank>,
+    /// Variables of `instanceof` patterns that still have to be declared in HIR.
+    pub(crate) pattern_variables: Vec<LocalId>,
     /// While initializing a field, its position. Later ones cannot be read yet.
     pub(crate) field: Option<usize>,
     /// Whether this only looks for constants, so that no code may be requested.
@@ -227,6 +273,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             this: None,
             is_constructor: false,
             blanks: Vec::new(),
+            pattern_variables: Vec::new(),
             field: None,
             is_probing: false,
             result: None,
@@ -287,6 +334,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
         }
         self.field = None;
+        self.declare_pattern_variables(&mut body);
         Ok(body)
     }
 
@@ -294,6 +342,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     pub(crate) fn initializer(mut self) -> Result<hir::Function> {
         let mut body = self.static_values()?;
         let class = &self.classes.list[self.class.0];
+        let superclass = class
+            .superclass
+            .and_then(|class| self.classes.list[class.0].initializer);
+        if let Some((function, _)) = superclass {
+            body.insert(0, call_statement(function));
+        }
         if let Some((_, started)) = class.initializer {
             // Set first, so that code called from here can use the class.
             let start = hir::ExpressionKind::AssignGlobal(
@@ -359,9 +413,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         let parameter_count = self.locals.len();
 
+        let position = source.map_or(class.source.position, |source| source.position);
         let mut statements = source.map_or(&[][..], |source| &source.body);
         let mut body = Vec::new();
-        let mut is_delegated = false;
+        let mut call = None;
         if let [first, rest @ ..] = statements
             && let StatementKind::ConstructorCall {
                 is_super,
@@ -369,19 +424,28 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             } = &first.kind
         {
             statements = rest;
-            is_delegated = !is_super;
-            if *is_super && !arguments.is_empty() {
-                return first
-                    .position
-                    .semantic("the constructor of `Object` takes no arguments");
-            }
-            if is_delegated {
-                // The object cannot be used yet.
-                let object = self.this.take();
-                let call = self.construct(first.position, self.class, this.clone(), arguments)?;
-                self.this = object;
-                body.extend(call.into_iter().map(hir::Statement::Expression));
-            }
+            call = Some((first.position, *is_super, &arguments[..]));
+        }
+        let is_delegated = matches!(call, Some((_, false, _)));
+        // Without a call, the constructor of the superclass takes no arguments.
+        let (position, _, arguments) = call.unwrap_or((position, true, &[]));
+        let target = if is_delegated {
+            Some(self.class)
+        } else {
+            class.superclass
+        };
+        if target == Some(OBJECT_CLASS) && !arguments.is_empty() {
+            return position.semantic("the constructor of `Object` takes no arguments");
+        }
+        if let Some(target) = target {
+            // The object cannot be used yet.
+            let object = self.this.take();
+            let from = self.classes.class_type(self.class);
+            let value = convert(this.clone(), from, self.classes.class_type(target));
+            let call = self.construct(position, target, value, arguments)?;
+            self.this = object;
+            body.extend(call.into_iter().map(hir::Statement::Expression));
+            self.declare_pattern_variables(&mut body);
         }
         if !is_delegated {
             self.declare_blank_fields();
@@ -419,6 +483,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         self.field = None;
         self.scope = scope;
+        self.declare_pattern_variables(&mut body);
         Ok(body)
     }
 
@@ -468,7 +533,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     pub(crate) fn require_new(&self, name: &str, position: Position) -> Result<()> {
-        if self.scope.iter().any(|(other, _)| *other == name) {
+        if self.visible(name).is_some() {
             return position.semantic(format!("variable `{name}` is already defined"));
         }
         Ok(())
@@ -479,6 +544,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         self.locals.push(Local {
             ty,
             is_final,
+            is_pattern: false,
             constant: None,
         });
         self.hir_locals.push(hir::Local {
@@ -486,6 +552,20 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             ty: ty.nir(),
         });
         id
+    }
+
+    pub(crate) fn mark_pattern_variable(&mut self, local: LocalId) {
+        self.locals[local.0].is_pattern = true;
+    }
+
+    /// Finds a name among the variables that are visible here.
+    pub(crate) fn visible(&self, name: &str) -> Option<Name> {
+        let is_visible = |entry: &Name| match entry {
+            Name::Local(local) => !self.locals[local.0].is_pattern || self.is_certain(*local),
+            Name::BeingDeclared => true,
+        };
+        let mut entries = self.scope.iter().rev();
+        entries.find_map(|&(other, entry)| (other == name && is_visible(&entry)).then_some(entry))
     }
 
     pub(crate) fn set_type(&mut self, local: LocalId, ty: JavaType) {
@@ -665,6 +745,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             ExpressionKind::Name(path) => self.named(path, position)?,
             ExpressionKind::This => (self.classes.class_type(self.class), self.this(position)?),
+            ExpressionKind::Super => {
+                let this = self.this(position)?;
+                let superclass = self.classes.list[self.class.0].superclass;
+                let ty = self.classes.class_type(superclass.unwrap_or(self.class));
+                (ty, as_type(this, ty))
+            }
             ExpressionKind::New(name, arguments) => self.new_object(position, name, arguments)?,
             ExpressionKind::Member(value, name) => {
                 if let Some(variable) = self.own_field(value, name) {
@@ -689,29 +775,24 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 return position.semantic("`{...}` needs a variable with an array type");
             }
             ExpressionKind::Switch(switch) => self.switch_expression(position, switch, None)?,
-            ExpressionKind::Call { name, .. } | ExpressionKind::MethodCall { name, .. } => {
-                match self.call(source)? {
-                    (Some(ty), call) => (ty, call),
-                    (None, _) => {
-                        return position.semantic(format!("`{name}` does not return a value"));
-                    }
+            ExpressionKind::Call { name, .. }
+            | ExpressionKind::MethodCall { name, .. }
+            | ExpressionKind::SuperCall { name, .. } => match self.call(source)? {
+                (Some(ty), call) => (ty, call),
+                (None, _) => {
+                    return position.semantic(format!("`{name}` does not return a value"));
                 }
-            }
-            ExpressionKind::Unary(op, operand) => {
+            },
+            ExpressionKind::Unary(op, operand) if *op != UnaryOp::Not => {
                 let (ty, operand) = self.expression(operand)?;
                 unary(position, *op, ty, operand)?
             }
-            ExpressionKind::Binary(op @ (BinaryOp::And | BinaryOp::Or), lhs, rhs) => {
-                let lhs = Box::new(self.condition(lhs)?);
-                let after = self.state.clone();
-                let rhs = Box::new(self.condition(rhs)?);
-                // What the second operand assigns is not certain, nor is the opposite.
-                self.state = merge(after, self.state.take());
-                let kind = match op {
-                    BinaryOp::And => hir::ExpressionKind::And(lhs, rhs),
-                    _ => hir::ExpressionKind::Or(lhs, rhs),
-                };
-                (JavaType::Boolean, fold(expression(Type::Bool, kind)))
+            ExpressionKind::Binary(BinaryOp::And | BinaryOp::Or, ..)
+            | ExpressionKind::Unary(..)
+            | ExpressionKind::InstanceOf { .. } => {
+                let (value, if_true, if_false) = self.condition(source)?;
+                self.state = merge(if_true, if_false);
+                (JavaType::Boolean, value)
             }
             ExpressionKind::Binary(BinaryOp::Add, ..) => match self.joined(source)? {
                 Joined::Value(ty, value) => (ty, value),
@@ -767,13 +848,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     return self.switch_expression(operand.position, switch, expected);
                 }
                 let (from, operand) = self.expression(operand)?;
-                (ty, cast(operand, from, ty, position)?)
+                (ty, self.cast(operand, from, ty, position)?)
             }
             ExpressionKind::Conditional(condition, then_value, else_value) => {
-                let condition = self.condition(condition)?;
-                let before = self.state.clone();
+                let (condition, if_true, if_false) = self.condition(condition)?;
+                self.state = if_true;
                 let (then_type, then_value) = self.expression(then_value)?;
-                let after_then = std::mem::replace(&mut self.state, before);
+                let after_then = std::mem::replace(&mut self.state, if_false);
                 let (else_type, else_value) = self.expression(else_value)?;
                 self.state = merge(after_then, self.state.take());
                 let Some(ty) = conditional_type(
@@ -817,6 +898,23 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let expected = Some(Expected::Assignment(ty));
             let (_, value) = self.switch_expression(source.position, switch, expected)?;
             return Ok(value);
+        }
+        if let ExpressionKind::Conditional(condition, then_value, else_value) = &source.kind
+            && ty.is_reference()
+        {
+            // Each result is converted on its own.
+            let (condition, if_true, if_false) = self.condition(condition)?;
+            self.state = if_true;
+            let then_value = self.assigned_expression(then_value, ty)?;
+            let after_then = std::mem::replace(&mut self.state, if_false);
+            let else_value = self.assigned_expression(else_value, ty)?;
+            self.state = merge(after_then, self.state.take());
+            let kind = hir::ExpressionKind::Conditional(
+                Box::new(condition),
+                Box::new(then_value),
+                Box::new(else_value),
+            );
+            return Ok(expression(ty.nir(), kind));
         }
         let (from, value) = self.expression(source)?;
         assignable(value, from, ty, source.position)

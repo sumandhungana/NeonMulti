@@ -8,7 +8,7 @@ use crate::ast::{BinaryOp, UnaryOp};
 use crate::check::{Joined, Piece, Result};
 use crate::error::Position;
 use crate::fold::{constant_value, fold, integer_value};
-use crate::types::JavaType;
+use crate::types::{JavaType, OBJECT};
 
 const DIVISION_BY_ZERO: &str =
     "Exception in thread \"main\" java.lang.ArithmeticException: / by zero";
@@ -113,7 +113,8 @@ pub(crate) fn array_get(
     expression(ty.nir(), kind)
 }
 
-/// Converts between types that are the same or both numeric, or from `null`.
+/// Converts between types that are the same, both numeric, or both references. The
+/// object must be known to have the new type.
 pub(crate) fn convert(value: hir::Expression, from: JavaType, to: JavaType) -> hir::Expression {
     if from == JavaType::Null && to != JavaType::Null {
         let null = constant(to.zero());
@@ -121,6 +122,15 @@ pub(crate) fn convert(value: hir::Expression, from: JavaType, to: JavaType) -> h
             null
         } else {
             sequence(vec![hir::Statement::Expression(value)], null)
+        };
+    }
+    if from.is_reference() && from != to {
+        let location = value.location;
+        let kind = hir::ExpressionKind::Cast(Box::new(value));
+        return hir::Expression {
+            ty: Some(to.nir()),
+            kind,
+            location,
         };
     }
     from.conversion_to(to)
@@ -160,6 +170,12 @@ pub(crate) fn assignable(
     if from.widens_to(to) || narrows((from, integer_value(&value)), to) {
         Ok(convert(value, from, to))
     } else {
+        let elements = from.element().zip(to.element());
+        if (to == OBJECT && !from.is_reference())
+            || elements.is_some_and(|(from, to)| from.is_reference() && from.widens_to(to))
+        {
+            return position.unsupported(format!("converting {from} to {to}"));
+        }
         position.semantic(format!("cannot convert {from} to {to} implicitly"))
     }
 }
@@ -189,10 +205,10 @@ pub(crate) fn conditional_type(
     if left.0 == right.0 {
         return Some(left.0);
     }
-    if left.0 == JavaType::Null && right.0.is_reference() {
+    if left.0.is_reference() && left.0.widens_to(right.0) {
         return Some(right.0);
     }
-    if right.0 == JavaType::Null && left.0.is_reference() {
+    if right.0.is_reference() && right.0.widens_to(left.0) {
         return Some(left.0);
     }
     if !left.0.is_numeric() || !right.0.is_numeric() {
@@ -264,9 +280,15 @@ pub(crate) fn binary(
 ) -> Result<(JavaType, hir::Expression)> {
     use neon_nir::BinaryOp as Nir;
 
-    let is_comparable = left.widens_to(right) || right.widens_to(left);
+    let is_comparable = left.can_be(right);
     if left.is_reference() && right.is_reference() && is_comparable {
-        let ty = if left == JavaType::Null { right } else { left };
+        let ty = if left.widens_to(right) {
+            right
+        } else if right.widens_to(left) {
+            left
+        } else {
+            OBJECT
+        };
         let predicate = match op {
             BinaryOp::Equal => Some(IntPredicate::Eq),
             BinaryOp::NotEqual => Some(IntPredicate::Ne),
@@ -409,4 +431,22 @@ pub(crate) fn print_value(ty: JavaType, value: hir::Expression) -> hir::Statemen
         }
     };
     runtime_statement(function, vec![value])
+}
+
+/// The index that identifies a type at run time.
+pub(crate) fn type_index(ty: JavaType) -> hir::Expression {
+    expression(Type::I32, hir::ExpressionKind::TypeIndex(ty.heap_type()))
+}
+
+/// Changes the type of a reference to an object that is known to have the new type.
+pub(crate) fn as_type(value: hir::Expression, ty: JavaType) -> hir::Expression {
+    if !ty.is_reference() || value.ty == Some(ty.nir()) {
+        return value;
+    }
+    let location = value.location;
+    hir::Expression {
+        ty: Some(ty.nir()),
+        kind: hir::ExpressionKind::Cast(Box::new(value)),
+        location,
+    }
 }

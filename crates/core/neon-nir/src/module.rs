@@ -137,6 +137,25 @@ impl Module {
         self.heap_types.get_mut(id.index())
     }
 
+    /// Returns whether a heap type is another one or, directly or indirectly, declares
+    /// it as a supertype.
+    #[must_use]
+    pub fn is_subtype(&self, heap_type: HeapTypeId, supertype: HeapTypeId) -> bool {
+        let mut pending = vec![heap_type];
+        let mut seen = Vec::new();
+        while let Some(current) = pending.pop() {
+            if current == supertype {
+                return true;
+            }
+            if !seen.contains(&current) {
+                seen.push(current);
+                let supertypes = self.heap_type(current).map(|ty| &ty.supertypes);
+                pending.extend(supertypes.into_iter().flatten());
+            }
+        }
+        false
+    }
+
     /// Returns all heap types in identifier order.
     #[must_use]
     pub fn heap_types(&self) -> &[HeapType] {

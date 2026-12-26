@@ -127,8 +127,17 @@ pub const JAVA_PRINT_STRING: RuntimeFunction = procedure("neon_java_print_string
 /// return.
 pub const JAVA_FAIL: RuntimeFunction = procedure("neon_java_fail", &[Ref]);
 
-/// Returns the program's arguments as an array of strings.
-pub const JAVA_ARGUMENTS: RuntimeFunction = java("neon_java_arguments", &[], Ref);
+/// Tells the runtime the type indices of strings and of arrays of characters, for the
+/// objects that it creates. Has to be called before any other function for Java that
+/// returns a reference.
+pub const JAVA_START: RuntimeFunction = procedure("neon_java_start", &[I32, I32]);
+
+/// Returns a number that stays the same for an object and tends to differ between
+/// objects.
+pub const JAVA_IDENTITY: RuntimeFunction = java("neon_java_identity", &[Ref], I32);
+
+/// Returns the program's arguments as an array of strings, given its type index.
+pub const JAVA_ARGUMENTS: RuntimeFunction = java("neon_java_arguments", &[I32], Ref);
 
 /// Joins two strings, neither of which is null, into a new one.
 pub const JAVA_JOIN: RuntimeFunction = java("neon_java_join", &[Ref, Ref], Ref);
@@ -167,14 +176,14 @@ pub const JAVA_UPPER: RuntimeFunction = java("neon_java_upper", &[Ref], Ref);
 /// Converts a string to lower case.
 pub const JAVA_LOWER: RuntimeFunction = java("neon_java_lower", &[Ref], Ref);
 
-/// Creates a managed object of the given size in bytes, including its header, filled
-/// with zeros. Like [`ALLOCATE_ARRAY`], it is not part of [`ALL`].
-pub const ALLOCATE_OBJECT: RuntimeFunction = java("neon_allocate_object", &[I64], Ref);
+/// Creates a managed object (size in bytes including the header, header) with fields
+/// that are zero. Like [`ALLOCATE_ARRAY`], it is not part of [`ALL`].
+pub const ALLOCATE_OBJECT: RuntimeFunction = java("neon_allocate_object", &[I64, I64], Ref);
 
-/// Creates a managed array (length, element size in bytes) filled with zeros. The
+/// Creates a managed array (length, element size in bytes, header) filled with zeros. The
 /// length must not be negative. Only code generators call this, so it is not part of
 /// [`ALL`].
-pub const ALLOCATE_ARRAY: RuntimeFunction = java("neon_allocate_array", &[I64, I64], Ref);
+pub const ALLOCATE_ARRAY: RuntimeFunction = java("neon_allocate_array", &[I64, I64, I64], Ref);
 
 /// Every runtime function that NIR can call.
 pub const ALL: &[RuntimeFunction] = &[
@@ -205,6 +214,8 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_POW,
     JAVA_PRINT_STRING,
     JAVA_FAIL,
+    JAVA_START,
+    JAVA_IDENTITY,
     JAVA_ARGUMENTS,
     JAVA_JOIN,
     JAVA_SLICE,

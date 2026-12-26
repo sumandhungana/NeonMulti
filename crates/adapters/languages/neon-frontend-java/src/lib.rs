@@ -1,6 +1,6 @@
 //! The Java frontend: turns Java source code into HIR.
 //!
-//! It supports a subset of Java 17: static methods and fields, local variables of
+//! It supports a subset of Java 17: classes and interfaces, strings and arrays, local variables of
 //! the primitive types, all operators on them, structured control flow, `Math` and
 //! the constants of the wrapper classes, and `System.out.print` and `println`,
 //! including text joined with `+`. Everything else is reported as an error, never
@@ -47,12 +47,12 @@ impl Frontend for Java {
             column: error.column as usize,
             message: error.description(),
         };
-        let classes = tracer
+        let file = tracer
             .stage("parse", || parser::parse(lexer::tokenize(source.text)?))
             .map_err(at)?;
         let path = source.path.to_string_lossy();
         let program = tracer
-            .stage("check", || check::check(&path, &classes))
+            .stage("check", || check::check(&path, &file))
             .map_err(at)?;
         tracer
             .stage("lower", || neon_hir::lower(&program))
@@ -74,6 +74,6 @@ impl Frontend for Java {
 /// Returns the first problem found.
 pub fn compile(path: &str, source: &str) -> Result<neon_hir::Program, JavaError> {
     let tokens = lexer::tokenize(source)?;
-    let classes = parser::parse(tokens)?;
-    check::check(path, &classes)
+    let file = parser::parse(tokens)?;
+    check::check(path, &file)
 }

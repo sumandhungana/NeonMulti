@@ -1,7 +1,8 @@
 //! The layout of managed objects in memory.
 //!
-//! Every object starts with a header of 8 bytes, which is reserved for the garbage
-//! collector and for type information. It is zero for now.
+//! Every object starts with a header of 8 bytes. Its low 32 bits are the index of the
+//! type, which the compiler assigns. The others are reserved for the garbage
+//! collector and zero for now.
 
 /// The size of the header. The fields of an object follow it, laid out like those of
 /// a C structure.

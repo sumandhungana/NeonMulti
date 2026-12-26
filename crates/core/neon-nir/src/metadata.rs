@@ -15,7 +15,7 @@ pub struct NirVersion {
 
 impl NirVersion {
     /// The version produced and understood by this crate.
-    pub const CURRENT: Self = Self { major: 0, minor: 4 };
+    pub const CURRENT: Self = Self { major: 0, minor: 5 };
 
     /// Returns whether this crate understands modules of this version.
     #[must_use]

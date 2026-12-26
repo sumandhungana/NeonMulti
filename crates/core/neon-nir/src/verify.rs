@@ -27,6 +27,9 @@ pub enum VerifyErrorKind {
     DuplicateDataName(String),
     /// Two global variables have the same name.
     DuplicateGlobalName(String),
+    /// A supertype leads back to the type itself, or has fields that the type does not
+    /// start with.
+    InvalidSupertype(HeapTypeId),
     /// Two fields of an object type have the same name.
     DuplicateFieldName(String),
     /// A function marked as defined has no blocks.
@@ -146,6 +149,12 @@ impl fmt::Display for VerifyErrorKind {
             Self::DuplicateHeapTypeName(name) => write!(f, "duplicate heap type name `{name}`"),
             Self::DuplicateDataName(name) => write!(f, "duplicate data name `{name}`"),
             Self::DuplicateGlobalName(name) => write!(f, "duplicate global name `{name}`"),
+            Self::InvalidSupertype(heap_type) => {
+                write!(
+                    f,
+                    "heap type {heap_type} cannot be a supertype of this type"
+                )
+            }
             Self::DuplicateFieldName(name) => write!(f, "duplicate field name `{name}`"),
             Self::MissingBody => f.write_str("defined function has no blocks"),
             Self::UnexpectedBody => f.write_str("declared function has blocks"),
@@ -311,7 +320,7 @@ fn verify_module_level(module: &Module, errors: &mut Vec<VerifyError>) {
     }
 
     let mut names = HashSet::new();
-    for heap_type in module.heap_types() {
+    for (index, heap_type) in module.heap_types().iter().enumerate() {
         if heap_type.name.is_empty() {
             report(VerifyErrorKind::EmptyName);
         } else if !names.insert(heap_type.name.as_str()) {
@@ -339,6 +348,13 @@ fn verify_module_level(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             HeapTypeKind::Opaque => {}
+        }
+        for &supertype in &heap_type.supertypes {
+            if module.heap_type(supertype).is_none() {
+                report(VerifyErrorKind::UnknownHeapType(supertype));
+            } else if !is_valid_supertype(module, HeapTypeId::from_index(index), supertype) {
+                report(VerifyErrorKind::InvalidSupertype(supertype));
+            }
         }
     }
 
@@ -373,6 +389,16 @@ fn verify_module_level(module: &Module, errors: &mut Vec<VerifyError>) {
             ));
         }
     }
+}
+
+/// Whether a type can declare a supertype: the relation must not be circular, and
+/// code for the supertype must find its fields in the same places.
+fn is_valid_supertype(module: &Module, heap_type: HeapTypeId, supertype: HeapTypeId) -> bool {
+    let fields = |id| match module.heap_type(id).map(|ty| &ty.kind) {
+        Some(HeapTypeKind::Object(fields)) => &fields[..],
+        _ => &[],
+    };
+    !module.is_subtype(supertype, heap_type) && fields(heap_type).starts_with(fields(supertype))
 }
 
 /// Returns the heap type `ty` refers to if the module does not define it.
@@ -722,6 +748,24 @@ impl<'a> FunctionVerifier<'a> {
                         }
                     }
                 }
+                Some(Some(Type::Ref(heap_type)))
+            }
+            InstructionKind::TypeOf(value) => {
+                self.expect_accepted(value, Type::is_managed);
+                Some(Some(Type::I32))
+            }
+            InstructionKind::TypeIndex(heap_type) => {
+                self.check_type(Type::Ref(heap_type));
+                Some(Some(Type::I32))
+            }
+            InstructionKind::InstanceOf { heap_type, value } => {
+                self.check_type(Type::Ref(heap_type));
+                self.expect_accepted(value, Type::is_managed);
+                Some(Some(Type::Bool))
+            }
+            InstructionKind::Cast { heap_type, value } => {
+                self.check_type(Type::Ref(heap_type));
+                self.expect_accepted(value, Type::is_managed);
                 Some(Some(Type::Ref(heap_type)))
             }
             InstructionKind::DataArray { heap_type, data } => {

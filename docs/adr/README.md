@@ -19,6 +19,7 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [11](0011-allocate-without-freeing.md) | Allocate managed memory without freeing it, for now | Accepted |
 | [12](0012-strings-are-arrays.md) | Strings are arrays of UTF-16 code units | Accepted |
 | [13](0013-objects-as-structures.md) | Objects are structures that begin with a header | Accepted |
+| [14](0014-types-and-virtual-calls.md) | Types are numbered, and virtual calls choose between known methods | Accepted |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 

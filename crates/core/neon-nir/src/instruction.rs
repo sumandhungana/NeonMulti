@@ -320,6 +320,27 @@ pub enum InstructionKind {
         /// The value to write.
         value: ValueId,
     },
+    /// Produces the index of an object's type, an `i32` that is unique within the
+    /// module. Traps on a null reference.
+    TypeOf(ValueId),
+    /// Produces the index of a heap type, as `TypeOf` does for its objects.
+    TypeIndex(HeapTypeId),
+    /// Tests whether a reference is not null and its object is of a heap type or one
+    /// of its subtypes.
+    InstanceOf {
+        /// The type to test for.
+        heap_type: HeapTypeId,
+        /// The reference.
+        value: ValueId,
+    },
+    /// Changes the type of a reference. Traps unless it is null or its object is of
+    /// the new type or one of its subtypes.
+    Cast {
+        /// The new type.
+        heap_type: HeapTypeId,
+        /// The reference.
+        value: ValueId,
+    },
     /// Allocates a zero-initialized managed array. Traps on a negative length.
     NewArray {
         /// The array type.

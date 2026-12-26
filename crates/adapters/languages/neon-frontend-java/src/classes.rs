@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use neon_abi::runtime::{self, RuntimeFunction};
 use neon_hir::ExpressionKind;
 use neon_hir::{self as hir, FunctionIndex, GlobalIndex};
-use neon_nir::{Constant, FieldIndex, HeapType};
+use neon_nir::{Constant, FieldIndex, HeapType, HeapTypeKind};
 
 use crate::ast;
 use crate::check::MethodChecker;
@@ -14,8 +14,11 @@ use crate::error::{JavaError, Position};
 use crate::types::{self, ClassType, JavaType};
 
 /// The position of a class in [`Classes::list`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ClassIndex(pub(crate) usize);
+
+/// The class `Object`.
+pub(crate) const OBJECT_CLASS: ClassIndex = ClassIndex(0);
 
 /// How a method is called.
 enum Target {
@@ -44,6 +47,11 @@ pub(crate) enum Code<'a> {
     Constructor(Option<&'a ast::Constructor>),
     /// The initial values of static fields.
     Initializer,
+    /// The choice between the methods that override one, given by its class and
+    /// position, for the objects that a class describes.
+    Dispatch(ClassIndex, usize),
+    /// A method that returns the name of an object's class.
+    TypeName,
 }
 
 /// A method or constructor.
@@ -53,6 +61,9 @@ pub(crate) struct Method<'a> {
     pub(crate) result: Option<JavaType>,
     pub(crate) is_private: bool,
     pub(crate) is_static: bool,
+    pub(crate) is_public: bool,
+    pub(crate) is_abstract: bool,
+    pub(crate) is_final: bool,
     /// Whether the last parameter takes any number of arguments.
     pub(crate) is_variable: bool,
     code: Code<'a>,
@@ -74,6 +85,13 @@ pub(crate) struct Field<'a> {
 
 pub(crate) struct Class<'a> {
     pub(crate) source: &'a ast::Class,
+    /// The class this one extends. `None` only for `Object`.
+    pub(crate) superclass: Option<ClassIndex>,
+    interfaces: Vec<ClassIndex>,
+    /// All superclasses and interfaces, direct or not.
+    ancestors: Vec<u32>,
+    /// How many fields objects have, including those of superclasses.
+    member_count: u32,
     /// The name, including those of the classes around it.
     pub(crate) name: String,
     pub(crate) outer: Option<ClassIndex>,
@@ -91,6 +109,10 @@ pub(crate) struct Classes<'a> {
     program: HashMap<&'a str, ClassIndex>,
     library: HashMap<&'a str, ClassIndex>,
     pub(crate) globals: Vec<hir::Global>,
+    /// The package of the program, followed by a dot unless there is none.
+    package: String,
+    /// The functions that choose between overriding methods.
+    dispatchers: RefCell<HashMap<(ClassIndex, ClassIndex, usize), FunctionIndex>>,
     /// What to compile, in the order of the functions' indices.
     pub(crate) functions: RefCell<Vec<(ClassIndex, Code<'a>)>>,
 }
@@ -98,19 +120,23 @@ pub(crate) struct Classes<'a> {
 impl<'a> Classes<'a> {
     /// Collects all declarations and evaluates constants. Requests everything in the
     /// program; library methods are requested when they are called.
-    pub(crate) fn new(
-        program: &'a [ast::Class],
-        library: &'a [ast::Class],
-    ) -> Result<Self, JavaError> {
+    pub(crate) fn new(program: &'a ast::File, library: &'a ast::File) -> Result<Self, JavaError> {
         let mut classes = Self {
             list: Vec::new(),
             program: HashMap::new(),
             library: HashMap::new(),
             globals: Vec::new(),
+            package: program
+                .package
+                .iter()
+                .map(|name| format!("{name}."))
+                .collect(),
+            dispatchers: RefCell::new(HashMap::new()),
             functions: RefCell::new(Vec::new()),
         };
-        for (sources, is_library) in [(program, false), (library, true)] {
-            for source in sources {
+        // `Object`, the first class of the library, must be the first of all.
+        for (file, is_library) in [(library, true), (program, false)] {
+            for source in &file.classes {
                 let index = ClassIndex(classes.list.len());
                 let names = if is_library {
                     &mut classes.library
@@ -125,9 +151,23 @@ impl<'a> Classes<'a> {
                 classes.add(source, None, is_library)?;
             }
         }
-        // Members can refer to any class.
         for index in 0..classes.list.len() {
+            classes.add_supertypes(ClassIndex(index))?;
+        }
+        for index in 0..classes.list.len() {
+            let mut ancestors = Vec::new();
+            classes.collect_ancestors(ClassIndex(index), &mut ancestors)?;
+            ancestors.sort_unstable();
+            classes.list[index].ancestors = ancestors;
+        }
+        // Fields of superclasses come first, and those have fewer ancestors.
+        let mut order: Vec<usize> = (0..classes.list.len()).collect();
+        order.sort_by_key(|&index| classes.list[index].ancestors.len());
+        for &index in &order {
             classes.add_members(ClassIndex(index))?;
+        }
+        for index in (0..classes.list.len()).map(ClassIndex) {
+            classes.check_overrides(index)?;
         }
         classes.evaluate_constants();
         classes.request_program();
@@ -166,6 +206,10 @@ impl<'a> Classes<'a> {
             fields: Vec::new(),
             methods: Vec::new(),
             constructors: Vec::new(),
+            superclass: None,
+            interfaces: Vec::new(),
+            ancestors: Vec::new(),
+            member_count: 0,
             initializer: None,
         });
         for (position, nested) in source.nested.iter().enumerate() {
@@ -182,11 +226,84 @@ impl<'a> Classes<'a> {
         Ok(())
     }
 
+    /// Finds the classes that a class extends and implements.
+    fn add_supertypes(&mut self, index: ClassIndex) -> Result<(), JavaError> {
+        let source = self.list[index.0].source;
+        let find = |name: &ast::TypeName| match &name.base {
+            ast::BaseType::Basic(ty) => name.position.semantic(format!("cannot extend `{ty}`")),
+            ast::BaseType::Class(path) => match self.find_path(path, index) {
+                Some((class, count)) if count == path.len() => Ok(class),
+                _ => name
+                    .position
+                    .unsupported(format!("the class `{}`", path.join("."))),
+            },
+        };
+        let mut superclass = (index.0 != 0).then_some(ClassIndex(0));
+        if let Some(name) = &source.superclass {
+            let class = find(name)?;
+            let info = self.list[class.0].source;
+            if info.is_interface || info.is_final {
+                return name.position.semantic(format!(
+                    "`{}` is not a class that can be extended",
+                    info.name
+                ));
+            }
+            superclass = Some(class);
+        }
+        let mut interfaces = Vec::new();
+        for name in &source.interfaces {
+            let class = find(name)?;
+            if !self.list[class.0].source.is_interface {
+                let name_text = &self.list[class.0].source.name;
+                return name
+                    .position
+                    .semantic(format!("`{name_text}` is not an interface"));
+            }
+            interfaces.push(class);
+        }
+        let class = &mut self.list[index.0];
+        class.superclass = superclass;
+        class.interfaces = interfaces;
+        Ok(())
+    }
+
+    fn collect_ancestors(
+        &self,
+        index: ClassIndex,
+        ancestors: &mut Vec<u32>,
+    ) -> Result<(), JavaError> {
+        let mut pending = vec![index];
+        while let Some(current) = pending.pop() {
+            let class = &self.list[current.0];
+            for &supertype in class.superclass.iter().chain(&class.interfaces) {
+                if supertype == index {
+                    let source = self.list[index.0].source;
+                    return source
+                        .position
+                        .semantic(format!("class `{}` extends itself", source.name));
+                }
+                let number = u32::try_from(supertype.0).unwrap_or(u32::MAX);
+                if !ancestors.contains(&number) {
+                    ancestors.push(number);
+                    pending.push(supertype);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a class is another one or extends or implements it.
+    pub(crate) fn is_subclass(&self, class: ClassIndex, other: ClassIndex) -> bool {
+        let is_other = |&ancestor: &u32| ancestor as usize == other.0;
+        class == other || self.list[class.0].ancestors.iter().any(is_other)
+    }
+
     fn add_members(&mut self, index: ClassIndex) -> Result<(), JavaError> {
         let source = self.list[index.0].source;
         let is_library = self.list[index.0].is_library;
         let mut fields: Vec<Field<'a>> = Vec::new();
-        let mut members = 0;
+        let superclass = self.list[index.0].superclass;
+        let mut members = superclass.map_or(0, |class| self.list[class.0].member_count);
         for field in &source.fields {
             if fields.iter().any(|other| other.source.name == field.name) {
                 return field
@@ -216,44 +333,43 @@ impl<'a> Classes<'a> {
                 Target::Function(Cell::new(None))
             } else {
                 match (&*method.name, native(&method.name)) {
+                    _ if method.is_abstract => Target::Function(Cell::new(None)),
                     ("units", _) => Target::Intrinsic(Intrinsic::Units),
                     ("unit", _) => Target::Intrinsic(Intrinsic::Unit),
+                    ("type_name", _) => Target::Function(Cell::new(None)),
                     (_, Some(function)) => Target::Runtime(function),
                     _ => return method.position.unsupported("this native method"),
                 }
+            };
+            if method.is_abstract && !source.is_abstract {
+                return method.position.semantic(format!(
+                    "class `{}` must be abstract because of the method `{}`",
+                    source.name, method.name
+                ));
+            }
+            let code = if method.body.is_none() && method.name == "type_name" && is_library {
+                Code::TypeName
+            } else {
+                Code::Method(method)
             };
             let result = match &method.result {
                 Some(result) => Some(self.resolve(result, index)?),
                 None => None,
             };
-            // Every class inherits these from `Object`, which restricts them.
-            let inherited = match &*method.name {
-                "toString" => Some(JavaType::String),
-                "hashCode" => Some(JavaType::Int),
-                _ => None,
-            };
-            if !is_library
-                && method.parameters.is_empty()
-                && inherited.is_some()
-                && (!method.is_public || method.is_static || result != inherited)
-            {
-                return method.position.semantic(format!(
-                    "`{}` must be public, not static, and have the result type of the \
-                     method in `Object`",
-                    method.name
-                ));
-            }
             methods.push(Method {
                 name: &method.name,
                 parameters: self.resolve_parameters(&method.parameters, index)?,
                 result,
                 is_private: method.is_private,
                 is_static: method.is_static,
+                is_public: method.is_public,
+                is_abstract: method.is_abstract,
+                is_final: method.is_final,
                 is_variable: method
                     .parameters
                     .iter()
                     .any(|parameter| parameter.is_variable),
-                code: Code::Method(method),
+                code,
                 target,
             });
             require_new(&methods, method.position)?;
@@ -267,6 +383,9 @@ impl<'a> Classes<'a> {
                 result: None,
                 is_private: constructor.is_private,
                 is_static: false,
+                is_public: false,
+                is_abstract: false,
+                is_final: false,
                 is_variable: constructor
                     .parameters
                     .iter()
@@ -283,12 +402,16 @@ impl<'a> Classes<'a> {
                 result: None,
                 is_private: false,
                 is_static: false,
+                is_public: false,
+                is_abstract: false,
+                is_final: false,
                 is_variable: false,
                 code: Code::Constructor(None),
                 target: Target::Function(Cell::new(None)),
             });
         }
         let class = &mut self.list[index.0];
+        class.member_count = members;
         class.fields = fields;
         class.methods = methods;
         class.constructors = constructors;
@@ -338,7 +461,11 @@ impl<'a> Classes<'a> {
 
     pub(crate) fn class_type(&self, class: ClassIndex) -> JavaType {
         let index = u32::try_from(class.0).unwrap_or(u32::MAX);
-        JavaType::Class(ClassType::new(index, &self.list[class.0].name))
+        let info = &self.list[class.0];
+        let is_final = info.source.is_final;
+        let is_interface = info.source.is_interface;
+        let ty = ClassType::new(index, &info.name, &info.ancestors, is_interface, is_final);
+        JavaType::Class(ty)
     }
 
     /// Describes the objects of all classes.
@@ -347,13 +474,285 @@ impl<'a> Classes<'a> {
             let JavaType::Class(ty) = self.class_type(ClassIndex(index)) else {
                 return None;
             };
-            let members = class.fields.iter().filter(|field| field.member.is_some());
-            let members = members.map(|field| neon_nir::Field {
-                name: field.source.name.clone(),
-                ty: field.ty.nir(),
-            });
-            Some((ty, members.collect()))
+            let kind = if class.source.is_interface {
+                HeapTypeKind::Opaque
+            } else {
+                HeapTypeKind::Object(self.members(ClassIndex(index)))
+            };
+            let supertypes = class.superclass.iter().chain(&class.interfaces);
+            let supertypes = supertypes.map(|&class| self.class_type(class).heap_type());
+            Some((ty, kind, supertypes.collect()))
         }))
+    }
+
+    /// Lists the fields of a class's objects, starting with those of superclasses.
+    fn members(&self, class: ClassIndex) -> Vec<neon_nir::Field> {
+        let mut chain = Vec::new();
+        let mut current = Some(class);
+        while let Some(class) = current {
+            chain.push(class);
+            current = self.list[class.0].superclass;
+        }
+        let mut members = Vec::new();
+        for class in chain.into_iter().rev() {
+            for field in &self.list[class.0].fields {
+                let Some(position) = field.member else {
+                    continue;
+                };
+                // A class can hide a field of a superclass behind one of the same name.
+                let name = &field.source.name;
+                let is_hidden = members.iter().any(|m: &neon_nir::Field| m.name == *name);
+                members.push(neon_nir::Field {
+                    name: if is_hidden {
+                        format!("{name}.{}", position.as_u32())
+                    } else {
+                        name.clone()
+                    },
+                    ty: field.ty.nir(),
+                });
+            }
+        }
+        members
+    }
+
+    // Inheritance
+
+    /// Finds the methods of a name that a class has or inherits, with the classes that
+    /// declare them. Overridden ones are left out.
+    pub(crate) fn methods(&self, class: ClassIndex, name: &str) -> Vec<(ClassIndex, usize)> {
+        let mut order = Vec::new();
+        let mut current = Some(class);
+        while let Some(class) = current {
+            order.push(class);
+            current = self.list[class.0].superclass;
+        }
+        let mut next = 0;
+        while let Some(class) = order.get(next) {
+            for interface in &self.list[class.0].interfaces {
+                if !order.contains(interface) {
+                    order.push(*interface);
+                }
+            }
+            next += 1;
+        }
+        // Interfaces that extend others override their methods.
+        let chain = order
+            .iter()
+            .take_while(|class| !self.list[class.0].source.is_interface);
+        let start = chain.count();
+        order[start..].sort_by_key(|class| std::cmp::Reverse(self.list[class.0].ancestors.len()));
+        if self.list[class.0].source.is_interface {
+            // `Object` comes last.
+            order.sort_by_key(|&other| (other != class, other.0 == 0));
+        }
+
+        let mut found: Vec<(ClassIndex, usize)> = Vec::new();
+        for declaring in order {
+            let info = &self.list[declaring.0];
+            for (index, method) in info.methods.iter().enumerate() {
+                let is_inherited = declaring == class
+                    || !(method.is_private || (method.is_static && info.source.is_interface));
+                let is_overridden = |&(class, index): &(ClassIndex, usize)| {
+                    self.list[class.0].methods[index].parameters == method.parameters
+                };
+                if method.name == name && is_inherited && !found.iter().any(is_overridden) {
+                    found.push((declaring, index));
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn method(&self, (class, index): (ClassIndex, usize)) -> &Method<'a> {
+        &self.list[class.0].methods[index]
+    }
+
+    /// Finds the method that runs when one is called on an object of a class.
+    pub(crate) fn implementation(
+        &self,
+        class: ClassIndex,
+        method: &Method<'_>,
+    ) -> Option<(ClassIndex, usize)> {
+        let candidates = self.methods(class, method.name);
+        let is_same = |&candidate: &(ClassIndex, usize)| {
+            self.method(candidate).parameters == method.parameters
+        };
+        let found = candidates.into_iter().find(is_same)?;
+        let result = self.method(found);
+        let is_unique = !self.list[found.0.0].source.is_interface
+            || !self.has_other_default(class, found, method);
+        (!result.is_abstract && !result.is_static && is_unique).then_some(found)
+    }
+
+    /// Whether a class inherits the same method from another interface that is
+    /// unrelated to the one of `found`. It has to override the method then.
+    fn has_other_default(
+        &self,
+        class: ClassIndex,
+        found: (ClassIndex, usize),
+        method: &Method<'_>,
+    ) -> bool {
+        let declares = |&interface: &ClassIndex| {
+            let info = &self.list[interface.0];
+            let is_same = |other: &Method<'_>| {
+                other.name == method.name
+                    && other.parameters == method.parameters
+                    && !other.is_static
+                    && !other.is_private
+            };
+            info.source.is_interface && info.methods.iter().any(is_same)
+        };
+        let ancestors = self.list[class.0].ancestors.iter();
+        let declaring: Vec<_> = ancestors
+            .map(|&ancestor| ClassIndex(ancestor as usize))
+            .filter(declares)
+            .collect();
+        declaring.iter().any(|&other| {
+            // Unless an interface that extends it overrides the method.
+            !declaring
+                .iter()
+                .any(|&sub| sub != other && self.is_subclass(sub, other))
+                && other != found.0
+                && !self.is_subclass(found.0, other)
+        })
+    }
+
+    /// Checks the rules for methods that override others, and that a class which is
+    /// not abstract implements all abstract methods.
+    fn check_overrides(&self, index: ClassIndex) -> Result<(), JavaError> {
+        let class = &self.list[index.0];
+        let ancestors = || {
+            class
+                .ancestors
+                .iter()
+                .map(|&ancestor| ClassIndex(ancestor as usize))
+        };
+        for (method, source) in class.methods.iter().zip(&class.source.methods) {
+            let mut is_overriding = false;
+            for inherited in ancestors().flat_map(|ancestor| &self.list[ancestor.0].methods) {
+                let is_same = inherited.name == method.name
+                    && inherited.parameters == method.parameters
+                    && !inherited.is_private
+                    && !(method.is_private && method.is_static);
+                if !is_same || class.is_library {
+                    continue;
+                }
+                is_overriding = true;
+                let widens = match (method.result, inherited.result) {
+                    (Some(result), Some(inherited)) => {
+                        result == inherited
+                            || (result.is_reference() && result.widens_to(inherited))
+                    }
+                    (result, inherited) => result == inherited,
+                };
+                let problem = if inherited.is_static != method.is_static {
+                    "one of them is static"
+                } else if inherited.is_final {
+                    "that one is final"
+                } else if !widens {
+                    "the result types do not match"
+                } else if inherited.is_public && !method.is_public {
+                    "that one is public"
+                } else {
+                    continue;
+                };
+                return source.position.semantic(format!(
+                    "method `{}` cannot override the inherited one, because {problem}",
+                    method.name
+                ));
+            }
+            if let Some(position) = source.override_position.filter(|_| !is_overriding) {
+                return position.semantic(format!(
+                    "method `{}` does not override another one",
+                    method.name
+                ));
+            }
+        }
+        for method in ancestors().flat_map(|ancestor| &self.list[ancestor.0].methods) {
+            let is_default = !method.is_abstract && !method.is_static && !method.is_private;
+            let candidates = self.methods(index, method.name).into_iter();
+            let found = candidates
+                .filter(|&candidate| self.method(candidate).parameters == method.parameters)
+                .find(|&(declaring, _)| declaring != index);
+            let is_own = class
+                .methods
+                .iter()
+                .any(|own| own.name == method.name && own.parameters == method.parameters);
+            if let Some(found) = found.filter(|_| is_default && !is_own)
+                && self.list[found.0.0].source.is_interface
+                && self.has_other_default(index, found, method)
+            {
+                return class.source.position.semantic(format!(
+                    "`{}` inherits different methods `{}` and must override them",
+                    class.source.name, method.name
+                ));
+            }
+        }
+        if class.source.is_abstract {
+            return Ok(());
+        }
+        for method in ancestors().flat_map(|ancestor| &self.list[ancestor.0].methods) {
+            if method.is_abstract && self.implementation(index, method).is_none() {
+                return class.source.position.semantic(format!(
+                    "class `{}` must be abstract or implement the method `{}`",
+                    class.source.name, method.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists the classes, including the given one, whose objects a reference to a class
+    /// can refer to.
+    pub(crate) fn instances(&self, class: ClassIndex) -> Vec<ClassIndex> {
+        let is_instance = |&other: &ClassIndex| {
+            let info = &self.list[other.0];
+            // Most classes of the library are only used for their static members.
+            let has_objects = !info.is_library || info.member_count > 0 || other.0 == 0;
+            has_objects && !info.source.is_abstract && self.is_subclass(other, class)
+        };
+        (0..self.list.len())
+            .map(ClassIndex)
+            .filter(is_instance)
+            .collect()
+    }
+
+    /// Requests the function that chooses between the methods that override one.
+    pub(crate) fn dispatcher(
+        &self,
+        class: ClassIndex,
+        (declaring, index): (ClassIndex, usize),
+    ) -> FunctionIndex {
+        let key = (class, declaring, index);
+        let existing = self.dispatchers.borrow().get(&key).copied();
+        existing.unwrap_or_else(|| {
+            let function = self.request(class, Code::Dispatch(declaring, index));
+            self.dispatchers.borrow_mut().insert(key, function);
+            function
+        })
+    }
+
+    /// The name of a class at run time, as `Class.getName` returns it.
+    pub(crate) fn runtime_name(&self, class: ClassIndex) -> String {
+        let info = &self.list[class.0];
+        let package = if info.is_library {
+            "java.lang."
+        } else {
+            &self.package
+        };
+        format!("{package}{}", info.name.replace('.', "$"))
+    }
+
+    /// Whether creating an object of a class involves running a constructor.
+    pub(crate) fn needs_constructor(&self, class: ClassIndex) -> bool {
+        let info = &self.list[class.0];
+        let is_initialized =
+            |field: &Field<'_>| field.member.is_some() && field.source.value.is_some();
+        !info.source.constructors.is_empty()
+            || info.fields.iter().any(is_initialized)
+            || info
+                .superclass
+                .is_some_and(|class| self.needs_constructor(class))
     }
 
     /// Requests all methods and constructors of the program, so that all of them are
@@ -363,15 +762,12 @@ impl<'a> Classes<'a> {
             if class.is_library {
                 continue;
             }
-            let has_values = class
-                .fields
-                .iter()
-                .any(|field| field.member.is_some() && field.source.value.is_some());
-            let constructors = class.constructors.iter().filter(|constructor| {
-                has_values || matches!(constructor.code, Code::Constructor(Some(_)))
-            });
-            for method in class.methods.iter().chain(constructors) {
-                self.callee(ClassIndex(index), method);
+            let index = ClassIndex(index);
+            let has_constructor = !class.source.is_interface && self.needs_constructor(index);
+            let constructors = class.constructors.iter().filter(|_| has_constructor);
+            let methods = class.methods.iter().filter(|method| !method.is_abstract);
+            for method in methods.chain(constructors) {
+                self.callee(index, method);
             }
         }
     }
@@ -414,7 +810,13 @@ impl<'a> Classes<'a> {
     /// to the first one that is computed; from there on, order matters.
     fn allocate_globals(&mut self) {
         let mut initializers = Vec::new();
-        for (index, class) in self.list.iter_mut().enumerate() {
+        // A class is initialized after its superclass, which has fewer ancestors.
+        let mut order: Vec<usize> = (0..self.list.len()).collect();
+        order.sort_by_key(|&index| self.list[index].ancestors.len());
+        for index in order {
+            let superclass = self.list[index].superclass;
+            let depends = superclass.is_some_and(|class| initializers.contains(&class.0));
+            let class = &mut self.list[index];
             let mut needs_code = false;
             for field in &mut class.fields {
                 if field.constant.is_some() || field.member.is_some() {
@@ -433,7 +835,7 @@ impl<'a> Classes<'a> {
                     initial: initial.unwrap_or_else(|| field.ty.zero()),
                 });
             }
-            if needs_code {
+            if needs_code || depends {
                 initializers.push(index);
             }
         }
@@ -490,8 +892,7 @@ impl<'a> Classes<'a> {
         let mut class = self.find(path.first()?, from)?;
         let mut count = 1;
         while let Some(name) = path.get(count) {
-            let fields = &self.list[class.0].fields;
-            if fields.iter().any(|field| field.source.name == *name) {
+            if self.find_field(class, name).is_some() {
                 break;
             }
             let Some(nested) = self.find_nested(class, name) else {
@@ -501,6 +902,25 @@ impl<'a> Classes<'a> {
             count += 1;
         }
         Some((class, count))
+    }
+
+    /// Finds a field that a class has or inherits, with the class that declares it.
+    pub(crate) fn find_field(&self, class: ClassIndex, name: &str) -> Option<(ClassIndex, usize)> {
+        let info = &self.list[class.0];
+        let own = info
+            .fields
+            .iter()
+            .position(|field| field.source.name == name);
+        if let Some(field) = own {
+            return Some((class, field));
+        }
+        let mut supertypes = info.superclass.iter().chain(&info.interfaces);
+        supertypes.find_map(|&class| {
+            let (declaring, field) = self.find_field(class, name)?;
+            // Private fields exist in the objects, but are not inherited.
+            let is_private = self.list[declaring.0].fields[field].source.is_private;
+            (!is_private).then_some((declaring, field))
+        })
     }
 
     /// The class around a class that is not nested itself. All code within it can use
@@ -583,6 +1003,9 @@ fn may_be_constant(expression: &ast::Expression) -> bool {
         | ast::ExpressionKind::Member(..)
         | ast::ExpressionKind::Index(..)
         | ast::ExpressionKind::This
+        | ast::ExpressionKind::Super
+        | ast::ExpressionKind::InstanceOf { .. }
+        | ast::ExpressionKind::SuperCall { .. }
         | ast::ExpressionKind::New(..)
         | ast::ExpressionKind::NewArray(..)
         | ast::ExpressionKind::Elements(..)
