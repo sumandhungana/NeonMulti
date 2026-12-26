@@ -46,13 +46,13 @@ mod types;
 mod verify;
 
 pub use function::{BasicBlock, Function, FunctionKind, Signature, ValueData};
-pub use id::{BlockId, FieldIndex, FunctionId, HeapTypeId, SourceFileId, ValueId};
+pub use id::{BlockId, DataId, FieldIndex, FunctionId, HeapTypeId, SourceFileId, ValueId};
 pub use instruction::{
-    BinaryOp, Constant, FloatPredicate, Instruction, InstructionKind, IntPredicate, JumpTarget,
-    Terminator, TerminatorKind,
+    BinaryOp, Constant, ConvertOp, FloatPredicate, Instruction, InstructionKind, IntPredicate,
+    JumpTarget, Terminator, TerminatorKind,
 };
 pub use metadata::{ModuleMetadata, NirVersion, SourceLocation};
-pub use module::Module;
+pub use module::{Data, Module};
 pub use parse::{ParseError, ParseErrorKind, parse_module};
 pub use types::{Field, HeapType, HeapTypeKind, Type};
 pub use verify::{VerifyError, VerifyErrorKind, VerifyErrors, verify_module};

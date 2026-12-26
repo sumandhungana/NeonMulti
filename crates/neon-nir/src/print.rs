@@ -9,9 +9,9 @@ use std::fmt::{self, Display, Formatter, Write as _};
 
 use crate::lex::{is_word_part, is_word_start};
 use crate::{
-    BinaryOp, BlockId, Constant, FieldIndex, FloatPredicate, Function, FunctionId, FunctionKind,
-    HeapTypeId, HeapTypeKind, InstructionKind, IntPredicate, JumpTarget, Module, NirVersion,
-    SourceLocation, TerminatorKind, Type, ValueId,
+    BinaryOp, BlockId, Constant, ConvertOp, DataId, FieldIndex, FloatPredicate, Function,
+    FunctionId, FunctionKind, HeapTypeId, HeapTypeKind, InstructionKind, IntPredicate, JumpTarget,
+    Module, NirVersion, SourceLocation, TerminatorKind, Type, ValueId,
 };
 
 /// Prints the module as text.
@@ -49,6 +49,23 @@ impl Display for Module {
                     writeln!(f, "array {}", TypeName(self, *element))?;
                 }
                 HeapTypeKind::Opaque => writeln!(f, "opaque")?,
+            }
+        }
+
+        if !self.all_data().is_empty() {
+            writeln!(f)?;
+        }
+        for data in self.all_data() {
+            write!(f, "data &{} = ", Name(&data.name))?;
+            match std::str::from_utf8(&data.bytes) {
+                Ok(text) => writeln!(f, "{}", Quoted(text))?,
+                Err(_) => {
+                    f.write_str("hex \"")?;
+                    for byte in &data.bytes {
+                        write!(f, "{byte:02x}")?;
+                    }
+                    writeln!(f, "\"")?;
+                }
             }
         }
 
@@ -214,6 +231,13 @@ impl<'a> FunctionPrinter<'a> {
         }
     }
 
+    fn data(&self, id: DataId) -> String {
+        match self.module.data(id) {
+            Some(data) => format!("&{}", Name(&data.name)),
+            None => format!("<unknown {id}>"),
+        }
+    }
+
     fn field(&self, object: ValueId, index: FieldIndex) -> String {
         let field = match self.function.value(object).map(|data| data.ty) {
             Some(Type::Ref(heap_type)) => self
@@ -294,6 +318,11 @@ impl<'a> FunctionPrinter<'a> {
             InstructionKind::Binary { op, lhs, rhs } => {
                 write!(f, "{} {}", binary_mnemonic(op), self.values(&[lhs, rhs]))
             }
+            InstructionKind::Convert { op, ty, operand } => {
+                let ty = TypeName(self.module, ty);
+                write!(f, "{} {ty}, {}", convert_mnemonic(op), self.value(operand))
+            }
+            InstructionKind::DataAddress(data) => write!(f, "data_address {}", self.data(data)),
             InstructionKind::FNeg(operand) => write!(f, "fneg {}", self.value(operand)),
             InstructionKind::ICmp {
                 predicate,
@@ -447,6 +476,18 @@ pub(crate) const fn binary_mnemonic(op: BinaryOp) -> &'static str {
         BinaryOp::FMul => "fmul",
         BinaryOp::FDiv => "fdiv",
         BinaryOp::FRem => "frem",
+    }
+}
+
+pub(crate) const fn convert_mnemonic(op: ConvertOp) -> &'static str {
+    match op {
+        ConvertOp::SExt => "sext",
+        ConvertOp::ZExt => "zext",
+        ConvertOp::Trunc => "trunc",
+        ConvertOp::SiToFp => "si_to_fp",
+        ConvertOp::FpToSi => "fp_to_si",
+        ConvertOp::FpExt => "fp_ext",
+        ConvertOp::FpTrunc => "fp_trunc",
     }
 }
 

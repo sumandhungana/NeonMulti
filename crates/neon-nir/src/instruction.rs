@@ -1,6 +1,6 @@
 //! Instructions and control-flow terminators.
 
-use crate::{BlockId, FieldIndex, FunctionId, HeapTypeId, SourceLocation, Type, ValueId};
+use crate::{BlockId, DataId, FieldIndex, FunctionId, HeapTypeId, SourceLocation, Type, ValueId};
 
 /// A compile-time constant.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,6 +111,46 @@ impl BinaryOp {
     }
 }
 
+/// A conversion between numeric types, defined for every input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConvertOp {
+    /// Widens an integer, repeating its sign bit.
+    SExt,
+    /// Widens an integer or `bool`, filling with zeros.
+    ZExt,
+    /// Narrows an integer, discarding high bits.
+    Trunc,
+    /// Converts a signed integer to the nearest floating-point number, ties to
+    /// even.
+    SiToFp,
+    /// Converts a floating-point number to a signed integer, rounding toward
+    /// zero. Values out of range become the nearest representable integer, and
+    /// NaN becomes zero.
+    FpToSi,
+    /// Widens `f32` to `f64`.
+    FpExt,
+    /// Narrows `f64` to the nearest `f32`, ties to even.
+    FpTrunc,
+}
+
+impl ConvertOp {
+    /// Returns whether the operation converts `from` to `to`.
+    #[must_use]
+    pub fn accepts(self, from: Type, to: Type) -> bool {
+        let widens = from.integer_bits() < to.integer_bits();
+        let integers = from.is_integer() && to.is_integer();
+        match self {
+            Self::SExt => integers && widens,
+            Self::ZExt => (integers && widens) || (from == Type::Bool && to.is_integer()),
+            Self::Trunc => integers && from.integer_bits() > to.integer_bits(),
+            Self::SiToFp => from.is_integer() && to.is_float(),
+            Self::FpToSi => from.is_float() && to.is_integer(),
+            Self::FpExt => from == Type::F32 && to == Type::F64,
+            Self::FpTrunc => from == Type::F64 && to == Type::F32,
+        }
+    }
+}
+
 /// A comparison of integers, or an identity test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntPredicate {
@@ -189,6 +229,17 @@ pub enum InstructionKind {
         /// The right operand.
         rhs: ValueId,
     },
+    /// Converts a number to another type.
+    Convert {
+        /// The conversion.
+        op: ConvertOp,
+        /// The type to convert to.
+        ty: Type,
+        /// The number to convert.
+        operand: ValueId,
+    },
+    /// Produces the address of constant data, which must not be written to.
+    DataAddress(DataId),
     /// Flips the sign of a floating-point value, including zero and NaN.
     FNeg(ValueId),
     /// Compares two non-float values, producing `bool`.

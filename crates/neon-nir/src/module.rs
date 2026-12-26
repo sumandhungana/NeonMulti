@@ -1,8 +1,17 @@
 //! The top-level NIR container.
 
-use crate::{Function, FunctionId, HeapType, HeapTypeId, ModuleMetadata};
+use crate::{DataId, Function, FunctionId, HeapType, HeapTypeId, ModuleMetadata};
 
-/// A unit of compilation: heap types, functions and metadata.
+/// Constant bytes stored in the executable, such as the text of a string literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Data {
+    /// The name, unique among the module's data.
+    pub name: String,
+    /// The contents.
+    pub bytes: Vec<u8>,
+}
+
+/// A unit of compilation: heap types, constant data, functions and metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     /// The module name.
@@ -10,6 +19,7 @@ pub struct Module {
     /// Information that does not affect execution.
     pub metadata: ModuleMetadata,
     heap_types: Vec<HeapType>,
+    data: Vec<Data>,
     functions: Vec<Function>,
 }
 
@@ -20,6 +30,7 @@ impl Module {
             name: name.into(),
             metadata: ModuleMetadata::default(),
             heap_types: Vec::new(),
+            data: Vec::new(),
             functions: Vec::new(),
         }
     }
@@ -33,6 +44,32 @@ impl Module {
         let id = HeapTypeId::from_index(self.heap_types.len());
         self.heap_types.push(heap_type);
         id
+    }
+
+    /// Adds constant data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are more than `u32::MAX` entries.
+    pub fn add_data(&mut self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> DataId {
+        let id = DataId::from_index(self.data.len());
+        self.data.push(Data {
+            name: name.into(),
+            bytes: bytes.into(),
+        });
+        id
+    }
+
+    /// Returns constant data.
+    #[must_use]
+    pub fn data(&self, id: DataId) -> Option<&Data> {
+        self.data.get(id.index())
+    }
+
+    /// Returns all constant data in identifier order.
+    #[must_use]
+    pub fn all_data(&self) -> &[Data] {
+        &self.data
     }
 
     /// Adds a function.

@@ -57,7 +57,10 @@ fn accepts_empty_module() {
 fn rejects_unsupported_versions() {
     for version in [
         NirVersion { major: 1, minor: 0 },
-        NirVersion { major: 0, minor: 2 },
+        NirVersion {
+            major: 0,
+            minor: NirVersion::CURRENT.minor + 1,
+        },
     ] {
         let mut module = Module::new("m");
         module.metadata.version = version;
@@ -390,6 +393,50 @@ fn checks_operand_types_of_arithmetic_and_comparisons() {
         invalid(p[2], Type::F64)
     );
     assert_eq!(check(fcmp(p[0], p[0]), Type::Bool), invalid(p[0], I32));
+}
+
+#[test]
+fn rejects_conversions_between_unsuitable_types() {
+    use ConvertOp::*;
+    for (op, from, to) in [
+        (SExt, Type::I32, Type::I32),
+        (SExt, Type::Bool, Type::I32),
+        (ZExt, Type::I64, Type::I32),
+        (Trunc, Type::I8, Type::I16),
+        (Trunc, Type::I8, Type::Bool),
+        (SiToFp, Type::Ptr, Type::F64),
+        (FpToSi, Type::F64, Type::Ptr),
+        (FpExt, Type::F64, Type::F32),
+        (FpTrunc, Type::F32, Type::F64),
+    ] {
+        let (mut f, entry) = single_block([from]);
+        let operand = f.parameters()[0];
+        f.push_value(
+            entry,
+            InstructionKind::Convert {
+                op,
+                ty: to,
+                operand,
+            },
+            to,
+        );
+        assert_eq!(errors_of(f), [E::InvalidConversion { from, to }]);
+    }
+}
+
+#[test]
+fn rejects_unknown_and_duplicate_data() {
+    let mut module = Module::new("m");
+    module.add_data("d", *b"x");
+    module.add_data("d", *b"y");
+    let unknown = DataId::from_raw(2);
+    let (mut f, entry) = single_block([]);
+    f.push_value(entry, InstructionKind::DataAddress(unknown), Type::Ptr);
+    module.add_function(f);
+    assert_eq!(
+        errors_in(&module),
+        [E::DuplicateDataName("d".into()), E::UnknownData(unknown)]
+    );
 }
 
 #[test]

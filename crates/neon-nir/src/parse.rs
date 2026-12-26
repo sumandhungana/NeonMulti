@@ -14,11 +14,14 @@ use std::fmt;
 use std::hash::Hash;
 
 use crate::lex::{Position, Token, TokenKind, ValueLabel, tokenize};
-use crate::print::{binary_mnemonic, float_predicate_mnemonic, int_predicate_mnemonic};
+use crate::print::{
+    binary_mnemonic, convert_mnemonic, float_predicate_mnemonic, int_predicate_mnemonic,
+};
 use crate::{
-    BinaryOp, BlockId, Constant, Field, FieldIndex, FloatPredicate, Function, FunctionId, HeapType,
-    HeapTypeId, HeapTypeKind, Instruction, InstructionKind, IntPredicate, JumpTarget, Module,
-    NirVersion, Signature, SourceFileId, SourceLocation, Terminator, TerminatorKind, Type, ValueId,
+    BinaryOp, BlockId, Constant, ConvertOp, Data, DataId, Field, FieldIndex, FloatPredicate,
+    Function, FunctionId, HeapType, HeapTypeId, HeapTypeKind, Instruction, InstructionKind,
+    IntPredicate, JumpTarget, Module, NirVersion, Signature, SourceFileId, SourceLocation,
+    Terminator, TerminatorKind, Type, ValueId,
 };
 
 /// Why text is not valid NIR.
@@ -169,6 +172,7 @@ struct Parser {
     /// The index of the next token; never past the final `End`.
     next: usize,
     heap_types: HashMap<String, HeapTypeId>,
+    data: HashMap<String, DataId>,
     functions: HashMap<String, FunctionId>,
 }
 
@@ -179,6 +183,7 @@ impl Parser {
             tokens,
             next: 0,
             heap_types: HashMap::new(),
+            data: HashMap::new(),
             functions: HashMap::new(),
         };
         for index in 0..parser.tokens.len() {
@@ -190,6 +195,10 @@ impl Parser {
                 TokenKind::HeapType(name) => {
                     let id = HeapTypeId::from_index(parser.heap_types.len());
                     define(&mut parser.heap_types, name, id, '$', position)?;
+                }
+                TokenKind::Data(name) => {
+                    let id = DataId::from_index(parser.data.len());
+                    define(&mut parser.data, name, id, '&', position)?;
                 }
                 TokenKind::Function(name) => {
                     let id = FunctionId::from_index(parser.functions.len());
@@ -351,7 +360,7 @@ impl Parser {
         index == 0 || *self.kind(index - 1) == TokenKind::Newline
     }
 
-    /// Returns the name token of the heap type or function declaration that
+    /// Returns the name token of the heap type, data or function declaration that
     /// starts at `index`, if one does. No line within a body looks like this.
     fn declared_name(&self, index: usize) -> Option<&Token> {
         if !self.starts_line(index) {
@@ -365,6 +374,7 @@ impl Parser {
         let name = self.tokens.get(keyword + 1)?;
         let is_declaration = match name.kind {
             TokenKind::HeapType(_) => self.is_word(index, "type"),
+            TokenKind::Data(_) => self.is_word(index, "data"),
             TokenKind::Function(_) => self.is_word(keyword, "function"),
             _ => false,
         };
@@ -387,11 +397,14 @@ impl Parser {
                 break;
             }
             if self.declared_name(self.next).is_none() {
-                return self.expected("a type or function declaration");
+                return self.expected("a type, data or function declaration");
             }
             if self.eat_word("type") {
                 let heap_type = self.heap_type()?;
                 module.add_heap_type(heap_type);
+            } else if self.eat_word("data") {
+                let data = self.data_declaration()?;
+                module.add_data(data.name, data.bytes);
             } else {
                 self.function(&mut module, &mut bodies)?;
             }
@@ -484,6 +497,26 @@ impl Parser {
         };
         self.end_line()?;
         Ok(HeapType { name, kind })
+    }
+
+    /// Parses constant data after the `data` keyword.
+    fn data_declaration(&mut self) -> Result<Data> {
+        let TokenKind::Data(name) = self.peek() else {
+            return self.expected("a data name");
+        };
+        let name = name.clone();
+        self.bump();
+        self.expect('=')?;
+        let is_hex = self.eat_word("hex");
+        let position = self.position();
+        let text = self.quoted()?;
+        self.end_line()?;
+        let bytes = if is_hex {
+            hex_bytes(&text).ok_or_else(|| ParseErrorKind::InvalidNumber(text).at(position))?
+        } else {
+            text.into_bytes()
+        };
+        Ok(Data { name, bytes })
     }
 
     /// Parses a function's signature and skips its body.
@@ -684,6 +717,21 @@ impl Parser {
     }
 }
 
+/// Decodes pairs of hexadecimal digits.
+fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text
+        .chars()
+        .map(|c| c.to_digit(16).and_then(|digit| u8::try_from(digit).ok()))
+        .collect::<Option<_>>()?;
+    let pairs = digits.chunks(2);
+    pairs
+        .map(|pair| match pair {
+            [high, low] => Some(high << 4 | low),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Records a name, which must be new.
 fn define<T>(
     names: &mut HashMap<String, T>,
@@ -732,6 +780,16 @@ const BINARY_OPS: [BinaryOp; 18] = [
     BinaryOp::FMul,
     BinaryOp::FDiv,
     BinaryOp::FRem,
+];
+
+const CONVERT_OPS: [ConvertOp; 7] = [
+    ConvertOp::SExt,
+    ConvertOp::ZExt,
+    ConvertOp::Trunc,
+    ConvertOp::SiToFp,
+    ConvertOp::FpToSi,
+    ConvertOp::FpExt,
+    ConvertOp::FpTrunc,
 ];
 
 const INT_PREDICATES: [IntPredicate; 10] = [
@@ -1027,6 +1085,11 @@ impl<'a> BodyParser<'a> {
             let kind = InstructionKind::Binary { op, lhs, rhs };
             return Ok((kind, Some(TypeSource::SameAs(lhs))));
         }
+        if let Some(op) = by_mnemonic(&CONVERT_OPS, convert_mnemonic, &mnemonic) {
+            let ty = self.parser.ty()?;
+            let operand = self.next_value()?;
+            return Ok((InstructionKind::Convert { op, ty, operand }, known(ty)));
+        }
         if let Some(ty) = mnemonic.strip_prefix("const.")
             && (ty == "ref" || scalar_type(ty).is_some())
         {
@@ -1073,6 +1136,17 @@ impl<'a> BodyParser<'a> {
             "runtime_call" => {
                 let (callee, arguments, result) = self.call()?;
                 (InstructionKind::RuntimeCall { callee, arguments }, result)
+            }
+            "data_address" => {
+                let position = self.parser.position();
+                let TokenKind::Data(name) = self.parser.peek() else {
+                    return self.parser.expected("a data name");
+                };
+                let Some(&data) = self.parser.data.get(name) else {
+                    return Err(ParseErrorKind::Undefined(format!("&{name}")).at(position));
+                };
+                self.parser.bump();
+                (InstructionKind::DataAddress(data), known(Type::Ptr))
             }
             "stack_alloc" => {
                 let ty = self.parser.ty()?;

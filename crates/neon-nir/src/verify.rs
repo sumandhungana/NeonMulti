@@ -6,9 +6,9 @@ use std::fmt;
 
 use crate::cfg::Dominators;
 use crate::{
-    BlockId, FieldIndex, Function, FunctionId, FunctionKind, HeapType, HeapTypeId, HeapTypeKind,
-    Instruction, InstructionKind, JumpTarget, Module, NirVersion, SourceFileId, SourceLocation,
-    Terminator, TerminatorKind, Type, ValueId,
+    BlockId, DataId, FieldIndex, Function, FunctionId, FunctionKind, HeapType, HeapTypeId,
+    HeapTypeKind, Instruction, InstructionKind, JumpTarget, Module, NirVersion, SourceFileId,
+    SourceLocation, Terminator, TerminatorKind, Type, ValueId,
 };
 
 /// A violated NIR rule.
@@ -23,6 +23,8 @@ pub enum VerifyErrorKind {
     DuplicateFunctionName(String),
     /// Two heap types have the same name.
     DuplicateHeapTypeName(String),
+    /// Two pieces of constant data have the same name.
+    DuplicateDataName(String),
     /// Two fields of an object type have the same name.
     DuplicateFieldName(String),
     /// A function marked as defined has no blocks.
@@ -43,6 +45,8 @@ pub enum VerifyErrorKind {
     UnknownFunction(FunctionId),
     /// A heap type identifier is not in the module's table.
     UnknownHeapType(HeapTypeId),
+    /// A data identifier is not in the module's table.
+    UnknownData(DataId),
     /// A source file identifier is not in the module's metadata.
     UnknownSourceFile(SourceFileId),
     /// An object type has no field at this position.
@@ -73,6 +77,13 @@ pub enum VerifyErrorKind {
         value: ValueId,
         /// The actual type.
         found: Type,
+    },
+    /// A conversion does not apply between two types.
+    InvalidConversion {
+        /// The type of the operand.
+        from: Type,
+        /// The requested type.
+        to: Type,
     },
     /// An instruction's result is missing, superfluous or of the wrong type.
     ResultMismatch {
@@ -127,6 +138,7 @@ impl fmt::Display for VerifyErrorKind {
             Self::EmptyName => f.write_str("name is empty"),
             Self::DuplicateFunctionName(name) => write!(f, "duplicate function name `{name}`"),
             Self::DuplicateHeapTypeName(name) => write!(f, "duplicate heap type name `{name}`"),
+            Self::DuplicateDataName(name) => write!(f, "duplicate data name `{name}`"),
             Self::DuplicateFieldName(name) => write!(f, "duplicate field name `{name}`"),
             Self::MissingBody => f.write_str("defined function has no blocks"),
             Self::UnexpectedBody => f.write_str("declared function has blocks"),
@@ -137,6 +149,7 @@ impl fmt::Display for VerifyErrorKind {
             Self::UnknownBlock(block) => write!(f, "unknown block {block}"),
             Self::UnknownFunction(function) => write!(f, "unknown function {function}"),
             Self::UnknownHeapType(heap_type) => write!(f, "unknown heap type {heap_type}"),
+            Self::UnknownData(data) => write!(f, "unknown data {data}"),
             Self::UnknownSourceFile(file) => write!(f, "unknown source file {file}"),
             Self::UnknownField { heap_type, field } => {
                 write!(f, "heap type {heap_type} has no field {field}")
@@ -153,6 +166,9 @@ impl fmt::Display for VerifyErrorKind {
             } => write!(f, "value {value} has type {found}, expected {expected}"),
             Self::InvalidOperandType { value, found } => {
                 write!(f, "operation does not support {value} of type {found}")
+            }
+            Self::InvalidConversion { from, to } => {
+                write!(f, "conversion does not apply from {from} to {to}")
             }
             Self::ResultMismatch { expected, found } => write!(
                 f,
@@ -312,6 +328,15 @@ fn verify_module_level(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             HeapTypeKind::Opaque => {}
+        }
+    }
+
+    let mut names = HashSet::new();
+    for data in module.all_data() {
+        if data.name.is_empty() {
+            report(VerifyErrorKind::EmptyName);
+        } else if !names.insert(data.name.as_str()) {
+            report(VerifyErrorKind::DuplicateDataName(data.name.clone()));
         }
     }
 
@@ -582,6 +607,20 @@ impl<'a> FunctionVerifier<'a> {
             InstructionKind::Binary { op, lhs, rhs } => self
                 .expect_operands(lhs, rhs, |ty| op.accepts(ty))
                 .map(Some),
+            InstructionKind::Convert { op, ty, operand } => {
+                if let Some(from) = self.use_value(operand)
+                    && !op.accepts(from, ty)
+                {
+                    self.report(VerifyErrorKind::InvalidConversion { from, to: ty });
+                }
+                Some(Some(ty))
+            }
+            InstructionKind::DataAddress(data) => {
+                if self.module.data(data).is_none() {
+                    self.report(VerifyErrorKind::UnknownData(data));
+                }
+                Some(Some(Type::Ptr))
+            }
             InstructionKind::FNeg(operand) => {
                 self.expect_accepted(operand, Type::is_float).map(Some)
             }

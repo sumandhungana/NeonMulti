@@ -99,6 +99,38 @@ fn round_trips_every_operator() {
 }
 
 #[test]
+fn round_trips_conversions_and_data() {
+    let text = r#"module m
+
+data &hello = "Hello\u{a}"
+data &"raw bytes" = hex "00ff"
+
+function @f(%b: bool, %i: i32, %d: f64) -> void {
+entry:
+    %3 = zext i8, %b
+    %4 = sext i64, %i
+    %5 = trunc i16, %i
+    %6 = si_to_fp f32, %4
+    %7 = fp_to_si i64, %d
+    %8 = fp_ext f64, %6
+    %9 = fp_trunc f32, %d
+    %10 = data_address &"raw bytes"
+    return
+}
+"#;
+    let module = parse(text);
+    verify_module(&module).unwrap();
+    assert_eq!(module.to_string(), text);
+    assert_eq!(module.all_data()[0].bytes, b"Hello\n");
+    assert_eq!(module.all_data()[1].bytes, [0x00, 0xff]);
+
+    let text = "module m\ndata &x = hex \"0g\"";
+    assert_error(text, E::InvalidNumber("0g".into()), "\"0g\"");
+    let text = body("%x = data_address &nothing\nreturn");
+    assert_error(&text, E::Undefined("&nothing".into()), "&nothing");
+}
+
+#[test]
 fn accepts_comments_blank_lines_and_windows_line_endings() {
     let text = "; leading\r\n\r\nmodule m ; trailing\r\nfunction @f() -> void {\r\n\r\nb:\r\n\
                 ; inside\r\nreturn\r\n}";
@@ -181,7 +213,7 @@ fn reports_module_level_errors() {
     assert_error("", expected("`module`", "end of input"), "");
     assert_error(
         "module m\nhello",
-        expected("a type or function declaration", "`hello`"),
+        expected("a type, data or function declaration", "`hello`"),
         "hello",
     );
     let version = NirVersion { major: 9, minor: 0 };
@@ -286,7 +318,7 @@ fn errors_display_their_position() {
     let error = parse_module("module m\n\n  oops").unwrap_err();
     assert_eq!(
         error.to_string(),
-        "3:3: expected a type or function declaration, found `oops`"
+        "3:3: expected a type, data or function declaration, found `oops`"
     );
 }
 

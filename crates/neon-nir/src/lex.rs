@@ -43,6 +43,8 @@ pub(crate) enum TokenKind {
     Function(String),
     /// `$heap_type`
     HeapType(String),
+    /// `&data`
+    Data(String),
     /// `->`
     Arrow,
     Punctuation(char),
@@ -58,6 +60,7 @@ impl fmt::Display for TokenKind {
             Self::Value(label) => write!(f, "`{label}`"),
             Self::Function(name) => write!(f, "`@{name}`"),
             Self::HeapType(name) => write!(f, "`${name}`"),
+            Self::Data(name) => write!(f, "`&{name}`"),
             Self::Arrow => f.write_str("`->`"),
             Self::Punctuation(character) => write!(f, "`{character}`"),
             Self::Newline => f.write_str("end of line"),
@@ -154,6 +157,10 @@ impl Lexer<'_> {
             '$' => {
                 self.bump();
                 TokenKind::HeapType(self.name(first, position)?)
+            }
+            '&' => {
+                self.bump();
+                TokenKind::Data(self.name(first, position)?)
             }
             '(' | ')' | '{' | '}' | ',' | ':' | '=' => {
                 self.bump();

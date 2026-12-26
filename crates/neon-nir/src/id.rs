@@ -70,6 +70,11 @@ define_id!(
     "#"
 );
 define_id!(
+    /// A block of constant bytes within one module.
+    DataId,
+    "&"
+);
+define_id!(
     /// A source file recorded in a module's metadata.
     SourceFileId,
     "file"
