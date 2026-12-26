@@ -1,0 +1,33 @@
+# Architecture decision records
+
+An ADR explains one decision that is expensive to change: the situation, the choice
+and its consequences. ADRs are not edited when a decision changes. A new one replaces
+the old one, whose status then becomes "Replaced by ADR n".
+
+| ADR | Decision | Status |
+|---|---|---|
+| [1](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [2](0002-hexagonal-architecture.md) | Hexagonal architecture | Accepted |
+| [3](0003-nir-typed-ssa-with-block-parameters.md) | NIR is typed SSA with block parameters | Accepted |
+| [4](0004-no-undefined-behavior-in-nir.md) | NIR has no undefined behavior | Accepted |
+| [5](0005-llvm-through-text-and-clang.md) | Use LLVM through text and clang | Accepted |
+| [6](0006-windows-first.md) | Run on Windows x64 first | Accepted |
+| [7](0007-java-from-source.md) | Compile Java from source, not bytecode | Accepted |
+| [8](0008-shared-hir.md) | One HIR for all frontends | Proposed |
+| [9](0009-global-variables.md) | Global variables have their own instructions | Proposed |
+| [10](0010-java-library-in-java.md) | Write the Java library in Java | Proposed |
+
+"Proposed" decisions are implemented, but the project owner has not confirmed them.
+
+## Template
+
+```markdown
+# n. Title
+
+Status: Proposed | Accepted | Replaced by ADR n
+Date: YYYY-MM-DD
+
+## Context
+## Decision
+## Consequences
+```

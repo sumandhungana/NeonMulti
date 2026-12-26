@@ -1,16 +1,13 @@
 [workspace]
 resolver = "3"
+# The folders are the layers of the architecture; see docs/adr/0002.
 members = [
-    "crates/neon-abi",
-    "crates/neon-cli",
-    "crates/neon-codegen-llvm",
-    "crates/neon-compiler",
-    "crates/neon-frontend-java",
-    "crates/neon-hir",
-    "crates/neon-linker",
-    "crates/neon-nir",
-    "crates/neon-platform",
-    "crates/neon-runtime",
+    "crates/core/*",
+    "crates/application/*",
+    "crates/adapters/languages/*",
+    "crates/adapters/backend/*",
+    "crates/adapters/cli/*",
+    "crates/runtime/*",
 ]
 
 [workspace.package]
@@ -20,14 +17,16 @@ rust-version = "1.88"
 publish = false
 
 [workspace.dependencies]
-neon-abi = { path = "crates/neon-abi" }
-neon-codegen-llvm = { path = "crates/neon-codegen-llvm" }
-neon-compiler = { path = "crates/neon-compiler" }
-neon-frontend-java = { path = "crates/neon-frontend-java" }
-neon-hir = { path = "crates/neon-hir" }
-neon-linker = { path = "crates/neon-linker" }
-neon-nir = { path = "crates/neon-nir" }
-neon-platform = { path = "crates/neon-platform" }
+neon-abi = { path = "crates/core/neon-abi" }
+neon-codegen-llvm = { path = "crates/adapters/backend/neon-codegen-llvm" }
+neon-compiler = { path = "crates/application/neon-compiler" }
+neon-frontend-java = { path = "crates/adapters/languages/neon-frontend-java" }
+neon-frontend-nir = { path = "crates/adapters/languages/neon-frontend-nir" }
+neon-hir = { path = "crates/core/neon-hir" }
+neon-linker = { path = "crates/adapters/backend/neon-linker" }
+neon-nir = { path = "crates/core/neon-nir" }
+neon-platform = { path = "crates/runtime/neon-platform" }
+neon-runtime = { path = "crates/runtime/neon-runtime" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

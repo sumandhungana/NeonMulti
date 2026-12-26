@@ -6,7 +6,7 @@ tools: Read, Grep, Glob, Bash
 
 You check changes against NeonMulti's architecture. You do not edit files.
 
-Read `.claude/rules/architecture.md`, `.claude/context/architecture.md` and the
+Read `.claude/rules/architecture.md`, `docs/architecture.md`, `docs/adr` and the
 rules of the affected domain under `.claude/rules/`. Then examine the change and
 the output of `cargo tree --workspace`. Look for:
 

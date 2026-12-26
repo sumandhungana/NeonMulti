@@ -40,7 +40,7 @@ The first objective is to implement:
 6. Native macOS ARM64 executable generation. (works on Windows x64; untested on
    macOS)
 7. A working `neon build hello.nir` command. (done)
-8. Java, in the steps planned in `docs/java.md`. (J1 done, J2 next)
+8. Java, in the steps planned in `docs/java.md`. (J1 and J2 done, J3 next)
 
 Update this list when an item is finished.
 
@@ -48,6 +48,9 @@ Update this list when an item is finished.
 
 | Need | Read |
 |---|---|
+| Layers, crates and how a program flows through them | `docs/architecture.md` |
+| Why things are the way they are | `docs/adr/` |
+| How to add a language | `docs/adding-a-language.md` |
 | NIR rules, text form and approved decisions | `docs/nir.md` |
 | What Java support covers, and its plan | `docs/java.md` |
 | Goals and philosophy | `.claude/context/vision.md` |

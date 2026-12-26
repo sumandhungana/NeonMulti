@@ -29,21 +29,6 @@ exit:
 
 `cargo run -p neon-nir --example hello` builds, verifies and prints a minimal module.
 
-## Crates
-
-| Crate | Purpose | Workspace dependencies |
-|---|---|---|
-| `neon-abi` | Native ABI contract, list of runtime functions | none |
-| `neon-nir` | NIR data structures, verifier, printer, parser | none |
-| `neon-hir` | High-level IR, lowering to NIR | `neon-abi`, `neon-nir` |
-| `neon-frontend-java` | Java source to HIR | `neon-abi`, `neon-hir`, `neon-nir` |
-| `neon-codegen-llvm` | NIR to LLVM IR text | `neon-abi`, `neon-nir` |
-| `neon-linker` | LLVM IR to executable, through `clang` | none |
-| `neon-compiler` | The whole pipeline | all compiler crates |
-| `neon-cli` | The `neon` executable | `neon-compiler`, `neon-nir` |
-| `neon-platform` | Operating system interface | none |
-| `neon-runtime` | Runtime library linked into programs | `neon-platform` |
-
 ## Decisions (approved 2026-12-26)
 
 1. **Identifiers are typed indices.** `ValueId`, `BlockId` and the rest are
@@ -87,6 +72,9 @@ complete program.
 
 Constant data is declared as `data &name = "text"`, or `data &name = hex "00ff"`
 if it is not UTF-8, and used through `data_address`.
+
+Global variables are declared as `global !name = const.i32 0` and used through
+`get_global` and `set_global`.
 
 ## Text form
 

@@ -1,0 +1,16 @@
+[package]
+name = "neon-frontend-java"
+description = "NeonMulti Java frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neon-abi.workspace = true
+neon-compiler.workspace = true
+neon-hir.workspace = true
+neon-nir.workspace = true

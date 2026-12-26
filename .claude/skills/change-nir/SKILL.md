@@ -20,7 +20,7 @@ argument-hint: "[what to add or change]"
 
 ## Change everything together
 
-All paths are in `crates/neon-nir`.
+All paths are in `crates/core/neon-nir`.
 
 1. `src/instruction.rs` or `src/types.rs`: the definition, with its semantics in
    the documentation.
@@ -39,7 +39,6 @@ All paths are in `crates/neon-nir`.
    every operator.
 8. `docs/nir.md`: only if a rule, a decision or the grammar changed.
 
-If `neon-codegen-llvm` exists, lower the operation there too; see the
-`lower-to-llvm` skill. Consider whether `NirVersion::CURRENT` must change.
+Lower the operation in `neon-codegen-llvm` too; see the `lower-to-llvm` skill. Consider whether `NirVersion::CURRENT` must change.
 
 Finish with the `check-workspace` skill.

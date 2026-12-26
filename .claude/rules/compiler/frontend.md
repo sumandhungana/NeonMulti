@@ -1,7 +1,7 @@
 ---
 paths:
-  - "crates/neon-frontend-*/**"
-  - "crates/neon-hir/**"
+  - "crates/adapters/languages/**"
+  - "crates/core/neon-hir/**"
 ---
 
 # Frontend rules

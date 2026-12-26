@@ -1,0 +1,694 @@
+//! Checks statements, including the rules on reachability and on variables being
+//! assigned before use. The latter is slightly stricter than Java in that
+//! assignments within `&&`, `||` and `?:` count only if they always happen.
+
+use neon_hir::{self as hir, LocalId, LoopId};
+use neon_nir::{Constant, Type};
+
+use crate::ast::{Expression, ExpressionKind, Loop, Statement, StatementKind, Switch};
+use crate::check::{MethodChecker, Name, Result, assignable, cast, convert, expression, narrows};
+use crate::error::Position;
+use crate::fold::{constant_value, integer_value};
+use crate::types::JavaType;
+
+/// Which variables are certainly assigned, by identifier, or `None` where control
+/// cannot reach. Variables beyond the end are not assigned.
+pub(crate) type State = Option<Vec<bool>>;
+
+/// Combines the states of two paths that meet.
+pub(crate) fn merge(left: State, right: State) -> State {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.iter().zip(&right).map(|(&l, &r)| l && r).collect()),
+        (state, None) | (None, state) => state,
+    }
+}
+
+/// What a surrounding statement lets `break`, `continue` and `yield` do.
+enum TargetKind {
+    /// With the state at each `continue`.
+    Loop(State),
+    Switch,
+    SwitchExpression(Results),
+}
+
+/// The types of the results of a switch expression, with the values of constants.
+type ResultTypes = Vec<(JavaType, Option<i64>)>;
+
+/// The type that the context of a switch expression gives to each result.
+#[derive(Clone, Copy)]
+pub(crate) enum Expected {
+    /// The results are assigned to a variable of this type.
+    Assignment(JavaType),
+    /// The results are cast to this type.
+    Cast(JavaType),
+}
+
+impl Expected {
+    const fn ty(self) -> JavaType {
+        match self {
+            Self::Assignment(ty) | Self::Cast(ty) => ty,
+        }
+    }
+}
+
+/// The results of a switch expression.
+struct Results {
+    /// The variable that holds the result.
+    local: LocalId,
+    /// The type that the context requires, if it does.
+    expected: Option<Expected>,
+    /// The types and constant values, unless the type is given.
+    found: ResultTypes,
+}
+
+/// A loop or switch around the current statement.
+pub(crate) struct JumpTarget<'a> {
+    id: LoopId,
+    labels: &'a [String],
+    at_break: State,
+    kind: TargetKind,
+}
+
+impl<'c, 'a> MethodChecker<'c, 'a> {
+    // Statements
+
+    pub(crate) fn block(&mut self, statements: &'a [Statement]) -> Result<Vec<hir::Statement>> {
+        let outer = self.scope.len();
+        let mut checked = Vec::new();
+        for statement in statements {
+            checked.extend(self.statement(statement)?);
+        }
+        self.scope.truncate(outer);
+        Ok(checked)
+    }
+
+    fn statement(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
+        let position = statement.position;
+        if self.state.is_none() {
+            return position.semantic("unreachable statement");
+        }
+        Ok(match &statement.kind {
+            StatementKind::Empty => Vec::new(),
+            StatementKind::Declare {
+                ty,
+                is_final,
+                variables,
+            } => {
+                let mut declarations = Vec::new();
+                for variable in variables {
+                    let position = variable.position;
+                    self.require_new(&variable.name, position)?;
+                    let Some(value) = &variable.value else {
+                        let Some(ty) = *ty else {
+                            return position.semantic("`var` needs an initial value");
+                        };
+                        if *is_final {
+                            return position
+                                .unsupported("final variables without an initial value");
+                        }
+                        let local = self.declare(&variable.name, position, ty, false)?;
+                        declarations.push(hir::Statement::Declare(local, None));
+                        continue;
+                    };
+                    // Java already sees the variable in its own initial value,
+                    // where it can be assigned but not read.
+                    self.scope.push((&variable.name, Name::BeingDeclared));
+                    let (ty, checked) = match *ty {
+                        Some(ty) => (ty, self.assigned_expression(value, ty)?),
+                        None => self.expression(value)?,
+                    };
+                    self.scope.pop();
+                    let local = self.declare(&variable.name, position, ty, *is_final)?;
+                    self.assign(local);
+                    if *is_final {
+                        self.set_constant(local, constant_value(&checked));
+                    }
+                    declarations.push(hir::Statement::Declare(local, Some(checked)));
+                }
+                declarations
+            }
+            StatementKind::Expression(expression) => self.expression_statement(expression)?,
+            StatementKind::Block(statements) => {
+                vec![hir::Statement::Block(self.block(statements)?)]
+            }
+            StatementKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let condition = self.condition(condition)?;
+                let before = self.state.clone();
+                let then_body = self.body(then_body)?;
+                let after_then = std::mem::replace(&mut self.state, before);
+                let else_body = match else_body {
+                    Some(body) => self.body(body)?,
+                    None => Vec::new(),
+                };
+                self.state = merge(after_then, self.state.take());
+                vec![hir::Statement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                }]
+            }
+            StatementKind::Loop(statement) => {
+                let outer = self.scope.len();
+                let checked = self.loop_statement(statement)?;
+                self.scope.truncate(outer);
+                vec![hir::Statement::Block(checked)]
+            }
+            StatementKind::Switch(switch) => {
+                vec![hir::Statement::Block(self.switch_statement(switch)?)]
+            }
+            StatementKind::Yield(value) => self.yield_statement(position, value)?,
+            StatementKind::Break(label) => {
+                let state = self.state.take();
+                let target = self.jump_target(label.as_deref(), position, true)?;
+                target.at_break = merge(target.at_break.take(), state);
+                vec![hir::Statement::Break(target.id)]
+            }
+            StatementKind::Continue(label) => {
+                let state = self.state.take();
+                let target = self.jump_target(label.as_deref(), position, false)?;
+                if let TargetKind::Loop(at_continue) = &mut target.kind {
+                    *at_continue = merge(at_continue.take(), state);
+                }
+                vec![hir::Statement::Continue(target.id)]
+            }
+            StatementKind::Return(value) => {
+                let is_expression = |target: &JumpTarget<'_>| {
+                    matches!(target.kind, TargetKind::SwitchExpression(_))
+                };
+                if self.targets.iter().any(is_expression) {
+                    return position.semantic("cannot jump out of a switch expression");
+                }
+                let value = match (value, self.result) {
+                    (None, None) => None,
+                    (Some(value), Some(result)) => Some(self.assigned_expression(value, result)?),
+                    (Some(value), None) => {
+                        return value
+                            .position
+                            .semantic("a void method cannot return a value");
+                    }
+                    (None, Some(result)) => {
+                        return position.semantic(format!("must return a value of type {result}"));
+                    }
+                };
+                self.state = None;
+                vec![hir::Statement::Return(value)]
+            }
+        })
+    }
+
+    /// Checks a statement controlled by another one.
+    fn body(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
+        self.statement(statement)
+    }
+
+    /// Finds what a `break` or `continue` refers to.
+    fn jump_target(
+        &mut self,
+        label: Option<&str>,
+        position: Position,
+        is_break: bool,
+    ) -> Result<&mut JumpTarget<'a>> {
+        let mut is_inside_expression = false;
+        let found = self.targets.iter().rposition(|target| {
+            is_inside_expression |= matches!(target.kind, TargetKind::SwitchExpression(_));
+            is_inside_expression
+                || match label {
+                    Some(label) => target.labels.iter().any(|other| other == label),
+                    None => is_break || matches!(target.kind, TargetKind::Loop(_)),
+                }
+        });
+        match (found, label) {
+            _ if is_inside_expression => {
+                position.semantic("cannot jump out of a switch expression")
+            }
+            (Some(index), _) => Ok(&mut self.targets[index]),
+            (None, Some(label)) => {
+                position.semantic(format!("no loop with the label `{label}` surrounds this"))
+            }
+            (None, None) if is_break => position.semantic("`break` outside of a loop or switch"),
+            (None, None) => position.semantic("`continue` outside of a loop"),
+        }
+    }
+
+    fn push_target(&mut self, labels: &'a [String], kind: TargetKind) -> LoopId {
+        let id = LoopId(self.target_count);
+        self.target_count += 1;
+        self.targets.push(JumpTarget {
+            id,
+            labels,
+            at_break: None,
+            kind,
+        });
+        id
+    }
+
+    /// Checks a switch statement.
+    fn switch_statement(&mut self, switch: &'a Switch) -> Result<Vec<hir::Statement>> {
+        let id = self.push_target(&[], TargetKind::Switch);
+        let (statements, before) = self.cases(switch, id)?;
+        let at_break = self.targets.pop().and_then(|target| target.at_break);
+        let skipped = if switch.cases.iter().any(|case| case.is_default) {
+            None
+        } else {
+            before
+        };
+        self.state = merge(at_break, skipped);
+        Ok(statements)
+    }
+
+    /// Checks a switch expression. Its results are converted to the expected type,
+    /// or to one that suits them all.
+    pub(crate) fn switch_expression(
+        &mut self,
+        position: Position,
+        switch: &'a Switch,
+        expected: Option<Expected>,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let (ty, _, value) = self.switch_value(position, switch, expected)?;
+        Ok((ty, value))
+    }
+
+    /// Checks a switch expression that is an argument of a call.
+    pub(crate) fn switch_argument(
+        &mut self,
+        position: Position,
+        switch: &'a Switch,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let (ty, found, value) = self.switch_value(position, switch, None)?;
+        if found.iter().any(|&(other, _)| other != ty) {
+            return position
+                .unsupported("switch expressions with results of different types as arguments");
+        }
+        Ok((ty, value))
+    }
+
+    /// Checks a switch expression and also returns the types of its results,
+    /// unless a type is expected.
+    fn switch_value(
+        &mut self,
+        position: Position,
+        switch: &'a Switch,
+        expected: Option<Expected>,
+    ) -> Result<(JavaType, ResultTypes, hir::Expression)> {
+        if !switch.cases.iter().any(|case| case.is_default) {
+            return position.semantic("a switch expression needs a `default` case");
+        }
+        // The type is corrected below if none is expected.
+        let local = self.new_local("result", expected.map_or(JavaType::Int, Expected::ty), true);
+        let results = Results {
+            local,
+            expected,
+            found: Vec::new(),
+        };
+        let id = self.push_target(&[], TargetKind::SwitchExpression(results));
+        let (mut statements, _) = self.cases(switch, id)?;
+        let mut found = Vec::new();
+        self.state = None;
+        if let Some(target) = self.targets.pop() {
+            self.state = target.at_break;
+            if let TargetKind::SwitchExpression(results) = target.kind {
+                found = results.found;
+            }
+        }
+        if self.state.is_none() {
+            return position.semantic("a switch expression needs a result");
+        }
+        let ty = match expected {
+            Some(expected) => expected.ty(),
+            None => match common_type(&found) {
+                Some(ty) => ty,
+                None => {
+                    return position.semantic("the results of this switch have unrelated types");
+                }
+            },
+        };
+        if expected.is_none() {
+            self.set_type(local, ty);
+            let mut types = found.iter().map(|&(from, _)| from);
+            convert_results(&mut statements, local, &mut types, ty);
+        }
+        statements.insert(0, hir::Statement::Declare(local, None));
+        let value = Box::new(expression(ty.nir(), hir::ExpressionKind::Local(local)));
+        let kind = hir::ExpressionKind::Sequence(statements, value);
+        Ok((ty, found, expression(ty.nir(), kind)))
+    }
+
+    /// Checks the value and cases of a switch. Also returns the state before the
+    /// first case.
+    fn cases(&mut self, switch: &'a Switch, id: LoopId) -> Result<(Vec<hir::Statement>, State)> {
+        let (ty, value) = self.expression(&switch.value)?;
+        if !ty.is_integral() || ty == JavaType::Long {
+            return switch
+                .value
+                .position
+                .semantic(format!("cannot switch on a value of type {ty}"));
+        }
+        let value = convert(value, ty, JavaType::Int);
+        let is_expression = self
+            .targets
+            .last()
+            .is_some_and(|target| matches!(target.kind, TargetKind::SwitchExpression(_)));
+        let before = self.state.take();
+        let outer = self.scope.len();
+        let mut seen = Vec::new();
+        let mut has_default = false;
+        let mut declarations = Vec::new();
+        let mut cases = Vec::new();
+        for case in &switch.cases {
+            if case.is_default && std::mem::replace(&mut has_default, true) {
+                return case.position.semantic("there is already a `default` case");
+            }
+            let mut labels = Vec::new();
+            for label in &case.labels {
+                let value = self.label(label, ty)?;
+                if seen.contains(&value) {
+                    return label
+                        .position
+                        .semantic("there is already a case for this value");
+                }
+                seen.push(value);
+                labels.push(value);
+            }
+
+            // Without arrows, control may also come from the previous case.
+            let previous = self.state.take();
+            self.state = merge(before.clone(), previous);
+            let mut body = Vec::new();
+            for statement in &case.body {
+                body.extend(self.statement(statement)?);
+            }
+            if switch.has_arrows {
+                self.scope.truncate(outer);
+                if self.state.is_some() {
+                    self.leave_switch(is_expression, case.position)?;
+                    body.push(hir::Statement::Break(id));
+                }
+            } else {
+                hoist(&mut body, &mut declarations);
+            }
+            cases.push(hir::Case {
+                labels,
+                is_default: case.is_default,
+                body,
+            });
+        }
+        if self.state.is_some()
+            && let Some(last) = switch.cases.last()
+        {
+            self.leave_switch(is_expression, last.position)?;
+        }
+        self.scope.truncate(outer);
+        declarations.push(hir::Statement::Switch(hir::Switch { id, value, cases }));
+        Ok((declarations, before))
+    }
+
+    /// Accounts for control reaching the end of a switch.
+    fn leave_switch(&mut self, is_expression: bool, position: Position) -> Result<()> {
+        if is_expression {
+            return position.semantic("this case of a switch expression can end without a result");
+        }
+        let state = self.state.take();
+        if let Some(target) = self.targets.last_mut() {
+            target.at_break = merge(target.at_break.take(), state);
+        }
+        Ok(())
+    }
+
+    /// Checks a case label for a switch on values of type `ty`.
+    fn label(&mut self, label: &'a Expression, ty: JavaType) -> Result<Constant> {
+        // Labels are constant, so no variable matters.
+        self.state = self.all_assigned();
+        let (from, value) = self.expression(label)?;
+        self.state = None;
+        if integer_value(&value).is_none() {
+            return label.position.semantic("case labels must be constant");
+        }
+        let value = assignable(value, from, ty, label.position)?;
+        match constant_value(&convert(value, ty, JavaType::Int)) {
+            Some(value) => Ok(value),
+            None => label.position.semantic("case labels must be constant"),
+        }
+    }
+
+    fn yield_statement(
+        &mut self,
+        position: Position,
+        value: &'a Expression,
+    ) -> Result<Vec<hir::Statement>> {
+        let is_expression =
+            |target: &JumpTarget<'_>| matches!(target.kind, TargetKind::SwitchExpression(_));
+        let Some(index) = self.targets.iter().rposition(is_expression) else {
+            return position.semantic("`yield` outside of a switch expression");
+        };
+        let expected = match &self.targets[index].kind {
+            TargetKind::SwitchExpression(results) => results.expected,
+            _ => None,
+        };
+        let (found, value) = match expected {
+            Some(Expected::Assignment(ty)) => (None, self.assigned_expression(value, ty)?),
+            // A switch within the switch passes the cast on to its own results.
+            Some(Expected::Cast(ty)) => match &value.kind {
+                ExpressionKind::Switch(switch) => (
+                    None,
+                    self.switch_expression(value.position, switch, expected)?.1,
+                ),
+                _ => {
+                    let (from, checked) = self.expression(value)?;
+                    (None, cast(checked, from, ty, value.position)?)
+                }
+            },
+            None => {
+                let (ty, value) = self.expression(value)?;
+                (Some((ty, integer_value(&value))), value)
+            }
+        };
+        let state = self.state.take();
+        let target = &mut self.targets[index];
+        target.at_break = merge(target.at_break.take(), state);
+        let TargetKind::SwitchExpression(results) = &mut target.kind else {
+            return Ok(Vec::new());
+        };
+        results.found.extend(found);
+        let assignment = hir::Expression {
+            ty: value.ty,
+            location: value.location,
+            kind: hir::ExpressionKind::Assign(results.local, Box::new(value)),
+        };
+        Ok(vec![
+            hir::Statement::Expression(assignment),
+            hir::Statement::Break(target.id),
+        ])
+    }
+
+    fn loop_statement(&mut self, statement: &'a Loop) -> Result<Vec<hir::Statement>> {
+        if let Some(label) = statement.labels.iter().find(|label| {
+            let mut surrounding = self.targets.iter().flat_map(|target| target.labels);
+            surrounding.any(|other| other == *label)
+        }) {
+            let position = statement.body.position;
+            return position.semantic(format!("label `{label}` is already defined"));
+        }
+        let mut checked = Vec::new();
+        for initializer in &statement.initializers {
+            checked.extend(self.statement(initializer)?);
+        }
+
+        let mut condition = None;
+        let mut after = None;
+        if !statement.is_condition_last {
+            (condition, after) = self.loop_condition(statement.condition.as_ref())?;
+            if is_constant(condition.as_ref(), false) {
+                return statement.body.position.semantic("unreachable statement");
+            }
+        }
+
+        let id = self.push_target(&statement.labels, TargetKind::Loop(None));
+        let body = self.body(&statement.body)?;
+        let (at_break, at_continue) = match self.targets.pop() {
+            Some(JumpTarget {
+                at_break,
+                kind: TargetKind::Loop(at_continue),
+                ..
+            }) => (at_break, at_continue),
+            _ => (None, None),
+        };
+
+        self.state = merge(self.state.take(), at_continue);
+        let is_repeated = self.state.is_some();
+        if !is_repeated {
+            self.state = self.all_assigned();
+        }
+        let mut update = Vec::new();
+        for expression in &statement.update {
+            update.extend(self.expression_statement(expression)?);
+        }
+        if statement.is_condition_last {
+            (condition, after) = self.loop_condition(statement.condition.as_ref())?;
+            if !is_repeated {
+                after = None;
+            }
+        }
+        self.state = merge(after, at_break);
+
+        checked.push(hir::Statement::Loop(hir::Loop {
+            id,
+            // Without a condition, lowering knows that only `break` ends the loop.
+            condition: condition.filter(|condition| !is_constant(Some(condition), true)),
+            is_condition_last: statement.is_condition_last,
+            body,
+            update,
+        }));
+        Ok(checked)
+    }
+
+    /// Checks a loop condition and returns it with the state after it is false.
+    fn loop_condition(
+        &mut self,
+        condition: Option<&'a Expression>,
+    ) -> Result<(Option<hir::Expression>, State)> {
+        let Some(condition) = condition else {
+            return Ok((None, None));
+        };
+        let condition = self.condition(condition)?;
+        let after = if is_constant(Some(&condition), true) {
+            None
+        } else {
+            self.state.clone()
+        };
+        Ok((Some(condition), after))
+    }
+
+    pub(crate) fn condition(&mut self, expression: &'a Expression) -> Result<hir::Expression> {
+        let (ty, checked) = self.expression(expression)?;
+        if ty != JavaType::Boolean {
+            return expression
+                .position
+                .semantic(format!("a condition must be boolean, not {ty}"));
+        }
+        Ok(checked)
+    }
+
+    fn expression_statement(&mut self, expression: &'a Expression) -> Result<Vec<hir::Statement>> {
+        if let ExpressionKind::Call {
+            qualifier,
+            name,
+            arguments,
+        } = &expression.kind
+        {
+            if self.is_standard_output(qualifier) {
+                return self.print(expression.position, name, arguments);
+            }
+            let (_, call) = self.call(expression.position, qualifier, name, arguments)?;
+            return Ok(vec![hir::Statement::Expression(call)]);
+        }
+        let (_, checked) = self.expression(expression)?;
+        Ok(vec![hir::Statement::Expression(checked)])
+    }
+}
+
+/// Whether an expression is a constant `bool` of the given value.
+fn is_constant(expression: Option<&hir::Expression>, value: bool) -> bool {
+    expression.is_some_and(|expression| {
+        expression.kind == hir::ExpressionKind::Constant(Constant::Bool(value))
+    })
+}
+
+/// The type that suits all results of a switch expression.
+fn common_type(results: &[(JavaType, Option<i64>)]) -> Option<JavaType> {
+    let &(first, _) = results.first()?;
+    if results.iter().all(|&(ty, _)| ty == first) {
+        return Some(first);
+    }
+    if !results.iter().all(|(ty, _)| ty.is_numeric()) {
+        return None;
+    }
+    let contains = |wanted: JavaType| results.iter().any(|&(ty, _)| ty == wanted);
+    for ty in [JavaType::Double, JavaType::Float, JavaType::Long] {
+        if contains(ty) {
+            return Some(ty);
+        }
+    }
+    let suits = |target: JavaType| {
+        contains(target)
+            && results.iter().all(|&(ty, value)| {
+                ty == target
+                    || (ty == JavaType::Byte && target == JavaType::Short)
+                    || (ty == JavaType::Int && narrows((ty, value), target))
+            })
+    };
+    [JavaType::Char, JavaType::Short, JavaType::Byte]
+        .into_iter()
+        .find(|&ty| suits(ty))
+        .or(Some(JavaType::Int))
+}
+
+/// Converts the values that a switch expression assigns to its result variable,
+/// given their types in textual order. Assignments of the same variable cannot
+/// occur within expressions.
+fn convert_results(
+    statements: &mut [hir::Statement],
+    result: LocalId,
+    types: &mut impl Iterator<Item = JavaType>,
+    to: JavaType,
+) {
+    for statement in statements {
+        match statement {
+            hir::Statement::Expression(assignment) => {
+                if let hir::ExpressionKind::Assign(local, value) = &mut assignment.kind
+                    && *local == result
+                    && let Some(from) = types.next()
+                {
+                    let zero = expression(Type::Bool, hir::ExpressionKind::Local(result));
+                    let previous = std::mem::replace(&mut **value, zero);
+                    **value = convert(previous, from, to);
+                    assignment.ty = Some(to.nir());
+                }
+            }
+            hir::Statement::Block(statements) => convert_results(statements, result, types, to),
+            hir::Statement::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                convert_results(then_body, result, types, to);
+                convert_results(else_body, result, types, to);
+            }
+            hir::Statement::Loop(statement) => {
+                convert_results(&mut statement.body, result, types, to);
+            }
+            hir::Statement::Switch(switch) => {
+                for case in &mut switch.cases {
+                    convert_results(&mut case.body, result, types, to);
+                }
+            }
+            hir::Statement::Declare(..)
+            | hir::Statement::Break(_)
+            | hir::Statement::Continue(_)
+            | hir::Statement::Return(_) => {}
+        }
+    }
+}
+
+/// Moves the declarations of a case in front of the switch, since the variables are
+/// visible in later cases even if this one is skipped.
+fn hoist(body: &mut Vec<hir::Statement>, declarations: &mut Vec<hir::Statement>) {
+    let statements = std::mem::take(body);
+    for statement in statements {
+        let hir::Statement::Declare(local, value) = statement else {
+            body.push(statement);
+            continue;
+        };
+        declarations.push(hir::Statement::Declare(local, None));
+        if let Some(value) = value {
+            body.push(hir::Statement::Expression(hir::Expression {
+                ty: value.ty,
+                location: value.location,
+                kind: hir::ExpressionKind::Assign(local, Box::new(value)),
+            }));
+        }
+    }
+}

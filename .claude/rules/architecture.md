@@ -13,3 +13,5 @@ These are mandatory.
 9. Preserve language semantics when lowering into NIR.
 10. Verify NIR before LLVM code generation.
 11. Maintain backward compatibility for published NIR and ABI versions.
+12. Follow the hexagonal architecture in `docs/architecture.md`: core knows no
+    adapter, adapters do not know each other, and only `neon-cli` connects them.

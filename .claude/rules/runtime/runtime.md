@@ -1,6 +1,7 @@
 ---
 paths:
-  - "crates/neon-{runtime,memory,gc,scheduler,object,exceptions,platform,stdlib,telemetry,abi}/**"
+  - "crates/runtime/**"
+  - "crates/core/neon-abi/**"
 ---
 
 # Runtime rules

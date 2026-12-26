@@ -1,0 +1,103 @@
+# Getting started
+
+## 1. Install the tools
+
+You need Rust 1.88 or newer, and `clang`. No JDK is needed.
+
+### Windows (tested)
+
+1. Install Rust with [rustup](https://rustup.rs), choosing the GNU toolchain, which
+   does not need Visual Studio:
+
+   ```powershell
+   .\rustup-init.exe --default-host x86_64-pc-windows-gnu
+   ```
+
+2. Download `llvm-mingw-<version>-ucrt-x86_64.zip` from
+   [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) and extract it, for
+   example to `%LOCALAPPDATA%\Programs\llvm-mingw`.
+3. Tell NeonMulti where `clang` is. Do not add the folder to `PATH`: its tools can
+   get in the way of Rust's own linker.
+
+   ```powershell
+   [Environment]::SetEnvironmentVariable('NEON_CLANG',
+       "$env:LOCALAPPDATA\Programs\llvm-mingw\bin\clang.exe", 'User')
+   ```
+
+4. If the project is in a synchronized folder such as OneDrive, keep build files out
+   of it:
+
+   ```powershell
+   [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR',
+       "$env:LOCALAPPDATA\neon-target", 'User')
+   ```
+
+5. Open a new terminal, so that it sees these settings.
+
+### macOS and Linux (not tested yet)
+
+Install Rust with rustup, and `clang` with `xcode-select --install` or the package
+manager. `NEON_CLANG` is only needed if `clang` is not on the `PATH`.
+
+## 2. Build NeonMulti
+
+In the project folder:
+
+```sh
+cargo build --workspace
+```
+
+Always build the whole workspace. `neon` expects the runtime library next to itself,
+and building only `neon-cli` does not create it.
+
+`neon` is now in `target/debug`, or in `debug` inside `CARGO_TARGET_DIR` if that is
+set. The commands below assume that it is on the `PATH`. For the current PowerShell
+window:
+
+```powershell
+$env:Path += ";$env:CARGO_TARGET_DIR\debug"
+```
+
+## 3. Run a program
+
+```sh
+neon run examples/Main.java               # compile and run
+neon build examples/Main.java -o main.exe # create an executable
+neon languages                            # list the languages
+```
+
+## 4. Follow a compilation
+
+`--trace` shows which language was recognized and how long each stage took:
+
+```text
+> neon run --trace examples/Main.java
+[neon] language Java (examples/Main.java)
+[neon] parse    0.4 ms
+[neon] check    0.2 ms
+[neon] lower    0.2 ms
+[neon] verify   0.1 ms
+[neon] llvm     0.2 ms
+[neon] clang    225.6 ms
+Hello from Java on NeonMulti
+```
+
+To see what a stage produced:
+
+```sh
+neon emit nir examples/Main.java   # after "lower"
+neon emit llvm examples/Main.java  # after "llvm"
+```
+
+Each line of NIR ends with the place in the source code that it came from:
+`loc(file:line:column)`.
+
+## If something goes wrong
+
+| Message | Solution |
+|---|---|
+| `cannot run clang` | Set `NEON_CLANG` and open a new terminal |
+| `runtime library not found` | Run `cargo build --workspace` |
+| `not supported yet: ...` | See [java.md](java.md) for what works |
+| `clang failed`, with undefined symbols on Windows | Rust and clang must match: both GNU, or both MSVC |
+| `internal compiler error` | This is a bug in NeonMulti. Please report the program |

@@ -1,0 +1,26 @@
+# NeonMulti
+
+A native compiler and runtime for multiple programming languages, written in Rust.
+Programs become native executables that need no JVM or other language runtime.
+
+```sh
+neon run examples/Main.java           # compile and run
+neon run --trace examples/Main.java   # also show the language and each stage
+neon languages                        # list the languages
+```
+
+| Language | State |
+|---|---|
+| Java | A growing subset: static methods and fields, primitive types, control flow, `Math` |
+| Rust, Go, Python, JavaScript | Planned |
+
+## Documentation
+
+| To | Read |
+|---|---|
+| Install and run it | [docs/getting-started.md](docs/getting-started.md) |
+| See what Java code works | [docs/java.md](docs/java.md) |
+| Find your way around the code | [docs/architecture.md](docs/architecture.md) |
+| Add a language | [docs/adding-a-language.md](docs/adding-a-language.md) |
+| Learn the intermediate representation | [docs/nir.md](docs/nir.md) |
+| Know why it is built this way | [docs/adr](docs/adr/README.md) |

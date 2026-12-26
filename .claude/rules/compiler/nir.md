@@ -1,6 +1,6 @@
 ---
 paths:
-  - "crates/neon-nir/**"
+  - "crates/core/neon-nir/**"
   - "docs/nir.md"
 ---
 

@@ -1,0 +1,24 @@
+-6: default two-three end
+-5: 9 end
+-4: default two-three end
+-3: default two-three end
+-2: default two-three end
+-1: default two-three end
+0: zero one end
+1: one end
+2: two-three end
+3: two-three end
+4: default two-three end
+5: default two-three end
+6: 7
+7: default two-three end
+31 29 31 30 31 30 31 31 30 31 30 31 28
+15 303 23
+good
+minus one
+x
+120
+1.0
+1.6777217E7 1.6777217E7
+15
+true
