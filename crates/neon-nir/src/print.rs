@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter, Write as _};
 
+use crate::lex::{is_word_part, is_word_start};
 use crate::{
     BinaryOp, BlockId, Constant, FieldIndex, FloatPredicate, Function, FunctionId, FunctionKind,
     HeapTypeId, HeapTypeKind, InstructionKind, IntPredicate, JumpTarget, Module, NirVersion,
@@ -65,10 +66,7 @@ struct Name<'a>(&'a str);
 impl Display for Name<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut characters = self.0.chars();
-        let is_plain = characters
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-            && characters.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        let is_plain = characters.next().is_some_and(is_word_start) && characters.all(is_word_part);
         if is_plain {
             f.write_str(self.0)
         } else {
@@ -429,7 +427,7 @@ fn print_location(f: &mut Formatter<'_>, location: Option<SourceLocation>) -> fm
     writeln!(f)
 }
 
-const fn binary_mnemonic(op: BinaryOp) -> &'static str {
+pub(crate) const fn binary_mnemonic(op: BinaryOp) -> &'static str {
     match op {
         BinaryOp::Add => "add",
         BinaryOp::Sub => "sub",
@@ -452,7 +450,7 @@ const fn binary_mnemonic(op: BinaryOp) -> &'static str {
     }
 }
 
-const fn int_predicate_mnemonic(predicate: IntPredicate) -> &'static str {
+pub(crate) const fn int_predicate_mnemonic(predicate: IntPredicate) -> &'static str {
     match predicate {
         IntPredicate::Eq => "eq",
         IntPredicate::Ne => "ne",
@@ -467,7 +465,7 @@ const fn int_predicate_mnemonic(predicate: IntPredicate) -> &'static str {
     }
 }
 
-const fn float_predicate_mnemonic(predicate: FloatPredicate) -> &'static str {
+pub(crate) const fn float_predicate_mnemonic(predicate: FloatPredicate) -> &'static str {
     match predicate {
         FloatPredicate::Eq => "eq",
         FloatPredicate::Ne => "ne",

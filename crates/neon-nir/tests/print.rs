@@ -1,5 +1,6 @@
 //! Tests of the textual form. Every module here except those that are
-//! deliberately malformed must also pass the verifier.
+//! deliberately malformed must also pass the verifier and survive a round trip
+//! through the parser.
 
 use neon_nir::*;
 
@@ -8,6 +9,10 @@ fn assert_prints(module: &Module, expected: &str) {
         panic!("module does not verify:\n{errors}\n\n{module}");
     }
     assert_eq!(module.to_string(), expected);
+    match parse_module(expected) {
+        Ok(parsed) => assert_eq!(parsed.to_string(), expected),
+        Err(error) => panic!("printed module does not parse: {error}"),
+    }
 }
 
 #[test]

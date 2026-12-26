@@ -12,7 +12,7 @@
 //! Construction is deliberately permissive so that passes can work in steps.
 //! [`verify_module`] decides whether a module is well formed, and must succeed
 //! before code generation. The textual form is produced through
-//! [`Display`](std::fmt::Display).
+//! [`Display`](std::fmt::Display) and read back by [`parse_module`].
 //!
 //! ```
 //! use neon_nir::{
@@ -37,8 +37,10 @@ mod cfg;
 mod function;
 mod id;
 mod instruction;
+mod lex;
 mod metadata;
 mod module;
+mod parse;
 mod print;
 mod types;
 mod verify;
@@ -51,5 +53,6 @@ pub use instruction::{
 };
 pub use metadata::{ModuleMetadata, NirVersion, SourceLocation};
 pub use module::Module;
+pub use parse::{ParseError, ParseErrorKind, parse_module};
 pub use types::{Field, HeapType, HeapTypeKind, Type};
 pub use verify::{VerifyError, VerifyErrorKind, VerifyErrors, verify_module};
