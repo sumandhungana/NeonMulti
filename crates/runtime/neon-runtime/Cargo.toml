@@ -13,6 +13,7 @@ workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+neon-memory.workspace = true
 neon-platform.workspace = true
 
 [dev-dependencies]

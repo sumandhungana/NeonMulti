@@ -470,6 +470,30 @@ fn rejects_misused_globals() {
 }
 
 #[test]
+fn checks_constant_arrays() {
+    let mut module = Module::new("m");
+    let shorts = module.add_heap_type(HeapType::array("S", Type::I16));
+    let bools = module.add_heap_type(HeapType::array("B", Type::Bool));
+    let opaque = module.add_heap_type(HeapType::opaque("O"));
+    let even = module.add_data("even", *b"abcd");
+    let odd = module.add_data("odd", *b"abc");
+    let (mut f, entry) = single_block([]);
+    for (heap_type, data) in [(shorts, even), (shorts, odd), (bools, even), (opaque, even)] {
+        let kind = InstructionKind::DataArray { heap_type, data };
+        f.push_value(entry, kind, Type::Ref(heap_type));
+    }
+    module.add_function(f);
+    assert_eq!(
+        errors_in(&module),
+        [
+            E::InvalidArrayData(odd),
+            E::InvalidArrayData(even),
+            E::NotAnArrayType(opaque)
+        ]
+    );
+}
+
+#[test]
 fn rejects_wrong_missing_and_superfluous_results() {
     let (mut f, entry) = single_block([]);
     f.push_value(entry, constant(0), Type::I64);

@@ -102,6 +102,7 @@ fn program(number: i64) -> Program {
     Program {
         name: "tiny".to_owned(),
         source_files: Vec::new(),
+        heap_types: Vec::new(),
         globals: Vec::new(),
         functions: vec![start],
         entry: vec![FunctionIndex(0)],
@@ -157,10 +158,10 @@ Use `neon-frontend-java` as the model for a complete frontend: `lexer.rs`,
 
 | Language | Fits today | Needs first |
 |---|---|---|
-| Go | Functions, integers, floats, loops, `switch` | Unsigned conversions; a heap for strings, slices and structs; a scheduler for goroutines |
+| Go | Functions, integers, floats, loops, `switch`, arrays | Unsigned conversions; objects for slices and structs; a scheduler for goroutines |
 | Rust | Functions, integers, loops, `match` on integers | Unsigned conversions, structs in memory, generics, borrow checking |
-| Python | Very little, since every value is an object and types are only known at run time | A managed heap and dynamic operations in the runtime |
+| Python | Very little, since every value is an object and types are only known at run time | Objects, garbage collection and dynamic operations in the runtime |
 | JavaScript | Like Python | Like Python, and an event loop |
 
 Go is therefore the most natural second language. Python and JavaScript have to wait
-for the managed heap (step J3 in [java.md](java.md)).
+for objects (step J4 in [java.md](java.md)) and a garbage collector.

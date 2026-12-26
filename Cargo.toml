@@ -24,6 +24,7 @@ neon-frontend-java = { path = "crates/adapters/languages/neon-frontend-java" }
 neon-frontend-nir = { path = "crates/adapters/languages/neon-frontend-nir" }
 neon-hir = { path = "crates/core/neon-hir" }
 neon-linker = { path = "crates/adapters/backend/neon-linker" }
+neon-memory = { path = "crates/runtime/neon-memory" }
 neon-nir = { path = "crates/core/neon-nir" }
 neon-platform = { path = "crates/runtime/neon-platform" }
 neon-runtime = { path = "crates/runtime/neon-runtime" }
@@ -31,3 +32,14 @@ neon-runtime = { path = "crates/runtime/neon-runtime" }
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_code = "deny"
+
+# These become part of compiled programs, which should be fast even if the compiler
+# itself is built for development.
+[profile.dev.package.neon-runtime]
+opt-level = 3
+
+[profile.dev.package.neon-memory]
+opt-level = 3
+
+[profile.dev.package.neon-platform]
+opt-level = 3

@@ -11,14 +11,58 @@
     reason = "exporting symbols and reading memory passed by compiled code"
 )]
 
+pub mod array;
 pub mod java;
 pub mod math;
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use neon_platform::{LINE_SEPARATOR, exit, flush_stdout, write_stderr, write_stdout};
+
+/// The first half of a character that was printed as UTF-16, or 0. The second half
+/// can come in a later call.
+static PENDING: AtomicU32 = AtomicU32::new(0);
 
 /// Prints text to standard output.
 pub(crate) fn print(text: &str) {
+    finish_character();
     let _ = write_stdout(text.as_bytes());
+}
+
+/// Prints UTF-16 text, with `?` for halves of characters that remain alone.
+pub(crate) fn print_utf16(units: &[u16]) {
+    let pending = u16::try_from(PENDING.swap(0, Ordering::Relaxed)).unwrap_or(0);
+    let units = (pending != 0)
+        .then_some(pending)
+        .into_iter()
+        .chain(units.iter().copied());
+    let mut text = String::new();
+    let mut rest = char::decode_utf16(units).peekable();
+    while let Some(character) = rest.next() {
+        match character {
+            Ok(character) => text.push(character),
+            Err(error) if rest.peek().is_none() && error.unpaired_surrogate() < 0xdc00 => {
+                PENDING.store(error.unpaired_surrogate().into(), Ordering::Relaxed);
+            }
+            Err(_) => text.push('?'),
+        }
+    }
+    let _ = write_stdout(text.as_bytes());
+}
+
+/// Prints `?` if the second half of a character never came.
+fn finish_character() {
+    if PENDING.swap(0, Ordering::Relaxed) != 0 {
+        let _ = write_stdout(b"?");
+    }
+}
+
+/// Ends the program with an error message.
+pub(crate) fn fail(message: &str) -> ! {
+    finish_character();
+    let _ = flush_stdout();
+    let _ = write_stderr(format!("{message}{LINE_SEPARATOR}").as_bytes());
+    exit(1)
 }
 
 /// Views memory described by compiled code.
@@ -40,6 +84,7 @@ unsafe fn bytes<'a>(address: *const u8, length: i64) -> &'a [u8] {
 /// Implements `neon_abi::runtime::FLUSH`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_flush() {
+    finish_character();
     let _ = flush_stdout();
 }
 
@@ -50,12 +95,8 @@ pub extern "C" fn neon_flush() {
 /// `message` must point to `length` initialized bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neon_fail(message: *const u8, length: i64) {
-    let _ = flush_stdout();
     // SAFETY: guaranteed by the caller.
-    let mut output = unsafe { bytes(message, length) }.to_vec();
-    output.extend_from_slice(LINE_SEPARATOR.as_bytes());
-    let _ = write_stderr(&output);
-    exit(1)
+    fail(&String::from_utf8_lossy(unsafe { bytes(message, length) }))
 }
 
 /// Implements `neon_abi::runtime::PRINT_TEXT`.
@@ -66,7 +107,7 @@ pub unsafe extern "C" fn neon_fail(message: *const u8, length: i64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neon_print_text(text: *const u8, length: i64) {
     // SAFETY: guaranteed by the caller.
-    let _ = write_stdout(unsafe { bytes(text, length) });
+    print(&String::from_utf8_lossy(unsafe { bytes(text, length) }));
 }
 
 /// Implements `neon_abi::runtime::PRINT_LINE`.
@@ -90,14 +131,14 @@ pub extern "C" fn neon_print_bool(value: i32) {
 /// Implements `neon_abi::runtime::PRINT_UTF16`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_print_utf16(unit: i32) {
-    let character = u32::try_from(unit).ok().and_then(char::from_u32);
-    print(character.unwrap_or('?').encode_utf8(&mut [0; 4]));
+    print_utf16(&[u16::try_from(unit).unwrap_or(0xfffd)]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neon_abi::AbiType::{F32, F64, I32, I64, Ptr};
+    use crate::array::Reference;
+    use neon_abi::AbiType::{F32, F64, I32, I64, Ptr, Ref};
     use neon_abi::runtime;
 
     /// Fails to compile or run if an implementation differs from its description.
@@ -129,6 +170,24 @@ mod tests {
             math::neon_math_cbrt,
         ];
         let _: [extern "C" fn(f64, f64) -> f64; 2] = [math::neon_math_atan2, java::neon_java_pow];
+
+        let _: extern "C" fn(i64, i64) -> Reference = array::neon_allocate_array;
+        let _: [unsafe extern "C" fn(Reference); 2] =
+            [java::neon_java_print_string, java::neon_java_fail];
+        let _: extern "C" fn() -> Reference = java::neon_java_arguments;
+        let _: unsafe extern "C" fn(Reference, Reference) -> Reference = java::neon_java_join;
+        let _: unsafe extern "C" fn(Reference, i32, i32) -> Reference = java::neon_java_slice;
+        let _: [unsafe extern "C" fn(Reference) -> Reference; 4] = [
+            java::neon_java_from_chars,
+            java::neon_java_to_chars,
+            java::neon_java_upper,
+            java::neon_java_lower,
+        ];
+        let _: extern "C" fn(i64) -> Reference = java::neon_java_text_i64;
+        let _: extern "C" fn(f32) -> Reference = java::neon_java_text_f32;
+        let _: extern "C" fn(f64) -> Reference = java::neon_java_text_f64;
+        let _: unsafe extern "C" fn(Reference) -> i32 = java::neon_java_is_number;
+        let _: unsafe extern "C" fn(Reference) -> f64 = java::neon_java_parse_f64;
 
         let described: Vec<_> = runtime::ALL
             .iter()
@@ -162,6 +221,20 @@ mod tests {
                 ("neon_math_cbrt", &[F64], Some(F64)),
                 ("neon_math_atan2", &[F64, F64], Some(F64)),
                 ("neon_java_pow", &[F64, F64], Some(F64)),
+                ("neon_java_print_string", &[Ref], None),
+                ("neon_java_fail", &[Ref], None),
+                ("neon_java_arguments", &[], Some(Ref)),
+                ("neon_java_join", &[Ref, Ref], Some(Ref)),
+                ("neon_java_slice", &[Ref, I32, I32], Some(Ref)),
+                ("neon_java_from_chars", &[Ref], Some(Ref)),
+                ("neon_java_to_chars", &[Ref], Some(Ref)),
+                ("neon_java_text_i64", &[I64], Some(Ref)),
+                ("neon_java_text_f32", &[F32], Some(Ref)),
+                ("neon_java_text_f64", &[F64], Some(Ref)),
+                ("neon_java_is_number", &[Ref], Some(I32)),
+                ("neon_java_parse_f64", &[Ref], Some(F64)),
+                ("neon_java_upper", &[Ref], Some(Ref)),
+                ("neon_java_lower", &[Ref], Some(Ref)),
             ]
         );
     }

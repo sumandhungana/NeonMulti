@@ -1,11 +1,13 @@
 //! Writes verified NIR as LLVM IR text.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use neon_abi::AbiType;
+use neon_abi::{AbiType, layout, runtime};
 use neon_nir::{
-    BinaryOp, BlockId, Constant, ConvertOp, FloatPredicate, Function, FunctionId, FunctionKind,
-    InstructionKind, IntPredicate, JumpTarget, Module, TerminatorKind, Type, ValueId,
+    BinaryOp, BlockId, Constant, ConvertOp, DataId, FloatPredicate, Function, FunctionId,
+    FunctionKind, HeapTypeId, HeapTypeKind, Instruction, InstructionKind, IntPredicate, JumpTarget,
+    Module, TerminatorKind, Type, ValueId,
 };
 
 use crate::CodegenError;
@@ -16,6 +18,11 @@ macro_rules! line {
         let _ = writeln!($output, $($format)*);
     }};
 }
+
+/// Managed references have an address space of their own. That does not affect the
+/// machine code, but keeps them apart from other addresses, as LLVM's support for
+/// garbage collection requires.
+const REFERENCE: &str = "ptr addrspace(1)";
 
 const INTRINSICS: &str = "\
 declare void @llvm.trap()
@@ -43,12 +50,7 @@ pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
         );
     }
     for global in module.globals() {
-        let Some(ty) = llvm_type(global.initial.ty()) else {
-            return Err(CodegenError::Unsupported {
-                function: global.name.clone(),
-                feature: "global variables with managed references are",
-            });
-        };
+        let ty = llvm_type(global.initial.ty());
         let initial = constant(global.initial);
         line!(
             output,
@@ -56,7 +58,13 @@ pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
             global_symbol(&global.name)
         );
     }
+    constant_arrays(&mut output, module);
     output.push_str(INTRINSICS);
+    line!(
+        output,
+        "declare {REFERENCE} @{}(i64, i64)",
+        runtime::ALLOCATE_ARRAY.symbol
+    );
     for function in module.functions() {
         if function.kind() != FunctionKind::Defined {
             declaration(&mut output, function)?;
@@ -81,11 +89,11 @@ fn declaration(output: &mut String, function: &Function) -> Result<(), CodegenEr
     let (Some(parameters), None | Some(Some(_))) = (parameters, result) else {
         return Err(CodegenError::Unsupported {
             function: function.name.clone(),
-            feature: "bool, i8, i16 and managed references in native function signatures are",
+            feature: "bool, i8 and i16 in native function signatures are",
         });
     };
     if function.kind() == FunctionKind::Runtime {
-        let matches = neon_abi::runtime::find(&function.name).is_some_and(|known| {
+        let matches = runtime::find(&function.name).is_some_and(|known| {
             known.parameters == parameters && known.result == result.flatten()
         });
         if !matches {
@@ -100,12 +108,12 @@ fn declaration(output: &mut String, function: &Function) -> Result<(), CodegenEr
     let types: Vec<&str> = signature
         .parameters
         .iter()
-        .filter_map(|&ty| llvm_type(ty))
+        .map(|&ty| llvm_type(ty))
         .collect();
     line!(
         output,
         "declare {} {}({})",
-        signature.result.and_then(llvm_type).unwrap_or("void"),
+        signature.result.map_or("void", llvm_type),
         symbol(function),
         types.join(", ")
     );
@@ -120,12 +128,13 @@ const fn abi_type(ty: Type) -> Option<AbiType> {
         Type::F32 => Some(AbiType::F32),
         Type::F64 => Some(AbiType::F64),
         Type::Ptr => Some(AbiType::Ptr),
-        Type::Bool | Type::I8 | Type::I16 | Type::Ref(_) => None,
+        Type::Ref(_) => Some(AbiType::Ref),
+        Type::Bool | Type::I8 | Type::I16 => None,
     }
 }
 
-const fn llvm_type(ty: Type) -> Option<&'static str> {
-    Some(match ty {
+const fn llvm_type(ty: Type) -> &'static str {
+    match ty {
         Type::Bool => "i1",
         Type::I8 => "i8",
         Type::I16 => "i16",
@@ -134,8 +143,8 @@ const fn llvm_type(ty: Type) -> Option<&'static str> {
         Type::F32 => "float",
         Type::F64 => "double",
         Type::Ptr => "ptr",
-        Type::Ref(_) => return None,
-    })
+        Type::Ref(_) => REFERENCE,
+    }
 }
 
 /// Returns the LLVM name of a function. Definitions get a prefix so that they
@@ -146,6 +155,71 @@ fn symbol(function: &Function) -> String {
     } else {
         format!("@{}", quoted(&function.name))
     }
+}
+
+/// Writes the arrays that `data_array` instructions refer to, laid out like those on
+/// the heap.
+fn constant_arrays(output: &mut String, module: &Module) {
+    let mut written = HashSet::new();
+    let instructions = module
+        .functions()
+        .iter()
+        .flat_map(Function::blocks)
+        .flat_map(|block| &block.instructions);
+    for instruction in instructions {
+        let InstructionKind::DataArray { heap_type, data } = instruction.kind else {
+            continue;
+        };
+        if !written.insert((heap_type, data)) {
+            continue;
+        }
+        let (Some(name), Some(bytes), Some(HeapTypeKind::Array(element))) = (
+            array_name(module, heap_type, data),
+            module.data(data).map(|data| &data.bytes),
+            module.heap_type(heap_type).map(|ty| &ty.kind),
+        ) else {
+            continue;
+        };
+        // Elements are written as integers, since only their bits matter.
+        let size = element.number_size().unwrap_or(1);
+        let bits = size * 8;
+        let elements: Vec<String> = bytes
+            .chunks(size)
+            .map(|bytes| {
+                let value = bytes
+                    .iter()
+                    .rev()
+                    .fold(0_u64, |value, &byte| value << 8 | u64::from(byte));
+                format!("i{bits} {value}")
+            })
+            .collect();
+        let count = elements.len();
+        let elements = if elements.is_empty() {
+            "zeroinitializer".to_owned()
+        } else {
+            format!("[{}]", elements.join(", "))
+        };
+        // Not `unnamed_addr`, because programs can compare references.
+        line!(
+            output,
+            "{name} = private constant {{ i64, i64, [{count} x i{bits}] }} \
+             {{ i64 0, i64 {count}, [{count} x i{bits}] {elements} }}, align 8"
+        );
+    }
+}
+
+fn array_name(module: &Module, heap_type: HeapTypeId, data: DataId) -> Option<String> {
+    let heap_type = &module.heap_type(heap_type)?.name;
+    let data = &module.data(data)?.name;
+    // The length keeps names with dots in them apart.
+    let name = format!("array.{}.{heap_type}.{data}", heap_type.len());
+    Some(format!("@{}", quoted(&name)))
+}
+
+/// Writes a constant array where it is used.
+fn array_symbol(module: &Module, heap_type: HeapTypeId, data: DataId) -> Option<String> {
+    let name = array_name(module, heap_type, data)?;
+    Some(format!("addrspacecast (ptr {name} to {REFERENCE})"))
 }
 
 fn global_symbol(name: &str) -> String {
@@ -224,10 +298,22 @@ impl<'a> FunctionEmitter<'a> {
         {
             return Err(CodegenError::InvalidMain);
         }
-        if function.values().iter().any(|value| value.ty.is_managed()) {
+        let is_object = |instruction: &Instruction| {
+            matches!(
+                instruction.kind,
+                InstructionKind::NewObject(_)
+                    | InstructionKind::GetField { .. }
+                    | InstructionKind::SetField { .. }
+            )
+        };
+        if function
+            .blocks()
+            .iter()
+            .any(|block| block.instructions.iter().any(is_object))
+        {
             return Err(CodegenError::Unsupported {
                 function: function.name.clone(),
-                feature: "managed objects and arrays are",
+                feature: "managed objects are",
             });
         }
         let mut operands: Vec<String> = (0..function.values().len())
@@ -245,6 +331,9 @@ impl<'a> FunctionEmitter<'a> {
                     .data(data)
                     .map(|data| format!("@{}", quoted(&format!("data.{}", data.name))))
                     .unwrap_or_default(),
+                InstructionKind::DataArray { heap_type, data } => {
+                    array_symbol(module, heap_type, data).unwrap_or_default()
+                }
                 _ => continue,
             };
             if let Some(result) = instruction.result {
@@ -283,7 +372,7 @@ impl<'a> FunctionEmitter<'a> {
         } else {
             "internal "
         };
-        let result = function.signature().result.map_or("void", |ty| self.ty(ty));
+        let result = function.signature().result.map_or("void", llvm_type);
         let parameters: Vec<String> = function
             .parameters()
             .iter()
@@ -322,12 +411,6 @@ impl<'a> FunctionEmitter<'a> {
         Ok(())
     }
 
-    #[allow(clippy::unused_self, reason = "keeps type lookups uniform")]
-    fn ty(&self, ty: Type) -> &'static str {
-        // Managed types were rejected on construction.
-        llvm_type(ty).unwrap_or("ptr")
-    }
-
     fn operand(&self, value: ValueId) -> String {
         self.operands[value.as_u32() as usize].clone()
     }
@@ -339,7 +422,7 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn type_of(&self, value: ValueId) -> &'static str {
-        self.ty(self.nir_type(value))
+        llvm_type(self.nir_type(value))
     }
 
     /// Writes a value with its type, as in `i32 %v1`.
@@ -380,11 +463,11 @@ impl<'a> FunctionEmitter<'a> {
             InstructionKind::Safepoint => {}
             InstructionKind::Binary { op, lhs, rhs } => self.binary(&name, op, lhs, rhs),
             InstructionKind::Convert { op, ty, operand } => {
-                self.convert(&name, op, self.ty(ty), operand);
+                self.convert(&name, op, llvm_type(ty), operand);
             }
             InstructionKind::GetGlobal(global) => {
                 if let Some(global) = self.module.global(global) {
-                    let ty = self.ty(global.initial.ty());
+                    let ty = llvm_type(global.initial.ty());
                     let global = global_symbol(&global.name);
                     line!(self.code, "  {name} = load {ty}, ptr {global}");
                 }
@@ -425,33 +508,105 @@ impl<'a> FunctionEmitter<'a> {
                 ref arguments,
             } => self.call(&name, callee, arguments),
             InstructionKind::StackAlloc(ty) => {
-                line!(self.allocations, "  {name} = alloca {}", self.ty(ty));
+                line!(self.allocations, "  {name} = alloca {}", llvm_type(ty));
             }
             InstructionKind::Load { ty, address } => {
-                let (ty, address) = (self.ty(ty), self.operand(address));
+                let (ty, address) = (llvm_type(ty), self.operand(address));
                 line!(self.code, "  {name} = load {ty}, ptr {address}");
             }
             InstructionKind::Store { address, value } => {
                 let (value, address) = (self.typed(value), self.operand(address));
                 line!(self.code, "  store {value}, ptr {address}");
             }
+            InstructionKind::NewArray { heap_type, length } => {
+                let length = self.operand(length);
+                let is_negative = self.compute(&format!("icmp slt i64 {length}, 0"));
+                self.trap_if(&is_negative);
+                let element = self.element_type(heap_type);
+                // The size of an element is the distance between two.
+                line!(
+                    self.code,
+                    "  {name} = call {REFERENCE} @{}(i64 {length}, i64 ptrtoint \
+                     (ptr getelementptr ({element}, ptr null, i64 1) to i64))",
+                    runtime::ALLOCATE_ARRAY.symbol
+                );
+            }
+            InstructionKind::DataArray { .. } => {}
+            InstructionKind::ArrayLength(array) => {
+                let array = self.operand(array);
+                let length = self.array_length(&array);
+                line!(self.code, "  {name} = add i64 {length}, 0");
+            }
+            InstructionKind::ArrayGet { array, index } => {
+                let (element, address) = self.element(array, index);
+                line!(
+                    self.code,
+                    "  {name} = load {element}, {REFERENCE} {address}"
+                );
+            }
+            InstructionKind::ArraySet {
+                array,
+                index,
+                value,
+            } => {
+                let (_, address) = self.element(array, index);
+                let value = self.typed(value);
+                line!(self.code, "  store {value}, {REFERENCE} {address}");
+            }
             InstructionKind::NewObject(_)
             | InstructionKind::GetField { .. }
-            | InstructionKind::SetField { .. }
-            | InstructionKind::NewArray { .. }
-            | InstructionKind::ArrayLength(_)
-            | InstructionKind::ArrayGet { .. }
-            | InstructionKind::ArraySet { .. } => {
-                unreachable!("functions with managed values are rejected on construction")
+            | InstructionKind::SetField { .. } => {
+                unreachable!("functions that use objects are rejected on construction")
             }
         }
+    }
+
+    /// The LLVM type of an array type's elements.
+    fn element_type(&self, heap_type: HeapTypeId) -> &'static str {
+        match self.module.heap_type(heap_type).map(|ty| &ty.kind) {
+            Some(HeapTypeKind::Array(element)) => llvm_type(*element),
+            _ => "i8",
+        }
+    }
+
+    /// Reads the length of an array, trapping if the reference is null.
+    fn array_length(&mut self, array: &str) -> String {
+        let is_null = self.compute(&format!("icmp eq {REFERENCE} {array}, null"));
+        self.trap_if(&is_null);
+        let offset = layout::ARRAY_LENGTH;
+        let address = self.compute(&format!(
+            "getelementptr inbounds i8, {REFERENCE} {array}, i64 {offset}"
+        ));
+        self.compute(&format!("load i64, {REFERENCE} {address}"))
+    }
+
+    /// Computes the address of an array element, trapping if there is none, and
+    /// returns it with the element's type.
+    fn element(&mut self, array: ValueId, index: ValueId) -> (&'static str, String) {
+        let element = match self.nir_type(array) {
+            Type::Ref(heap_type) => self.element_type(heap_type),
+            _ => "i8",
+        };
+        let (array, index) = (self.operand(array), self.operand(index));
+        let length = self.array_length(&array);
+        // As unsigned numbers, negative indices are too large as well.
+        let is_outside = self.compute(&format!("icmp uge i64 {index}, {length}"));
+        self.trap_if(&is_outside);
+        let offset = layout::ARRAY_ELEMENTS;
+        let elements = self.compute(&format!(
+            "getelementptr inbounds i8, {REFERENCE} {array}, i64 {offset}"
+        ));
+        let address = self.compute(&format!(
+            "getelementptr inbounds {element}, {REFERENCE} {elements}, i64 {index}"
+        ));
+        (element, address)
     }
 
     fn call(&mut self, name: &str, callee: FunctionId, arguments: &[ValueId]) {
         let Some(callee) = self.module.function(callee) else {
             return;
         };
-        let result = callee.signature().result.map_or("void", |ty| self.ty(ty));
+        let result = callee.signature().result.map_or("void", llvm_type);
         let arguments: Vec<String> = arguments.iter().map(|&value| self.typed(value)).collect();
         let assignment = if name.is_empty() {
             String::new()
@@ -467,7 +622,7 @@ impl<'a> FunctionEmitter<'a> {
 
     fn binary(&mut self, name: &str, op: BinaryOp, lhs: ValueId, rhs: ValueId) {
         let nir_type = self.nir_type(lhs);
-        let ty = self.ty(nir_type);
+        let ty = llvm_type(nir_type);
         let lhs = self.operand(lhs);
         let mut rhs = self.operand(rhs);
         if matches!(

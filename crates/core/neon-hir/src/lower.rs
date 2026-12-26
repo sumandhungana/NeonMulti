@@ -8,11 +8,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 
-use neon_abi::AbiType;
 use neon_abi::runtime::{self, RuntimeFunction};
 use neon_nir::{
-    BlockId, Constant, DataId, FunctionId, GlobalId, Instruction, InstructionKind, IntPredicate,
-    JumpTarget, Module, Signature, SourceLocation, Terminator, TerminatorKind, Type, ValueId,
+    BlockId, Constant, DataId, Field, FunctionId, GlobalId, HeapType, HeapTypeId, HeapTypeKind,
+    Instruction, InstructionKind, IntPredicate, JumpTarget, Module, Signature, SourceLocation,
+    Terminator, TerminatorKind, Type, ValueId,
 };
 
 use crate::{
@@ -63,29 +63,30 @@ pub fn lower(program: &Program) -> Result<Module, LowerError> {
     for path in &program.source_files {
         module.metadata.add_source_file(&**path);
     }
-    let functions: Vec<FunctionId> = program
-        .functions
-        .iter()
-        .map(|function| {
-            let parameters = function.locals[..function.parameter_count]
-                .iter()
-                .map(|local| local.ty);
-            let signature = Signature::new(parameters, function.result);
-            module.add_function(neon_nir::Function::new(&*function.name, signature))
-        })
-        .collect();
-    let globals = program
-        .globals
-        .iter()
-        .map(|global| module.add_global(&*global.name, global.initial))
-        .collect();
     let mut shared = Shared {
+        program,
         module,
-        globals,
-        functions,
+        heap_types: vec![None; program.heap_types.len()],
+        globals: Vec::new(),
+        functions: Vec::new(),
         runtime: HashMap::new(),
         data: HashMap::new(),
     };
+    for global in &program.globals {
+        let initial = shared.constant(global.initial);
+        let global = shared.module.add_global(&*global.name, initial);
+        shared.globals.push(global);
+    }
+    for function in &program.functions {
+        let parameters: Vec<Type> = function.locals[..function.parameter_count]
+            .iter()
+            .map(|local| shared.ty(local.ty))
+            .collect();
+        let signature = Signature::new(parameters, function.result.map(|ty| shared.ty(ty)));
+        let function = neon_nir::Function::new(&*function.name, signature);
+        let function = shared.module.add_function(function);
+        shared.functions.push(function);
+    }
 
     for (index, function) in program.functions.iter().enumerate() {
         let id = shared.functions[index];
@@ -96,7 +97,7 @@ pub fn lower(program: &Program) -> Result<Module, LowerError> {
     }
 
     if !program.entry.is_empty() {
-        let flush = shared.runtime(&runtime::FLUSH);
+        let flush = shared.runtime(&runtime::FLUSH, Signature::new([], None));
         let mut main = neon_nir::Function::new("main", Signature::new([], Some(Type::I32)));
         let block = main.add_block("entry");
         for entry in &program.entry {
@@ -115,8 +116,11 @@ pub fn lower(program: &Program) -> Result<Module, LowerError> {
 }
 
 /// What the functions of a program have in common.
-struct Shared {
+struct Shared<'a> {
+    program: &'a Program,
     module: Module,
+    /// Indexed by HIR heap type. `None` until it is used.
+    heap_types: Vec<Option<HeapTypeId>>,
     /// Indexed by HIR global.
     globals: Vec<GlobalId>,
     /// Indexed by HIR function.
@@ -125,15 +129,56 @@ struct Shared {
     data: HashMap<Vec<u8>, DataId>,
 }
 
-impl Shared {
+impl Shared<'_> {
     /// Returns a runtime function, declaring it on first use.
-    fn runtime(&mut self, function: &RuntimeFunction) -> FunctionId {
+    fn runtime(&mut self, function: &RuntimeFunction, signature: Signature) -> FunctionId {
         let module = &mut self.module;
         *self.runtime.entry(function.symbol).or_insert_with(|| {
-            let parameters = function.parameters.iter().map(|&ty| nir_type(ty));
-            let signature = Signature::new(parameters, function.result.map(nir_type));
             module.add_function(neon_nir::Function::runtime(function.symbol, signature))
         })
+    }
+
+    /// Translates a type, whose heap type the module may not have yet.
+    fn ty(&mut self, ty: Type) -> Type {
+        match ty {
+            Type::Ref(heap_type) => Type::Ref(self.heap_type(heap_type)),
+            other => other,
+        }
+    }
+
+    fn heap_type(&mut self, id: HeapTypeId) -> HeapTypeId {
+        let index = id.as_u32() as usize;
+        if let Some(id) = self.heap_types[index] {
+            return id;
+        }
+        // Registered before its parts, which may refer back to it.
+        let source = &self.program.heap_types[index];
+        let id = self.module.add_heap_type(HeapType::opaque(&*source.name));
+        self.heap_types[index] = Some(id);
+        let kind = match &source.kind {
+            HeapTypeKind::Opaque => HeapTypeKind::Opaque,
+            HeapTypeKind::Array(element) => HeapTypeKind::Array(self.ty(*element)),
+            HeapTypeKind::Object(fields) => HeapTypeKind::Object(
+                fields
+                    .iter()
+                    .map(|field| Field {
+                        name: field.name.clone(),
+                        ty: self.ty(field.ty),
+                    })
+                    .collect(),
+            ),
+        };
+        if let Some(heap_type) = self.module.heap_type_mut(id) {
+            heap_type.kind = kind;
+        }
+        id
+    }
+
+    fn constant(&mut self, constant: Constant) -> Constant {
+        match constant {
+            Constant::NullRef(heap_type) => Constant::NullRef(self.heap_type(heap_type)),
+            other => other,
+        }
     }
 
     /// Returns constant data with the given contents, sharing equal ones.
@@ -145,16 +190,6 @@ impl Shared {
         let id = self.module.add_data(name, bytes);
         self.data.insert(bytes.to_vec(), id);
         id
-    }
-}
-
-const fn nir_type(ty: AbiType) -> Type {
-    match ty {
-        AbiType::I32 => Type::I32,
-        AbiType::I64 => Type::I64,
-        AbiType::F32 => Type::F32,
-        AbiType::F64 => Type::F64,
-        AbiType::Ptr => Type::Ptr,
     }
 }
 
@@ -194,8 +229,8 @@ struct LoopTargets {
     continue_to: Option<Join>,
 }
 
-struct FunctionLowering<'a> {
-    shared: &'a mut Shared,
+struct FunctionLowering<'a, 's> {
+    shared: &'s mut Shared<'a>,
     source: &'a Function,
     function: neon_nir::Function,
     /// The block being filled, or `None` where control cannot reach.
@@ -205,8 +240,8 @@ struct FunctionLowering<'a> {
     location: Option<SourceLocation>,
 }
 
-impl<'a> FunctionLowering<'a> {
-    fn new(shared: &'a mut Shared, source: &'a Function, id: FunctionId) -> Self {
+impl<'a, 's> FunctionLowering<'a, 's> {
+    fn new(shared: &'s mut Shared<'a>, source: &'a Function, id: FunctionId) -> Self {
         let function = shared.module.functions()[id.as_u32() as usize].clone();
         Self {
             shared,
@@ -239,6 +274,7 @@ impl<'a> FunctionLowering<'a> {
     // Emission. Nothing is emitted where control cannot reach.
 
     fn push(&mut self, kind: InstructionKind, ty: Type) -> ValueId {
+        let ty = self.shared.ty(ty);
         let result = self.function.add_value(ty);
         self.push_instruction(kind, Some(result));
         result
@@ -258,17 +294,14 @@ impl<'a> FunctionLowering<'a> {
     }
 
     fn constant(&mut self, constant: Constant) -> ValueId {
-        self.push(InstructionKind::Const(constant), constant.ty())
+        let ty = constant.ty();
+        let constant = self.shared.constant(constant);
+        self.push(InstructionKind::Const(constant), ty)
     }
 
     fn data(&mut self, bytes: &[u8]) -> ValueId {
         let data = self.shared.data(bytes);
         self.push(InstructionKind::DataAddress(data), Type::Ptr)
-    }
-
-    fn runtime_call(&mut self, function: &RuntimeFunction, arguments: Vec<ValueId>) {
-        let callee = self.shared.runtime(function);
-        self.push_instruction(InstructionKind::RuntimeCall { callee, arguments }, None);
     }
 
     /// Ends the current block.
@@ -303,11 +336,13 @@ impl<'a> FunctionLowering<'a> {
             None => {
                 let block = self.function.add_block(join.name);
                 if let Some(ty) = join.result {
+                    let ty = self.shared.ty(ty);
                     self.function.add_block_parameter(block, ty);
                 }
                 for local in &join.changed {
                     let local = &self.source.locals[local.0];
-                    let parameter = self.function.add_block_parameter(block, local.ty);
+                    let ty = self.shared.ty(local.ty);
+                    let parameter = self.function.add_block_parameter(block, ty);
                     self.function.set_value_name(parameter, &*local.name);
                 }
                 *join.block.insert(block)
@@ -435,6 +470,7 @@ impl<'a> FunctionLowering<'a> {
                 self.loops.insert(position, targets);
                 result?;
             }
+            Statement::Unreachable => self.terminate(TerminatorKind::Unreachable),
             Statement::Return(value) => {
                 let value = match value {
                     Some(value) => Some(self.value(value)?),
@@ -635,9 +671,45 @@ impl<'a> FunctionLowering<'a> {
                 self.statements(statements)?;
                 return self.expression(value);
             }
+            ExpressionKind::NewArray(heap_type, length) => {
+                let heap_type = self.shared.heap_type(*heap_type);
+                let length = self.value(length)?;
+                InstructionKind::NewArray { heap_type, length }
+            }
+            ExpressionKind::DataArray(heap_type, bytes) => {
+                let heap_type = self.shared.heap_type(*heap_type);
+                let data = self.shared.data(bytes);
+                InstructionKind::DataArray { heap_type, data }
+            }
+            ExpressionKind::ArrayLength(array) => InstructionKind::ArrayLength(self.value(array)?),
+            ExpressionKind::ArrayGet(array, index) => {
+                let array = self.value(array)?;
+                let index = self.value(index)?;
+                InstructionKind::ArrayGet { array, index }
+            }
+            ExpressionKind::ArraySet(array, index, value) => {
+                let array = self.value(array)?;
+                let index = self.value(index)?;
+                let value = self.value(value)?;
+                let kind = InstructionKind::ArraySet {
+                    array,
+                    index,
+                    value,
+                };
+                self.push_instruction(kind, None);
+                return Ok(Some(value));
+            }
             ExpressionKind::RuntimeCall(function, arguments) => {
+                let parameters: Vec<Type> = arguments
+                    .iter()
+                    .filter_map(|argument| argument.ty)
+                    .map(|ty| self.shared.ty(ty))
+                    .collect();
+                let result = expression.ty.map(|ty| self.shared.ty(ty));
                 let arguments = self.arguments(arguments)?;
-                let callee = self.shared.runtime(function);
+                let callee = self
+                    .shared
+                    .runtime(function, Signature::new(parameters, result));
                 InstructionKind::RuntimeCall { callee, arguments }
             }
             ExpressionKind::And(lhs, rhs) => return self.short_circuit(lhs, rhs, false).map(Some),
@@ -759,7 +831,10 @@ impl<'a> FunctionLowering<'a> {
         let length = self.constant(Constant::I64(
             i64::try_from(message.len()).unwrap_or(i64::MAX),
         ));
-        self.runtime_call(&runtime::FAIL, vec![text, length]);
+        let signature = Signature::new([Type::Ptr, Type::I64], None);
+        let callee = self.shared.runtime(&runtime::FAIL, signature);
+        let arguments = vec![text, length];
+        self.push_instruction(InstructionKind::RuntimeCall { callee, arguments }, None);
         self.terminate(TerminatorKind::Unreachable);
         self.block = Some(next);
     }
@@ -795,7 +870,10 @@ fn assigned_in(statements: &[Statement], assigned: &mut BTreeSet<LocalId>) {
                     assigned_in(&case.body, assigned);
                 }
             }
-            Statement::Break(_) | Statement::Continue(_) | Statement::Return(None) => {}
+            Statement::Break(_)
+            | Statement::Continue(_)
+            | Statement::Unreachable
+            | Statement::Return(None) => {}
         }
     }
 }
@@ -811,6 +889,7 @@ fn assigned_in_loop(statement: &Loop, assigned: &mut BTreeSet<LocalId>) {
 fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<LocalId>) {
     match &expression.kind {
         ExpressionKind::Constant(_)
+        | ExpressionKind::DataArray(..)
         | ExpressionKind::Data(_)
         | ExpressionKind::Local(_)
         | ExpressionKind::Global(_) => {}
@@ -829,15 +908,20 @@ fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<Local
         | ExpressionKind::CheckedDivide { lhs, rhs, .. }
         | ExpressionKind::CompareInt(_, lhs, rhs)
         | ExpressionKind::CompareFloat(_, lhs, rhs)
+        | ExpressionKind::ArrayGet(lhs, rhs)
         | ExpressionKind::And(lhs, rhs)
         | ExpressionKind::Or(lhs, rhs) => {
             assigned_in_expression(lhs, assigned);
             assigned_in_expression(rhs, assigned);
         }
-        ExpressionKind::FloatNegate(operand) | ExpressionKind::Convert(_, operand) => {
+        ExpressionKind::FloatNegate(operand)
+        | ExpressionKind::Convert(_, operand)
+        | ExpressionKind::NewArray(_, operand)
+        | ExpressionKind::ArrayLength(operand) => {
             assigned_in_expression(operand, assigned);
         }
-        ExpressionKind::Conditional(condition, then_value, else_value) => {
+        ExpressionKind::Conditional(condition, then_value, else_value)
+        | ExpressionKind::ArraySet(condition, then_value, else_value) => {
             for operand in [condition, then_value, else_value] {
                 assigned_in_expression(operand, assigned);
             }

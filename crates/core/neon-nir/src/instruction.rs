@@ -327,6 +327,17 @@ pub enum InstructionKind {
         /// The number of elements, of type `i64`.
         length: ValueId,
     },
+    /// Produces a reference to a constant array, which must not be written to.
+    ///
+    /// The elements are given by constant data, with the low byte of each first.
+    /// Their type must be a number. The same type and data always give the same
+    /// reference.
+    DataArray {
+        /// The array type.
+        heap_type: HeapTypeId,
+        /// The elements.
+        data: DataId,
+    },
     /// Returns the number of elements in a managed array, as `i64`.
     ArrayLength(ValueId),
     /// Reads an element of a managed array.

@@ -85,6 +85,68 @@ fn division_by_zero_ends_java_programs_like_an_exception() {
     );
 }
 
+/// The messages are those of `java`, except that it adds details to a
+/// `NullPointerException`.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn failures_end_java_programs_like_exceptions() {
+    let failures = [
+        (
+            "int[] a = new int[3]; a[args.length + 3] = 1;",
+            "ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 3",
+        ),
+        (
+            "int[] a = new int[3]; a[args.length - 1]++;",
+            "ArrayIndexOutOfBoundsException: Index -1 out of bounds for length 3",
+        ),
+        (
+            "int[] a = new int[args.length - 1];",
+            "NegativeArraySizeException: -1",
+        ),
+        ("int[] a = null; a[1] = 1;", "NullPointerException"),
+        ("String s = null; s.length();", "NullPointerException"),
+        (
+            "\"abc\".charAt(3);",
+            "StringIndexOutOfBoundsException: Index 3 out of bounds for length 3",
+        ),
+        (
+            "\"abc\".substring(2, 1);",
+            "StringIndexOutOfBoundsException: Range [2, 1) out of bounds for length 3",
+        ),
+        (
+            "Integer.parseInt(\"x1\");",
+            "NumberFormatException: For input string: \"x1\"",
+        ),
+        (
+            "int[] a = {1}; a[5] = 1 / args.length;",
+            "ArithmeticException: / by zero",
+        ),
+    ];
+    thread::scope(|scope| {
+        for (index, (code, message)) in failures.into_iter().enumerate() {
+            scope.spawn(move || {
+                let body = format!("public static void main(String[] args) {{ {code} }}");
+                let output = run_java(&format!("Failure{index}"), &body);
+                assert_eq!(output.status.code(), Some(1), "{code}");
+                let expected = format!("Exception in thread \"main\" java.lang.{message}\n");
+                assert_eq!(text(&output.stderr), expected, "{code}");
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn arguments_reach_the_program() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("Echo.java");
+    let source = "class Echo { public static void main(String[] args) {
+        for (String a : args) System.out.print(a + \"|\"); } }";
+    fs::write(&path, source).expect("source can be written");
+    let path = path.to_str().expect("path is Unicode");
+    let output = neon(&["run", path, "a b", "--trace", "", "\u{e9}\u{1f600}\"", "-o"]);
+    assert_eq!(text(&output.stdout), "a b|--trace||\u{e9}\u{1f600}\"|-o|");
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn division_by_zero_traps_in_nir() {

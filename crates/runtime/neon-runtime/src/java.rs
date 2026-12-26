@@ -2,7 +2,8 @@
 
 use std::fmt::{Display, LowerExp};
 
-use crate::print;
+use crate::array::{Reference, elements, from_parts, from_slice};
+use crate::{fail, print, print_utf16};
 
 /// Implements `neon_abi::runtime::JAVA_PRINT_F32`.
 #[unsafe(no_mangle)]
@@ -24,6 +25,235 @@ pub extern "C" fn neon_java_pow(base: f64, exponent: f64) -> f64 {
         return f64::NAN;
     }
     base.powf(exponent)
+}
+
+// Strings are arrays of UTF-16 code units. The functions below share this contract:
+// each reference must be null or refer to an array of 16-bit elements.
+
+/// Views the code units of a string.
+///
+/// # Safety
+///
+/// See above. Strings never change, but arrays of characters can.
+unsafe fn units<'a>(string: Reference) -> &'a [u16] {
+    // SAFETY: guaranteed by the caller.
+    unsafe { elements(string) }
+}
+
+fn string(text: &str) -> Reference {
+    from_slice(&text.encode_utf16().collect::<Vec<_>>())
+}
+
+/// Implements `neon_abi::runtime::JAVA_PRINT_STRING`.
+///
+/// # Safety
+///
+/// `string` must be a string or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_print_string(string: Reference) {
+    if string.is_none() {
+        print("null");
+    } else {
+        // SAFETY: guaranteed by the caller.
+        print_utf16(unsafe { units(string) });
+    }
+}
+
+/// Implements `neon_abi::runtime::JAVA_FAIL`.
+///
+/// # Safety
+///
+/// `message` must be a string or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_fail(message: Reference) {
+    // SAFETY: guaranteed by the caller.
+    let message = String::from_utf16_lossy(unsafe { units(message) });
+    fail(&format!("Exception in thread \"main\" {message}"))
+}
+
+/// Implements `neon_abi::runtime::JAVA_ARGUMENTS`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_arguments() -> Reference {
+    let arguments: Vec<Reference> = std::env::args_os()
+        .skip(1)
+        .map(|argument| string(&argument.to_string_lossy()))
+        .collect();
+    from_slice(&arguments)
+}
+
+/// Implements `neon_abi::runtime::JAVA_JOIN`.
+///
+/// # Safety
+///
+/// `left` and `right` must be strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_join(left: Reference, right: Reference) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    let (left, right) = unsafe { (units(left), units(right)) };
+    if i32::try_from(left.len() + right.len()).is_err() {
+        fail(
+            "Exception in thread \"main\" java.lang.OutOfMemoryError: Overflow: String length out of range",
+        );
+    }
+    from_parts([left, right])
+}
+
+/// Implements `neon_abi::runtime::JAVA_SLICE`.
+///
+/// # Safety
+///
+/// `string` must be a string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_slice(string: Reference, start: i32, length: i32) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    let units = unsafe { units(string) };
+    let range = usize::try_from(start)
+        .ok()
+        .zip(usize::try_from(length).ok())
+        .and_then(|(start, length)| units.get(start..start.checked_add(length)?));
+    from_slice(range.unwrap_or_default())
+}
+
+/// Implements `neon_abi::runtime::JAVA_FROM_CHARS`.
+///
+/// # Safety
+///
+/// `characters` must be an array of characters.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_from_chars(characters: Reference) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    from_slice(unsafe { units(characters) })
+}
+
+/// Implements `neon_abi::runtime::JAVA_TO_CHARS`.
+///
+/// # Safety
+///
+/// `string` must be a string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_to_chars(string: Reference) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    from_slice(unsafe { units(string) })
+}
+
+/// Implements `neon_abi::runtime::JAVA_TEXT_I64`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_text_i64(value: i64) -> Reference {
+    // Long enough for the smallest number with its sign.
+    let mut units = [0; 20];
+    let mut start = units.len();
+    let mut rest = value.unsigned_abs();
+    loop {
+        start -= 1;
+        // A digit always fits.
+        units[start] = u16::from(b'0') + u16::try_from(rest % 10).unwrap_or(0);
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        start -= 1;
+        units[start] = u16::from(b'-');
+    }
+    from_slice(&units[start..])
+}
+
+/// Implements `neon_abi::runtime::JAVA_TEXT_F32`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_text_f32(value: f32) -> Reference {
+    string(&format_float(value, value.abs().into()))
+}
+
+/// Implements `neon_abi::runtime::JAVA_TEXT_F64`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_text_f64(value: f64) -> Reference {
+    string(&format_float(value, value.abs()))
+}
+
+/// Implements `neon_abi::runtime::JAVA_IS_NUMBER`.
+///
+/// # Safety
+///
+/// `text` must be a string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_is_number(text: Reference) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    parse_double(unsafe { units(text) }).is_some().into()
+}
+
+/// Implements `neon_abi::runtime::JAVA_PARSE_F64`.
+///
+/// # Safety
+///
+/// `text` must be a string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_parse_f64(text: Reference) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    parse_double(unsafe { units(text) }).unwrap_or(f64::NAN)
+}
+
+/// Parses a decimal number like `Double.parseDouble`.
+fn parse_double(units: &[u16]) -> Option<f64> {
+    let text = String::from_utf16(units).ok()?;
+    let text = text.trim_matches(|c| c <= ' ');
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    match digits {
+        "NaN" => return Some(f64::NAN),
+        "Infinity" => return text.replace("Infinity", "inf").parse().ok(),
+        _ => {}
+    }
+    let digits = digits.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(digits);
+    // Rust also accepts names such as `inf`, which Java does not.
+    let is_decimal = digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'));
+    if !is_decimal {
+        return None;
+    }
+    let value: f64 = digits.parse().ok()?;
+    Some(if text.starts_with('-') { -value } else { value })
+}
+
+/// Implements `neon_abi::runtime::JAVA_UPPER`.
+///
+/// # Safety
+///
+/// `text` must be a string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_upper(text: Reference) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    map_text(unsafe { units(text) }, str::to_uppercase)
+}
+
+/// Implements `neon_abi::runtime::JAVA_LOWER`.
+///
+/// # Safety
+///
+/// `text` must be a string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_lower(text: Reference) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    map_text(unsafe { units(text) }, str::to_lowercase)
+}
+
+/// Applies a function to text, leaving halves of characters as they are.
+fn map_text(units: &[u16], map: fn(&str) -> String) -> Reference {
+    let mut result = Vec::new();
+    let mut text = String::new();
+    for character in char::decode_utf16(units.iter().copied()) {
+        match character {
+            Ok(character) => text.push(character),
+            Err(error) => {
+                result.extend(map(&text).encode_utf16());
+                text.clear();
+                result.push(error.unpaired_surrogate());
+            }
+        }
+    }
+    result.extend(map(&text).encode_utf16());
+    from_slice(&result)
 }
 
 /// Formats a number like `Double.toString` and `Float.toString` since Java 19:
@@ -86,6 +316,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_doubles_like_java() {
+        let parse = |text: &str| parse_double(&text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(parse(" -1.5e3 "), Some(-1500.0));
+        assert_eq!(parse("+.5f"), Some(0.5));
+        assert_eq!(parse("1.D"), Some(1.0));
+        assert_eq!(parse("-Infinity"), Some(f64::NEG_INFINITY));
+        assert!(parse("NaN").is_some_and(f64::is_nan));
+        for text in [
+            "", " ", "x", "1x", "inf", "nan", ".", "1e", "--1", "1 2", "0x10",
+        ] {
+            assert_eq!(parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn formats_integers() {
+        for value in [0, 7, -1, 10, -120, i64::MAX, i64::MIN] {
+            // SAFETY: the function returns a string.
+            let text = unsafe { units(neon_java_text_i64(value)) };
+            assert_eq!(String::from_utf16_lossy(text), value.to_string());
+        }
+    }
 
     #[test]
     fn formats_doubles_like_java() {

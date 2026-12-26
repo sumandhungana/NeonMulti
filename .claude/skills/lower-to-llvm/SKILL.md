@@ -37,8 +37,8 @@ Reference for the version in use.
 - Emit unreachable NIR blocks correctly or leave them out, with their phi entries.
 - `stack_alloc` reserves memory until the function returns. One inside a loop must
   not grow the stack on each iteration, so emit it in the entry block.
-- Keep managed references distinguishable from `ptr` values, so that stack maps
-  can be added without redesigning the backend.
+- Managed references are `ptr addrspace(1)`, never plain `ptr`, so that stack maps
+  can be added without redesigning the backend. `neon_abi::layout` describes objects.
 - NIR names may contain any character. Quote or escape symbol names, and never
   depend on debug names being unique.
 - Write floating-point constants from their exact bits.

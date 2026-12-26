@@ -4,8 +4,7 @@
 //! same cases undefined. This crate adds the checks and adjustments that close
 //! the gap, so the result may be optimized freely.
 //!
-//! Managed objects and arrays are not supported yet, since there is no managed
-//! heap to put them on.
+//! Managed objects other than arrays are not supported yet.
 
 mod emit;
 

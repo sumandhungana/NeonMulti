@@ -16,6 +16,8 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [8](0008-shared-hir.md) | One HIR for all frontends | Proposed |
 | [9](0009-global-variables.md) | Global variables have their own instructions | Proposed |
 | [10](0010-java-library-in-java.md) | Write the Java library in Java | Proposed |
+| [11](0011-allocate-without-freeing.md) | Allocate managed memory without freeing it, for now | Proposed |
+| [12](0012-strings-are-arrays.md) | Strings are arrays of UTF-16 code units | Proposed |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 

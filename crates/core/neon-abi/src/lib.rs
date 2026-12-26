@@ -4,6 +4,7 @@
 //! This crate sits at the bottom of the dependency graph: both compiler and
 //! runtime crates may depend on it, and it depends on neither.
 
+pub mod layout;
 pub mod runtime;
 
 use std::fmt;
@@ -44,6 +45,9 @@ pub enum AbiType {
     F64,
     /// `void *`
     Ptr,
+    /// A reference to a managed object, or null. Arrays are laid out as described
+    /// in [`layout`].
+    Ref,
 }
 
 #[cfg(test)]

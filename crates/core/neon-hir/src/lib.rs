@@ -11,7 +11,10 @@
 mod lower;
 
 use neon_abi::runtime::RuntimeFunction;
-use neon_nir::{BinaryOp, Constant, ConvertOp, FloatPredicate, IntPredicate, SourceLocation, Type};
+use neon_nir::{
+    BinaryOp, Constant, ConvertOp, FloatPredicate, HeapType, HeapTypeId, IntPredicate,
+    SourceLocation, Type,
+};
 
 pub use lower::{LowerError, lower};
 
@@ -24,6 +27,9 @@ pub struct Program {
     pub source_files: Vec<String>,
     /// The functions, which [`FunctionIndex`] refers to by position.
     pub functions: Vec<Function>,
+    /// The managed types, which [`HeapTypeId`] refers to by position. Only those
+    /// that the program uses become part of the module.
+    pub heap_types: Vec<HeapType>,
     /// The global variables, which [`GlobalIndex`] refers to by position.
     pub globals: Vec<Global>,
     /// The functions to run when the program starts, in order. They take and
@@ -108,6 +114,9 @@ pub enum Statement {
     Break(LoopId),
     /// Starts the next iteration of a surrounding loop.
     Continue(LoopId),
+    /// Marks a place that control never reaches, such as after a call that does not
+    /// return.
+    Unreachable,
     /// Returns from the function.
     Return(Option<Expression>),
 }
@@ -183,6 +192,21 @@ pub enum ExpressionKind {
     /// Runs statements and then evaluates an expression. The statements must not
     /// always leave the sequence.
     Sequence(Vec<Statement>, Box<Expression>),
+    /// Creates an array with elements that are zero or null. The length is an `i64`
+    /// that must not be negative.
+    NewArray(HeapTypeId, Box<Expression>),
+    /// A constant array, as in [`InstructionKind::DataArray`].
+    ///
+    /// [`InstructionKind::DataArray`]: neon_nir::InstructionKind::DataArray
+    DataArray(HeapTypeId, Vec<u8>),
+    /// The length of an array, as an `i64`. The array must not be null.
+    ArrayLength(Box<Expression>),
+    /// An element of an array. The array must not be null, and the index, an `i64`,
+    /// must be within bounds.
+    ArrayGet(Box<Expression>, Box<Expression>),
+    /// Assigns an element of an array and produces its new value. The rules for
+    /// `ArrayGet` apply.
+    ArraySet(Box<Expression>, Box<Expression>, Box<Expression>),
     /// An arithmetic or bitwise operation.
     Binary(BinaryOp, Box<Expression>, Box<Expression>),
     /// An integer division or remainder that ends the program with a message if
@@ -199,7 +223,7 @@ pub enum ExpressionKind {
     },
     /// Flips the sign of a floating-point number.
     FloatNegate(Box<Expression>),
-    /// Compares integers or `bool`s.
+    /// Compares integers, `bool`s, or the identity of references.
     CompareInt(IntPredicate, Box<Expression>, Box<Expression>),
     /// Compares floating-point numbers.
     CompareFloat(FloatPredicate, Box<Expression>, Box<Expression>),

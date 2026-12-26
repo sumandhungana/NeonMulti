@@ -77,6 +77,11 @@ pub(crate) fn fold(mut expression: Expression) -> Expression {
         | ExpressionKind::AssignGlobal(..)
         | ExpressionKind::ExchangeGlobal(..)
         | ExpressionKind::Sequence(..)
+        | ExpressionKind::NewArray(..)
+        | ExpressionKind::DataArray(..)
+        | ExpressionKind::ArrayLength(_)
+        | ExpressionKind::ArrayGet(..)
+        | ExpressionKind::ArraySet(..)
         | ExpressionKind::RuntimeCall(..)
         | ExpressionKind::Call(..) => None,
     };

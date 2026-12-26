@@ -131,6 +131,15 @@ entry:
 }
 
 #[test]
+fn round_trips_constant_arrays() {
+    let text = "module m\n\ntype $S = array i16\n\ndata &d = \"abcd\"\n\n\
+                function @f() -> ref $S {\nentry:\n    %0 = data_array $S, &d\n    return %0\n}\n";
+    let module = parse(text);
+    verify_module(&module).unwrap();
+    assert_eq!(module.to_string(), text);
+}
+
+#[test]
 fn round_trips_globals() {
     let text = r#"module m
 

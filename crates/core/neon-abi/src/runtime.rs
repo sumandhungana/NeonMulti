@@ -3,7 +3,7 @@
 //! `neon-runtime` implements them with the C calling convention. Compiler crates
 //! use these descriptions to declare and check calls.
 
-use crate::AbiType::{self, F32, F64, I32, I64, Ptr};
+use crate::AbiType::{self, F32, F64, I32, I64, Ptr, Ref};
 
 /// The interface of a runtime function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +108,67 @@ pub const MATH_ATAN2: RuntimeFunction = math("neon_math_atan2", &[F64, F64]);
 /// Raises a number to a power, with Java's rules for NaN and infinity.
 pub const JAVA_POW: RuntimeFunction = math("neon_java_pow", &[F64, F64]);
 
-/// Every runtime function.
+const fn java(
+    symbol: &'static str,
+    parameters: &'static [AbiType],
+    result: AbiType,
+) -> RuntimeFunction {
+    RuntimeFunction {
+        symbol,
+        parameters,
+        result: Some(result),
+    }
+}
+
+/// Prints a Java string, or `null`.
+pub const JAVA_PRINT_STRING: RuntimeFunction = procedure("neon_java_print_string", &[Ref]);
+
+/// Ends the program like an uncaught exception, described by a string. Does not
+/// return.
+pub const JAVA_FAIL: RuntimeFunction = procedure("neon_java_fail", &[Ref]);
+
+/// Returns the program's arguments as an array of strings.
+pub const JAVA_ARGUMENTS: RuntimeFunction = java("neon_java_arguments", &[], Ref);
+
+/// Joins two strings, neither of which is null, into a new one.
+pub const JAVA_JOIN: RuntimeFunction = java("neon_java_join", &[Ref, Ref], Ref);
+
+/// Copies part of a string (offset, length), which must be within it.
+pub const JAVA_SLICE: RuntimeFunction = java("neon_java_slice", &[Ref, I32, I32], Ref);
+
+/// Copies an array of characters into a new string.
+pub const JAVA_FROM_CHARS: RuntimeFunction = java("neon_java_from_chars", &[Ref], Ref);
+
+/// Copies a string into a new array of characters.
+pub const JAVA_TO_CHARS: RuntimeFunction = java("neon_java_to_chars", &[Ref], Ref);
+
+/// Converts an integer to a string.
+pub const JAVA_TEXT_I64: RuntimeFunction = java("neon_java_text_i64", &[I64], Ref);
+
+/// Converts a `float` to a string.
+pub const JAVA_TEXT_F32: RuntimeFunction = java("neon_java_text_f32", &[F32], Ref);
+
+/// Converts a `double` to a string.
+pub const JAVA_TEXT_F64: RuntimeFunction = java("neon_java_text_f64", &[F64], Ref);
+
+/// Returns 1 if a string is a valid decimal number for `JAVA_PARSE_F64`, or else 0.
+pub const JAVA_IS_NUMBER: RuntimeFunction = java("neon_java_is_number", &[Ref], I32);
+
+/// Converts a string to the nearest `double`.
+pub const JAVA_PARSE_F64: RuntimeFunction = java("neon_java_parse_f64", &[Ref], F64);
+
+/// Converts a string to upper case.
+pub const JAVA_UPPER: RuntimeFunction = java("neon_java_upper", &[Ref], Ref);
+
+/// Converts a string to lower case.
+pub const JAVA_LOWER: RuntimeFunction = java("neon_java_lower", &[Ref], Ref);
+
+/// Creates a managed array (length, element size in bytes) filled with zeros. The
+/// length must not be negative. Only code generators call this, so it is not part of
+/// [`ALL`].
+pub const ALLOCATE_ARRAY: RuntimeFunction = java("neon_allocate_array", &[I64, I64], Ref);
+
+/// Every runtime function that NIR can call.
 pub const ALL: &[RuntimeFunction] = &[
     FLUSH,
     FAIL,
@@ -135,6 +195,20 @@ pub const ALL: &[RuntimeFunction] = &[
     MATH_CBRT,
     MATH_ATAN2,
     JAVA_POW,
+    JAVA_PRINT_STRING,
+    JAVA_FAIL,
+    JAVA_ARGUMENTS,
+    JAVA_JOIN,
+    JAVA_SLICE,
+    JAVA_FROM_CHARS,
+    JAVA_TO_CHARS,
+    JAVA_TEXT_I64,
+    JAVA_TEXT_F32,
+    JAVA_TEXT_F64,
+    JAVA_IS_NUMBER,
+    JAVA_PARSE_F64,
+    JAVA_UPPER,
+    JAVA_LOWER,
 ];
 
 /// Finds a runtime function by symbol name.

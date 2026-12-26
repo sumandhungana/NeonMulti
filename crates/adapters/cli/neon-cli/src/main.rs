@@ -18,7 +18,7 @@ const USAGE: &str = "\
 NeonMulti native compiler
 
 Usage:
-  neon run <FILE>                  Compile a program and run it
+  neon run <FILE> [ARGUMENT...]    Compile a program and run it
   neon build <FILE> [-o <OUTPUT>]  Compile a program to a native executable
   neon emit nir <FILE>             Print the NIR of a program
   neon emit llvm <FILE>            Print the LLVM IR of a program
@@ -27,7 +27,8 @@ Usage:
 The language is chosen by the extension of FILE.
 
 Options:
-  --trace          Show the language and each stage while compiling
+  --trace          Show the language and each stage while compiling; goes before
+                   FILE
   -h, --help       Print this help
   -V, --version    Print version information
 
@@ -41,7 +42,10 @@ enum Command {
     Help,
     Version,
     Languages,
-    Run(PathBuf),
+    Run {
+        source: PathBuf,
+        arguments: Vec<OsString>,
+    },
     Build {
         source: PathBuf,
         output: Option<PathBuf>,
@@ -61,7 +65,10 @@ fn parse_arguments(arguments: &[OsString]) -> Result<Command, String> {
         [] | ["-h" | "--help"] => Ok(Command::Help),
         ["-V" | "--version"] => Ok(Command::Version),
         ["languages"] => Ok(Command::Languages),
-        ["run", _] => Ok(Command::Run(path(1))),
+        ["run", _, ..] => Ok(Command::Run {
+            source: path(1),
+            arguments: arguments[2..].to_vec(),
+        }),
         ["build", _] => Ok(Command::Build {
             source: path(1),
             output: None,
@@ -111,13 +118,18 @@ fn compile<T, E: Into<AdapterError>>(
 }
 
 /// Compiles a program, runs it and returns its exit code.
-fn run(source: &Path, observer: &dyn Observer) -> Result<i32, AdapterError> {
+fn run(
+    source: &Path,
+    arguments: &[OsString],
+    observer: &dyn Observer,
+) -> Result<i32, AdapterError> {
     let directory = TemporaryDirectory::new()?;
     let program = directory.path().join(default_output(source));
     compile(source, observer, |compiler, source| {
         compiler.build(source, &program)
     })?;
     let status = std::process::Command::new(&program)
+        .args(arguments)
         .status()
         .map_err(|error| format!("{}: {error}", program.display()))?;
     // There is no code if a signal ended the program.
@@ -134,7 +146,7 @@ fn execute(command: Command, observer: &dyn Observer) -> Result<i32, AdapterErro
             NirVersion::CURRENT
         ),
         Command::Languages => print!("{}", languages::overview()),
-        Command::Run(source) => return run(&source, observer),
+        Command::Run { source, arguments } => return run(&source, &arguments, observer),
         Command::Build { source, output } => {
             let output = output.unwrap_or_else(|| default_output(&source));
             compile(&source, observer, |compiler, source| {
@@ -161,9 +173,15 @@ fn execute(command: Command, observer: &dyn Observer) -> Result<i32, AdapterErro
 
 fn main() -> ExitCode {
     let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let count = arguments.len();
-    arguments.retain(|argument| argument != "--trace");
-    let observer: &dyn Observer = if arguments.len() < count {
+    // After the command and the file, it would be an argument of the program.
+    let trace = arguments
+        .iter()
+        .take(2)
+        .position(|argument| argument == "--trace");
+    if let Some(index) = trace {
+        arguments.remove(index);
+    }
+    let observer: &dyn Observer = if trace.is_some() {
         &trace::Printer
     } else {
         &Silent
@@ -199,7 +217,11 @@ mod tests {
     fn parses_commands() {
         assert_eq!(parse(&[]), Ok(Command::Help));
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
-        assert_eq!(parse(&["run", "a.java"]), Ok(Command::Run("a.java".into())));
+        let run = Command::Run {
+            source: "a.java".into(),
+            arguments: vec!["-o".into(), "x".into()],
+        };
+        assert_eq!(parse(&["run", "a.java", "-o", "x"]), Ok(run));
         let build = |output: Option<&str>| {
             Ok(Command::Build {
                 source: "a.nir".into(),
@@ -215,12 +237,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_and_incomplete_commands() {
-        for arguments in [
-            &["frob"][..],
-            &["build"],
-            &["run", "a", "b"],
-            &["emit", "x", "a"],
-        ] {
+        for arguments in [&["frob"][..], &["build"], &["run"], &["emit", "x", "a"]] {
             assert!(parse(arguments).is_err(), "{arguments:?}");
         }
     }

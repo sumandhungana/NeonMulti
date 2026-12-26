@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use neon_abi::runtime::{self, RuntimeFunction};
+use neon_hir::ExpressionKind;
 use neon_hir::{self as hir, FunctionIndex, GlobalIndex};
 use neon_nir::Constant;
 
@@ -24,6 +25,17 @@ pub(crate) enum Target {
     Library(Cell<Option<FunctionIndex>>),
     /// A function of the runtime.
     Runtime(&'static RuntimeFunction),
+    /// An operation that the compiler generates.
+    Intrinsic(Intrinsic),
+}
+
+/// An operation on strings that library code cannot express in Java.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Intrinsic {
+    /// The length.
+    Units,
+    /// The code unit at a position within bounds.
+    Unit,
 }
 
 pub(crate) struct Method<'a> {
@@ -31,15 +43,17 @@ pub(crate) struct Method<'a> {
     pub(crate) parameters: Vec<JavaType>,
     pub(crate) result: Option<JavaType>,
     pub(crate) is_private: bool,
+    /// Whether the last parameter takes any number of arguments.
+    pub(crate) is_variable: bool,
     target: Target,
 }
 
 pub(crate) struct Field<'a> {
     pub(crate) source: &'a ast::Field,
     /// The value, if the field is a constant in the sense of the language.
-    pub(crate) constant: Option<Constant>,
-    /// The initial value, if it is known without running code.
-    initial: Option<Constant>,
+    pub(crate) constant: Option<ExpressionKind>,
+    /// The initial value, if it is a constant expression or `null`.
+    initial: Option<ExpressionKind>,
     /// The variable, unless the field is a constant.
     pub(crate) global: Option<GlobalIndex>,
 }
@@ -136,25 +150,18 @@ impl<'a> Classes<'a> {
             } else if method.body.is_some() {
                 Target::Library(Cell::new(None))
             } else {
-                match native(&method.name) {
-                    Some(function) => Target::Runtime(function),
-                    None => return method.position.unsupported("this native method"),
+                match (&*method.name, native(&method.name)) {
+                    ("units", _) => Target::Intrinsic(Intrinsic::Units),
+                    ("unit", _) => Target::Intrinsic(Intrinsic::Unit),
+                    (_, Some(function)) => Target::Runtime(function),
+                    _ => return method.position.unsupported("this native method"),
                 }
             };
-            if method.is_main() {
-                continue;
-            }
-            let mut parameters = Vec::new();
-            for parameter in &method.parameters {
-                match parameter.ty {
-                    Some(ty) => parameters.push(ty),
-                    None => {
-                        return parameter.position.unsupported(
-                            "`String[]` parameters other than that of `public static void main`",
-                        );
-                    }
-                }
-            }
+            let parameters: Vec<JavaType> = method
+                .parameters
+                .iter()
+                .map(|parameter| parameter.ty)
+                .collect();
             let overloads = methods.entry(&method.name).or_default();
             if overloads.iter().any(|other| other.parameters == parameters) {
                 return method.position.semantic(format!(
@@ -167,6 +174,10 @@ impl<'a> Classes<'a> {
                 parameters,
                 result: method.result,
                 is_private: method.is_private,
+                is_variable: method
+                    .parameters
+                    .iter()
+                    .any(|parameter| parameter.is_variable),
                 target,
             });
         }
@@ -204,10 +215,11 @@ impl<'a> Classes<'a> {
             }
             for (class, index, value) in found {
                 let field = &mut self.list[class].fields[index];
-                field.initial = Some(value);
-                if field.source.is_final {
-                    field.constant = Some(value);
+                let is_null = matches!(value, ExpressionKind::Constant(Constant::NullRef(_)));
+                if field.source.is_final && !is_null {
+                    field.constant = Some(value.clone());
                 }
+                field.initial = Some(value);
             }
         }
     }
@@ -222,8 +234,13 @@ impl<'a> Classes<'a> {
                 if field.constant.is_some() {
                     continue;
                 }
-                needs_code |= field.source.value.is_some() && field.initial.is_none();
-                let initial = field.initial.filter(|_| !needs_code);
+                // Strings are not constants of NIR, so assigning them takes code.
+                let initial = match field.initial {
+                    Some(ExpressionKind::Constant(value)) => Some(value),
+                    _ => None,
+                };
+                needs_code |= field.source.value.is_some() && initial.is_none();
+                let initial = initial.filter(|_| !needs_code);
                 field.global = Some(GlobalIndex(self.globals.len()));
                 self.globals.push(hir::Global {
                     name: format!("{}.{}", class.source.name, field.source.name),
@@ -241,12 +258,17 @@ impl<'a> Classes<'a> {
 
     /// Finds a class by the name that code in class `from` uses.
     pub(crate) fn find(&self, name: &str, from: ClassIndex) -> Option<ClassIndex> {
-        let own = if self.list[from.0].is_library {
-            None
-        } else {
-            self.program.get(name)
-        };
-        own.or_else(|| self.library.get(name)).copied()
+        if self.list[from.0].is_library {
+            return self.in_library(name);
+        }
+        let own = self.program.get(name).copied();
+        // Names with a dollar sign are internal to the library.
+        own.or_else(|| self.in_library(name).filter(|_| !name.starts_with('$')))
+    }
+
+    /// Finds a class of the library.
+    pub(crate) fn in_library(&self, name: &str) -> Option<ClassIndex> {
+        self.library.get(name).copied()
     }
 
     /// Whether the program defines a class of this name itself.
@@ -259,6 +281,7 @@ impl<'a> Classes<'a> {
         match &method.target {
             Target::Function(index) => Callee::Function(*index),
             Target::Runtime(function) => Callee::Runtime(function),
+            Target::Intrinsic(intrinsic) => Callee::Intrinsic(*intrinsic),
             Target::Library(index) => Callee::Function(index.get().unwrap_or_else(|| {
                 let new = self.new_function();
                 index.set(Some(new));
@@ -276,6 +299,7 @@ impl<'a> Classes<'a> {
 pub(crate) enum Callee {
     Function(FunctionIndex),
     Runtime(&'static RuntimeFunction),
+    Intrinsic(Intrinsic),
 }
 
 /// Finds the runtime function behind a native library method.
@@ -287,8 +311,7 @@ fn native(name: &str) -> Option<&'static RuntimeFunction> {
 /// Whether an expression consists only of what constant expressions may contain.
 fn may_be_constant(expression: &ast::Expression) -> bool {
     match &expression.kind {
-        ast::ExpressionKind::Literal(literal) => !matches!(literal, ast::Literal::Text(_)),
-        ast::ExpressionKind::Name(_) => true,
+        ast::ExpressionKind::Literal(_) | ast::ExpressionKind::Name(_) => true,
         ast::ExpressionKind::Unary(_, operand) | ast::ExpressionKind::Cast(_, operand) => {
             may_be_constant(operand)
         }
@@ -299,6 +322,11 @@ fn may_be_constant(expression: &ast::Expression) -> bool {
                 .all(|operand| may_be_constant(operand))
         }
         ast::ExpressionKind::Call { .. }
+        | ast::ExpressionKind::MethodCall { .. }
+        | ast::ExpressionKind::Member(..)
+        | ast::ExpressionKind::Index(..)
+        | ast::ExpressionKind::NewArray(..)
+        | ast::ExpressionKind::Elements(..)
         | ast::ExpressionKind::Assign { .. }
         | ast::ExpressionKind::Step { .. }
         | ast::ExpressionKind::Switch(_) => false,

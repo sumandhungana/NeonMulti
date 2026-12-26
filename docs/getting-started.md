@@ -62,6 +62,7 @@ $env:Path += ";$env:CARGO_TARGET_DIR\debug"
 
 ```sh
 neon run examples/Main.java               # compile and run
+neon run Echo.java one two                # with arguments for the program
 neon build examples/Main.java -o main.exe # create an executable
 neon languages                            # list the languages
 ```
@@ -96,6 +97,7 @@ Each line of NIR ends with the place in the source code that it came from:
 
 | Message | Solution |
 |---|---|
+| `out of memory` | Memory is not freed yet; see [java.md](java.md#known-differences) |
 | `cannot run clang` | Set `NEON_CLANG` and open a new terminal |
 | `runtime library not found` | Run `cargo build --workspace` |
 | `not supported yet: ...` | See [java.md](java.md) for what works |

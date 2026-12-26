@@ -38,6 +38,7 @@ crates/
       neon-cli             The command line; plugs everything together
   runtime/                 Linked into compiled programs, not part of the compiler
     neon-runtime           Printing, math, errors
+    neon-memory            The managed heap
     neon-platform          Everything that depends on the operating system
 ```
 
@@ -47,7 +48,7 @@ crates/
 |---|---|---|
 | Choose the language by file extension | `Compiler::frontend_for`, from the list in `neon-cli/src/languages.rs` | `language Java` |
 | Text to syntax tree | `neon-frontend-java`: `lexer.rs`, `parser.rs` | `parse` |
-| Types and rules of the language; HIR | `neon-frontend-java`: `check.rs`, `statements.rs`, `classes.rs` | `check` |
+| Types and rules of the language; HIR | `neon-frontend-java`: `check.rs`, `statements.rs`, `values.rs`, `classes.rs` | `check` |
 | Variables to SSA form; NIR | `neon-hir`: `lower.rs` | `lower` |
 | Check the NIR | `neon-nir`: `verify.rs` | `verify` |
 | NIR to LLVM IR | `neon-codegen-llvm`: `emit.rs` | `llvm` |

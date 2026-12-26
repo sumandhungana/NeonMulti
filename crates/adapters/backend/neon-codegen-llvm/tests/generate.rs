@@ -88,7 +88,7 @@ fn rejects_what_it_cannot_compile() {
         );
     };
     unsupported(
-        "module m\ntype $T = opaque\nfunction @f(%x: ref $T) -> void {\nentry:\nreturn\n}\n",
+        "module m\ntype $T = object { x: i32 }\nfunction @f() -> void {\nentry:\n%o = new_object $T\nreturn\n}\n",
     );
     unsupported("module m\nexternal function @f(i8) -> void\n");
     unsupported("module m\nexternal function @llvm.trap() -> void\n");
@@ -112,4 +112,45 @@ fn rejects_what_it_cannot_compile() {
         generate_text(invalid),
         Err(CodegenError::Invalid(_))
     ));
+}
+
+#[test]
+fn checks_array_accesses() {
+    let source = "module m\ntype $A = array i16\nfunction @f(%a: ref $A, %i: i64) -> i16 {\n\
+                  entry:\n%x = array_get %a, %i\nreturn %x\n}\n";
+    assert_eq!(
+        definitions(source),
+        r#"define internal i16 @"neon.f"(ptr addrspace(1) %v0, i64 %v1) {
+entry:
+  br label %bb0
+bb0:
+  %t1 = icmp eq ptr addrspace(1) %v0, null
+  br i1 %t1, label %trap, label %ok2
+ok2:
+  %t3 = getelementptr inbounds i8, ptr addrspace(1) %v0, i64 8
+  %t4 = load i64, ptr addrspace(1) %t3
+  %t5 = icmp uge i64 %v1, %t4
+  br i1 %t5, label %trap, label %ok6
+ok6:
+  %t7 = getelementptr inbounds i8, ptr addrspace(1) %v0, i64 16
+  %t8 = getelementptr inbounds i16, ptr addrspace(1) %t7, i64 %v1
+  %v2 = load i16, ptr addrspace(1) %t8
+  ret i16 %v2
+trap:
+  call void @llvm.trap()
+  unreachable
+}
+"#
+    );
+}
+
+#[test]
+fn lays_out_constant_arrays_like_others() {
+    let source = "module m\ntype $A = array i16\ndata &d = hex \"0100ff7f\"\n\
+                  function @f() -> ref $A {\nentry:\n%x = data_array $A, &d\nreturn %x\n}\n";
+    let text = generate_text(source).unwrap();
+    let array = r#"@"array.1.A.d" = private constant { i64, i64, [2 x i16] } { i64 0, i64 2, [2 x i16] [i16 1, i16 32767] }, align 8"#;
+    assert!(text.contains(array), "{text}");
+    let result = r#"ret ptr addrspace(1) addrspacecast (ptr @"array.1.A.d" to ptr addrspace(1))"#;
+    assert!(text.contains(result), "{text}");
 }

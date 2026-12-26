@@ -67,7 +67,6 @@ const KEYWORDS: &[&str] = &[
     "long",
     "native",
     "new",
-    "null",
     "package",
     "private",
     "protected",
@@ -189,6 +188,7 @@ impl<'a> Lexer<'a> {
             return Ok(match word {
                 "true" => TokenKind::Literal(Literal::Boolean(true)),
                 "false" => TokenKind::Literal(Literal::Boolean(false)),
+                "null" => TokenKind::Literal(Literal::Null),
                 _ => match KEYWORDS.iter().find(|&&keyword| keyword == word) {
                     Some(keyword) => TokenKind::Keyword(keyword),
                     None => TokenKind::Identifier(word.to_owned()),
@@ -223,10 +223,7 @@ impl<'a> Lexer<'a> {
             }
             self.literal_character(&mut units)?;
         }
-        match String::from_utf16(&units) {
-            Ok(text) => Ok(TokenKind::Literal(Literal::Text(text))),
-            Err(_) => start.unsupported("unpaired surrogates in string literals"),
-        }
+        Ok(TokenKind::Literal(Literal::Text(units)))
     }
 
     fn character(&mut self) -> Result<TokenKind, JavaError> {

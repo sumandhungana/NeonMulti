@@ -69,6 +69,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "neon-memory"
+version = "0.1.0"
+
+[[package]]
 name = "neon-nir"
 version = "0.1.0"
 
@@ -81,5 +85,6 @@ name = "neon-runtime"
 version = "0.1.0"
 dependencies = [
  "neon-abi",
+ "neon-memory",
  "neon-platform",
 ]

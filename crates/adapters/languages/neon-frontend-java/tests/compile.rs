@@ -416,21 +416,121 @@ fn library_compiles_completely() {
 }
 
 #[test]
+fn accepts_text_and_arrays() {
+    for statements in [
+        "String s = \"a\", t = null; s += t + 1 + 'c' + d; s = b ? s : null; b = s == t || s != null;",
+        "String s = \"\" + i; s.length(); i = s.trim().length() + \"abc\".charAt(1); s = (String) s;",
+        "int[] a = {}, c[] = {a, {1, 2}, null}, e = new int[i]; a[i]++; c[1][0] += a[0]; i = c[0].length;",
+        "int a[] = new int[] {1, 2, }; for (int x : a) i += x; for (final var x : new long[2][3]) l = x[0];",
+        "String[][] s = new String[2][]; s[0] = new String[] {\"a\"}; s[0][0] += 1; i = s[0][0].length();",
+        "byte[] a = {1, 'a'}; a[0] = 5; a['a'] = (byte) 200; char[] c = \"x\".toCharArray();",
+        "String s = switch (\"a\") { case \"a\", \"b\" + 1 -> null; default -> \"c\"; };",
+        "final String k = \"a\"; switch (k + 1) { case k: case k + 2: }",
+        "System.out.println(new char[] {'a'}); System.out.print(b ? \"a\" : \"b\");",
+        "double[] a = {1, 2f, 'c'}; for (double x : new int[3]) d += x;",
+    ] {
+        if let Err(error) = compile_body(statements) {
+            panic!("{error} in: {statements}");
+        }
+    }
+    let source = "class T { static String[] names = {\"a\"}; static int[] f(String s, int[]... a) { return a[0]; }
+        static String g() { return names[0] + T.names.length + f(null, new int[][] {{1}}).length; }
+        public static void main(String[] args) { main(args); System.out.println(args.length + args[0]); } }";
+    assert!(compile_file(source).is_ok());
+}
+
+#[test]
+fn rejects_misused_text_and_arrays() {
+    for (statements, about) in [
+        ("String s = 1;", "cannot convert int to String"),
+        ("String s = 'a';", "cannot convert char to String"),
+        ("i = \"a\";", "cannot convert String to int"),
+        ("i = null;", "cannot convert null to int"),
+        (
+            "String s = \"a\" - \"b\";",
+            "does not apply to String and String",
+        ),
+        ("b = \"a\" == 1;", "does not apply to String and int"),
+        (
+            "b = \"a\" == new int[1];",
+            "does not apply to String and int[]",
+        ),
+        ("String s = (String) i;", "cannot convert int to String"),
+        ("i += \"a\";", "does not apply"),
+        ("\"a\".length;", "not a statement"),
+        ("i = \"a\".length;", "String has no field `length`"),
+        ("i = i.length();", "int has no method `length`"),
+        ("i = i.x;", "int has no field `x`"),
+        ("System.out.println(null);", "ambiguous"),
+        ("int[] a = new long[1];", "cannot convert long[] to int[]"),
+        ("int[] a = {1L};", "cannot convert long to int"),
+        ("int[] a = {{1}};", "int is not an array"),
+        ("var a = {1};", "needs a variable with an array type"),
+        ("int a = {1};", "int is not an array"),
+        ("i[0] = 1;", "int is not an array"),
+        ("int[] a = {1}; i = a[0L];", "must be an int, not long"),
+        ("int[] a = new int[2L];", "must be an int, not long"),
+        (
+            "int[] a = {1}; a.length = 2;",
+            "`a.length` cannot be assigned",
+        ),
+        ("int[] a; a[0] = 1;", "might not have been assigned"),
+        ("for (int x : i) {}", "cannot loop over a value of type int"),
+        (
+            "for (int x : null) {}",
+            "cannot loop over a value of type null",
+        ),
+        ("for (int x : new long[1]) {}", "cannot convert long to int"),
+        (
+            "int x; for (int y : new int[1]) x = y; i = x;",
+            "might not have been assigned",
+        ),
+        (
+            "switch (\"a\") { case \"b\": case \"b\": }",
+            "already a case",
+        ),
+        ("switch (\"a\") { case 1: }", "cannot convert int to String"),
+    ] {
+        let kind = if about == "not a statement" {
+            Syntax
+        } else {
+            Semantic
+        };
+        assert_rejected(compile_body(statements), kind, about);
+    }
+}
+
+#[test]
 fn reports_unsupported_features_instead_of_guessing() {
     for (statements, about) in [
-        ("String s = \"a\";", "variables of type `String`"),
+        ("Object s = null;", "variables of type `Object`"),
+        (
+            "int[] a = {}; System.out.println(a);",
+            "printing a value of type int[]",
+        ),
+        (
+            "int[] a = {}; String s = \"\" + a;",
+            "joining int[] to text",
+        ),
+        ("int[] a = {}; a.clone();", "the method `clone` of int[]"),
+        ("\"a\".split(\",\");", "the method `String.split`"),
+        ("\"a\".equals(1);", "the method `String.equals(int)`"),
+        ("i = $String.units(\"\");", "the method `$String.units`"),
+        ("Object o = new Object();", "variables of type"),
+        ("i = new Object();", "`new` for anything but arrays"),
+        ("int[][][][][][][][][] a;", "this many dimensions"),
         (
             "java.util.List<String> s = null;",
             "variables of type `java.util.List`",
         ),
-        ("int[] a = new int[3];", "arrays"),
         ("d = Math.random();", "the method `Math.random`"),
-        ("i = Integer.parseInt(1);", "the method `Integer.parseInt`"),
+        (
+            "i = Integer.parseInt(1);",
+            "the method `Integer.parseInt(int)`",
+        ),
         ("i = Integer.NOTHING;", "the field `Integer.NOTHING`"),
         ("i = a.b.c;", "the field `a.b.c`"),
-        ("i = i.x;", "the field `i.x`"),
         ("System.out.printf(\"a\");", "`System.out.printf`"),
-        ("System.out.println(b ? \"a\" : \"b\");", "text"),
         ("switch (i) { case 1 -> throw null; }", "`throw`"),
         (
             "System.out.println(switch (i) { case 1 -> 1; default -> 2L; });",
@@ -443,7 +543,6 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("int x = (x = 1) + 1;", "own initial value"),
         ("i = \"\"\"\n\"\"\";", "text blocks"),
         ("i = '\\u000a';", "Unicode escapes"),
-        ("for (int x : null) {}", "`for` over a collection"),
     ] {
         assert_rejected(compile_body(statements), Unsupported, about);
     }
@@ -452,10 +551,9 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("class T { int x; }", "instance fields"),
         ("class T { static final int X; }", "final fields without"),
         (
-            "class T { static String x; }",
-            "`String` as method and field",
+            "class T { static Object x; }",
+            "`Object` as a method or field",
         ),
-        ("class T { static int[] x; }", "arrays"),
         ("class T { static { } }", "initializer blocks"),
         ("class T { static native void f(); }", "`native`"),
         ("class T { void f() {} }", "instance methods"),
@@ -464,18 +562,17 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("interface T {}", "interfaces"),
         ("record T() {}", "records"),
         (
-            "class T { static void f(String s) {} }",
-            "`String` as a parameter",
+            "class T { static void f(Object s) {} }",
+            "`Object` as a parameter",
         ),
         (
-            "class T { static void f(String[] s) {} }",
-            "`String[]` parameters",
+            "class T { static void f(int... s) { f(1, 2); } }",
+            "variable number of arguments",
         ),
-        ("class T { static String f() {} }", "`String` as method"),
         ("import org.example.Thing; class T {}", "imports"),
         (
             "class T { public static void main(String[] a) { System.out.println(a); } }",
-            "program arguments",
+            "printing a value of type String[]",
         ),
     ] {
         assert_rejected(compile_file(source), Unsupported, about);
@@ -527,6 +624,10 @@ fn check_deep_nesting() {
             format!("; }}{}", " + 1".repeat(150)).repeat(10)
         ),
         "{".repeat(100_000),
+        format!("i = a{};", "[0]".repeat(100_000)),
+        format!("i = {}1;", "a[".repeat(100_000)),
+        format!("int[] a = {};", "{".repeat(100_000)),
+        format!("i = s{};", ".trim()".repeat(100_000)),
     ] {
         assert_rejected(compile_body(&statements), Unsupported, "");
     }
@@ -538,15 +639,23 @@ fn damaged_source_never_panics() {
         { int x = 0x1F, y; a: for (int i = 0; i < 9; i++) { if (i == 3) continue a; x += i / a; } \
         do { y = x--; } while (x > 1 && true || !false); return (byte) x + 'a' * -y; } \
         public static void main(String[] args) { System.out.println(\"\\u0041\" + 1.5e3f); } \
-        private static long s = Math.max(1, 2); static int w(int i) { switch (i) { case 1: i++; default: break; } \
+        private static long s = Math.max(1, 2); static String[][] q = {{\"a\", null}, new String[2]}; \
+        static int z(String t) { for (String[] r : q) t += r[0].trim() + new int[3][2][1].length; return t.length(); } static int w(int i) { switch (i) { case 1: i++; default: break; } \
         return switch (i) { case 1, 2 -> T.f(1); default -> { yield 3; } }; } }";
     assert!(compile_file(source).is_ok());
-    for index in 0..source.len() {
-        let (before, after) = source.split_at(index);
-        let _ = compile_file(before);
-        let _ = compile_file(&format!("{before}{}", &after[1..]));
-        for inserted in ["(", "}", "\"", "'", "0", ".", "=", "\\", "x "] {
-            let _ = compile_file(&format!("{before}{inserted}{after}"));
+    const THREADS: usize = 4;
+    std::thread::scope(|scope| {
+        for first in 0..THREADS {
+            scope.spawn(move || {
+                for index in (first..source.len()).step_by(THREADS) {
+                    let (before, after) = source.split_at(index);
+                    let _ = compile_file(before);
+                    let _ = compile_file(&format!("{before}{}", &after[1..]));
+                    for inserted in ["(", "}", "\"", "'", "0", ".", "=", "\\", "x "] {
+                        let _ = compile_file(&format!("{before}{inserted}{after}"));
+                    }
+                }
+            });
         }
-    }
+    });
 }

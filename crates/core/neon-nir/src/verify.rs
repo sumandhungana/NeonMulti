@@ -112,6 +112,8 @@ pub enum VerifyErrorKind {
     NotAnObjectType(HeapTypeId),
     /// An array operation is applied to a type that is not an array type.
     NotAnArrayType(HeapTypeId),
+    /// Constant data does not consist of whole elements of an array type.
+    InvalidArrayData(DataId),
     /// A runtime function is called with an ordinary call, or vice versa.
     WrongCallKind(FunctionId),
     /// A managed reference would be placed in native memory, where the garbage
@@ -193,6 +195,9 @@ impl fmt::Display for VerifyErrorKind {
             }
             Self::NotAnArrayType(heap_type) => {
                 write!(f, "heap type {heap_type} is not an array type")
+            }
+            Self::InvalidArrayData(data) => {
+                write!(f, "data {data} cannot be the elements of this array type")
             }
             Self::WrongCallKind(function) => write!(
                 f,
@@ -716,6 +721,32 @@ impl<'a> FunctionVerifier<'a> {
                             self.report(VerifyErrorKind::NotAnArrayType(heap_type));
                         }
                     }
+                }
+                Some(Some(Type::Ref(heap_type)))
+            }
+            InstructionKind::DataArray { heap_type, data } => {
+                let element = match self.module.heap_type(heap_type).map(|ty| &ty.kind) {
+                    None => {
+                        self.report(VerifyErrorKind::UnknownHeapType(heap_type));
+                        None
+                    }
+                    Some(HeapTypeKind::Array(element)) => Some(*element),
+                    Some(_) => {
+                        self.report(VerifyErrorKind::NotAnArrayType(heap_type));
+                        None
+                    }
+                };
+                match (self.module.data(data), element) {
+                    (None, _) => self.report(VerifyErrorKind::UnknownData(data)),
+                    (Some(info), Some(element)) => {
+                        let is_valid = element
+                            .number_size()
+                            .is_some_and(|size| info.bytes.len() % size == 0);
+                        if !is_valid {
+                            self.report(VerifyErrorKind::InvalidArrayData(data));
+                        }
+                    }
+                    (Some(_), None) => {}
                 }
                 Some(Some(Type::Ref(heap_type)))
             }

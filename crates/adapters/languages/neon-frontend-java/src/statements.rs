@@ -5,11 +5,12 @@
 use neon_hir::{self as hir, LocalId, LoopId};
 use neon_nir::{Constant, Type};
 
-use crate::ast::{Expression, ExpressionKind, Loop, Statement, StatementKind, Switch};
-use crate::check::{MethodChecker, Name, Result, assignable, cast, convert, expression, narrows};
+use crate::ast::{Expression, ExpressionKind, ForEach, Loop, Statement, StatementKind, Switch};
+use crate::check::{MethodChecker, Name, Result};
 use crate::error::Position;
 use crate::fold::{constant_value, integer_value};
 use crate::types::JavaType;
+use crate::values::{assignable, cast, convert, expression, narrows, string, string_value};
 
 /// Which variables are certainly assigned, by identifier, or `None` where control
 /// cannot reach. Variables beyond the end are not assigned.
@@ -96,6 +97,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             } => {
                 let mut declarations = Vec::new();
                 for variable in variables {
+                    let ty = &variable.ty.or(*ty);
                     let position = variable.position;
                     self.require_new(&variable.name, position)?;
                     let Some(value) = &variable.value else {
@@ -121,7 +123,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     let local = self.declare(&variable.name, position, ty, *is_final)?;
                     self.assign(local);
                     if *is_final {
-                        self.set_constant(local, constant_value(&checked));
+                        self.set_constant(local, &checked);
                     }
                     declarations.push(hir::Statement::Declare(local, Some(checked)));
                 }
@@ -154,6 +156,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             StatementKind::Loop(statement) => {
                 let outer = self.scope.len();
                 let checked = self.loop_statement(statement)?;
+                self.scope.truncate(outer);
+                vec![hir::Statement::Block(checked)]
+            }
+            StatementKind::ForEach(statement) => {
+                let outer = self.scope.len();
+                let checked = self.for_each(statement)?;
                 self.scope.truncate(outer);
                 vec![hir::Statement::Block(checked)]
             }
@@ -234,9 +242,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
     }
 
-    fn push_target(&mut self, labels: &'a [String], kind: TargetKind) -> LoopId {
+    pub(crate) fn new_target_id(&mut self) -> LoopId {
         let id = LoopId(self.target_count);
         self.target_count += 1;
+        id
+    }
+
+    fn push_target(&mut self, labels: &'a [String], kind: TargetKind) -> LoopId {
+        let id = self.new_target_id();
         self.targets.push(JumpTarget {
             id,
             labels,
@@ -341,13 +354,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// first case.
     fn cases(&mut self, switch: &'a Switch, id: LoopId) -> Result<(Vec<hir::Statement>, State)> {
         let (ty, value) = self.expression(&switch.value)?;
-        if !ty.is_integral() || ty == JavaType::Long {
+        let is_text = ty == JavaType::String;
+        if !is_text && (!ty.is_integral() || ty == JavaType::Long) {
             return switch
                 .value
                 .position
                 .semantic(format!("cannot switch on a value of type {ty}"));
         }
-        let value = convert(value, ty, JavaType::Int);
         let is_expression = self
             .targets
             .last()
@@ -355,6 +368,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let before = self.state.take();
         let outer = self.scope.len();
         let mut seen = Vec::new();
+        let mut texts = Vec::new();
         let mut has_default = false;
         let mut declarations = Vec::new();
         let mut cases = Vec::new();
@@ -364,13 +378,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             let mut labels = Vec::new();
             for label in &case.labels {
-                let value = self.label(label, ty)?;
-                if seen.contains(&value) {
+                let (value, text) = self.label(label, ty, texts.len())?;
+                if seen.contains(&value) || text.as_ref().is_some_and(|text| texts.contains(text)) {
                     return label
                         .position
                         .semantic("there is already a case for this value");
                 }
                 seen.push(value);
+                texts.extend(text);
                 labels.push(value);
             }
 
@@ -402,6 +417,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             self.leave_switch(is_expression, last.position)?;
         }
         self.scope.truncate(outer);
+        let value = if is_text {
+            self.find_text(value, &texts)?
+        } else {
+            convert(value, ty, JavaType::Int)
+        };
         declarations.push(hir::Statement::Switch(hir::Switch { id, value, cases }));
         Ok((declarations, before))
     }
@@ -418,20 +438,60 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok(())
     }
 
-    /// Checks a case label for a switch on values of type `ty`.
-    fn label(&mut self, label: &'a Expression, ty: JavaType) -> Result<Constant> {
+    /// Checks a case label for a switch on values of type `ty`. For strings, returns
+    /// the text, and its position among the labels as the value to compare.
+    fn label(
+        &mut self,
+        label: &'a Expression,
+        ty: JavaType,
+        text_count: usize,
+    ) -> Result<(Constant, Option<Vec<u16>>)> {
         // Labels are constant, so no variable matters.
         self.state = self.all_assigned();
         let (from, value) = self.expression(label)?;
         self.state = None;
-        if integer_value(&value).is_none() {
+        let text = string_value(&value);
+        if text.is_none() && integer_value(&value).is_none() {
             return label.position.semantic("case labels must be constant");
         }
         let value = assignable(value, from, ty, label.position)?;
+        if text.is_some() {
+            let index = i32::try_from(text_count).unwrap_or(i32::MAX);
+            return Ok((Constant::I32(index), text));
+        }
         match constant_value(&convert(value, ty, JavaType::Int)) {
-            Some(value) => Ok(value),
+            Some(value) => Ok((value, None)),
             None => label.position.semantic("case labels must be constant"),
         }
+    }
+
+    /// Creates an expression for the position of a string among others, or -1.
+    fn find_text(&mut self, value: hir::Expression, texts: &[Vec<u16>]) -> Result<hir::Expression> {
+        let mut statements = Vec::new();
+        let value = self.hold(JavaType::String, value, &mut statements);
+        statements.push(self.check_null(&value)?);
+        let local = self.new_local("case", JavaType::Int, false);
+        let number = |value| {
+            expression(
+                Type::I32,
+                hir::ExpressionKind::Constant(Constant::I32(value)),
+            )
+        };
+        statements.push(hir::Statement::Declare(local, Some(number(-1))));
+        for (index, text) in (0..).zip(texts) {
+            let types = [JavaType::String; 2];
+            let arguments = vec![value.clone(), string(text)];
+            let condition = self.library_call("$String", "equals", &types, arguments);
+            let found = hir::ExpressionKind::Assign(local, Box::new(number(index)));
+            statements.push(hir::Statement::If {
+                condition,
+                then_body: vec![hir::Statement::Expression(expression(Type::I32, found))],
+                else_body: Vec::new(),
+            });
+        }
+        let index = Box::new(expression(Type::I32, hir::ExpressionKind::Local(local)));
+        let kind = hir::ExpressionKind::Sequence(statements, index);
+        Ok(expression(Type::I32, kind))
     }
 
     fn yield_statement(
@@ -484,14 +544,20 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         ])
     }
 
-    fn loop_statement(&mut self, statement: &'a Loop) -> Result<Vec<hir::Statement>> {
-        if let Some(label) = statement.labels.iter().find(|label| {
+    /// Checks that no surrounding loop has one of these labels.
+    fn check_labels(&self, labels: &[String], position: Position) -> Result<()> {
+        let repeated = labels.iter().find(|label| {
             let mut surrounding = self.targets.iter().flat_map(|target| target.labels);
             surrounding.any(|other| other == *label)
-        }) {
-            let position = statement.body.position;
-            return position.semantic(format!("label `{label}` is already defined"));
+        });
+        match repeated {
+            Some(label) => position.semantic(format!("label `{label}` is already defined")),
+            None => Ok(()),
         }
+    }
+
+    fn loop_statement(&mut self, statement: &'a Loop) -> Result<Vec<hir::Statement>> {
+        self.check_labels(&statement.labels, statement.body.position)?;
         let mut checked = Vec::new();
         for initializer in &statement.initializers {
             checked.extend(self.statement(initializer)?);
@@ -545,6 +611,43 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok(checked)
     }
 
+    /// Checks a loop over the elements of an array.
+    fn for_each(&mut self, statement: &'a ForEach) -> Result<Vec<hir::Statement>> {
+        self.check_labels(&statement.labels, statement.body.position)?;
+        let position = statement.collection.position;
+        let (collection, value) = self.expression(&statement.collection)?;
+        let Some(element) = collection.element() else {
+            return position.semantic(format!("cannot loop over a value of type {collection}"));
+        };
+        let mut checked = Vec::new();
+        let array = self.hold(collection, value, &mut checked);
+        checked.push(self.check_null(&array)?);
+
+        let before = self.state.clone();
+        let ty = statement.ty.unwrap_or(element);
+        let variable = self.declare(&statement.name, statement.position, ty, statement.is_final)?;
+        self.assign(variable);
+        let id = self.push_target(&statement.labels, TargetKind::Loop(None));
+        let body = self.body(&statement.body)?;
+        let at_break = self.targets.pop().and_then(|target| target.at_break);
+        // The array may be empty.
+        self.state = merge(before, at_break);
+
+        if !element.widens_to(ty) {
+            return statement
+                .position
+                .semantic(format!("cannot convert {element} to {ty} implicitly"));
+        }
+        checked.extend(self.for_each_index(id, &array, |index| {
+            let kind = hir::ExpressionKind::ArrayGet(Box::new(array.clone()), Box::new(index));
+            let value = convert(expression(element.nir(), kind), element, ty);
+            let mut statements = vec![hir::Statement::Declare(variable, Some(value))];
+            statements.extend(body);
+            statements
+        }));
+        Ok(checked)
+    }
+
     /// Checks a loop condition and returns it with the state after it is false.
     fn loop_condition(
         &mut self,
@@ -572,20 +675,18 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok(checked)
     }
 
-    fn expression_statement(&mut self, expression: &'a Expression) -> Result<Vec<hir::Statement>> {
-        if let ExpressionKind::Call {
-            qualifier,
-            name,
-            arguments,
-        } = &expression.kind
-        {
-            if self.is_standard_output(qualifier) {
-                return self.print(expression.position, name, arguments);
+    fn expression_statement(&mut self, source: &'a Expression) -> Result<Vec<hir::Statement>> {
+        let checked = match &source.kind {
+            ExpressionKind::Call {
+                qualifier,
+                name,
+                arguments,
+            } if self.is_standard_output(qualifier) => {
+                return self.print(source.position, name, arguments);
             }
-            let (_, call) = self.call(expression.position, qualifier, name, arguments)?;
-            return Ok(vec![hir::Statement::Expression(call)]);
-        }
-        let (_, checked) = self.expression(expression)?;
+            ExpressionKind::Call { .. } | ExpressionKind::MethodCall { .. } => self.call(source)?.1,
+            _ => self.expression(source)?.1,
+        };
         Ok(vec![hir::Statement::Expression(checked)])
     }
 }
@@ -602,6 +703,14 @@ fn common_type(results: &[(JavaType, Option<i64>)]) -> Option<JavaType> {
     let &(first, _) = results.first()?;
     if results.iter().all(|&(ty, _)| ty == first) {
         return Some(first);
+    }
+    if results.iter().all(|(ty, _)| ty.is_reference()) {
+        let mut others = results
+            .iter()
+            .map(|&(ty, _)| ty)
+            .filter(|&ty| ty != JavaType::Null);
+        let ty = others.next()?;
+        return others.all(|other| other == ty).then_some(ty);
     }
     if !results.iter().all(|(ty, _)| ty.is_numeric()) {
         return None;
@@ -668,6 +777,7 @@ fn convert_results(
             hir::Statement::Declare(..)
             | hir::Statement::Break(_)
             | hir::Statement::Continue(_)
+            | hir::Statement::Unreachable
             | hir::Statement::Return(_) => {}
         }
     }

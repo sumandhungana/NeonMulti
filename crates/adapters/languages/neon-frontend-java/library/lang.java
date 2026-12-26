@@ -1,6 +1,7 @@
 // The part of java.lang that NeonMulti provides. The Java frontend compiles the
 // methods that a program calls along with it. `native` methods are functions of
-// the runtime; the frontend maps their names.
+// the runtime; the frontend maps their names. Classes whose names start with `$` are
+// used by the compiler, and programs cannot see them.
 
 class Math {
     static final double PI = 3.141592653589793;
@@ -102,6 +103,27 @@ class Character {
     static final char MAX_VALUE = '\uffff';
     static final int SIZE = 16;
     static final int BYTES = 2;
+
+    static boolean isDigit(char c) { return $Text.digit(c) >= 0; }
+    static boolean isWhitespace(char c) {
+        return switch (c) {
+            case 9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 0x1680, 0x2028, 0x2029, 0x205f, 0x3000 -> true;
+            default -> c >= 0x2000 && c <= 0x200a && c != 0x2007;
+        };
+    }
+    static char toUpperCase(char c) {
+        // Greek letters with an iota below become two letters in text, but one here.
+        if (c >= 0x1f80 && c <= 0x1faf) return (char) (c | 8);
+        if (c == 0x1fb3 || c == 0x1fc3 || c == 0x1ff3) return (char) (c + 9);
+        String upper = $String.of(c).toUpperCase();
+        return upper.length() == 1 ? upper.charAt(0) : c;
+    }
+    static char toLowerCase(char c) {
+        if (c == 0x130) return 'i';
+        String lower = $String.of(c).toLowerCase();
+        return lower.length() == 1 ? lower.charAt(0) : c;
+    }
+    static String toString(char c) { return $String.of(c); }
 }
 
 class Integer {
@@ -113,6 +135,15 @@ class Integer {
     static int max(int a, int b) { return Math.max(a, b); }
     static int min(int a, int b) { return Math.min(a, b); }
     static int sum(int a, int b) { return a + b; }
+    static String toString(int a) { return "" + a; }
+    static int parseInt(String text) {
+        long value = $Text.parse(text);
+        if (value != (int) value) $Throw.number(text);
+        return (int) value;
+    }
+    static String toBinaryString(int a) { return $Text.bits(a & 0xffffffffL, 1); }
+    static String toOctalString(int a) { return $Text.bits(a & 0xffffffffL, 3); }
+    static String toHexString(int a) { return $Text.bits(a & 0xffffffffL, 4); }
 }
 
 class Long {
@@ -124,6 +155,11 @@ class Long {
     static long max(long a, long b) { return Math.max(a, b); }
     static long min(long a, long b) { return Math.min(a, b); }
     static long sum(long a, long b) { return a + b; }
+    static String toString(long a) { return "" + a; }
+    static long parseLong(String text) { return $Text.parse(text); }
+    static String toBinaryString(long a) { return $Text.bits(a, 1); }
+    static String toOctalString(long a) { return $Text.bits(a, 3); }
+    static String toHexString(long a) { return $Text.bits(a, 4); }
 }
 
 class Float {
@@ -154,4 +190,295 @@ class Double {
     static boolean isNaN(double a) { return a != a; }
     static boolean isInfinite(double a) { return a == POSITIVE_INFINITY || a == NEGATIVE_INFINITY; }
     static boolean isFinite(double a) { return a - a == 0; }
+    static String toString(double a) { return "" + a; }
+    static double parseDouble(String text) {
+        if (text.trim().isEmpty()) {
+            $Throw.exception("NumberFormatException: empty String");
+        }
+        if ($Text.is_number(text) == 0) {
+            $Throw.exception("NumberFormatException: For input string: \"" + text.trim() + "\"");
+        }
+        return $Text.parse_f64(text);
+    }
+}
+
+class Boolean {
+    static boolean parseBoolean(String text) { return "true".equalsIgnoreCase(text); }
+    static String toString(boolean a) { return "" + a; }
+}
+
+class String {
+    static String valueOf(boolean a) { return "" + a; }
+    static String valueOf(char a) { return "" + a; }
+    static String valueOf(int a) { return "" + a; }
+    static String valueOf(long a) { return "" + a; }
+    static String valueOf(float a) { return "" + a; }
+    static String valueOf(double a) { return "" + a; }
+    static String valueOf(String a) { return $String.of(a); }
+    static String valueOf(char[] a) {
+        int length = a.length;
+        return $Text.from_chars(a);
+    }
+}
+
+// Exceptions end the program, since they cannot be caught yet.
+class $Throw {
+    static native void fail(String message);
+    static void exception(String description) { fail("java.lang." + description); }
+
+    static void nullPointer() { exception("NullPointerException"); }
+    static void arrayIndex(int index, int length) {
+        exception("ArrayIndexOutOfBoundsException: Index " + index + " out of bounds for length "
+                + length);
+    }
+    static void stringIndex(int index, int length) {
+        exception("StringIndexOutOfBoundsException: Index " + index + " out of bounds for length "
+                + length);
+    }
+    static void range(int begin, int end, int length) {
+        exception("StringIndexOutOfBoundsException: Range [" + begin + ", " + end
+                + ") out of bounds for length " + length);
+    }
+    static void negativeSize(int size) { exception("NegativeArraySizeException: " + size); }
+    static void number(String text) {
+        exception("NumberFormatException: For input string: \"" + text + "\"");
+    }
+}
+
+// Conversions between text and numbers.
+class $Text {
+    static native String from_chars(char[] characters);
+    static native char[] to_chars(String text);
+    static native int is_number(String text);
+    static native double parse_f64(String text);
+
+    // The zeros of all decimal digits. The other nine always follow.
+    static final String ZEROS = "0\u0660\u06f0\u07c0\u0966\u09e6\u0a66\u0ae6\u0b66\u0be6\u0c66"
+            + "\u0ce6\u0d66\u0de6\u0e50\u0ed0\u0f20\u1040\u1090\u17e0\u1810\u1946\u19d0\u1a80"
+            + "\u1a90\u1b50\u1bb0\u1c40\u1c50\ua620\ua8d0\ua900\ua9d0\ua9f0\uaa50\uabf0\uff10";
+
+    // The value of a decimal digit, or -1.
+    static int digit(char c) {
+        if (c < 128) return c >= '0' && c <= '9' ? c - '0' : -1;
+        for (int i = 0; i < ZEROS.length(); i++) {
+            int value = c - ZEROS.charAt(i);
+            if (value >= 0 && value < 10) return value;
+        }
+        return -1;
+    }
+
+    static long parse(String text) {
+        if (text == null) $Throw.exception("NumberFormatException: Cannot parse null string");
+        int length = text.length();
+        boolean isNegative = length > 0 && text.charAt(0) == '-';
+        int start = isNegative || length > 0 && text.charAt(0) == '+' ? 1 : 0;
+        if (start == length) $Throw.number(text);
+        // Negative numbers have the larger range, so this counts down.
+        long value = 0;
+        for (int i = start; i < length; i++) {
+            int digit = digit(text.charAt(i));
+            if (digit < 0 || value < Long.MIN_VALUE / 10 || value * 10 < Long.MIN_VALUE + digit) {
+                $Throw.number(text);
+            }
+            value = value * 10 - digit;
+        }
+        if (!isNegative && value == Long.MIN_VALUE) $Throw.number(text);
+        return isNegative ? value : -value;
+    }
+
+    // Writes a number in base 2, 8 or 16, given the bits for each digit.
+    static String bits(long value, int size) {
+        int count = 1;
+        for (long rest = value >>> size; rest != 0; rest >>>= size) count++;
+        char[] digits = new char[count];
+        for (int i = count - 1; i >= 0; i--) {
+            int digit = (int) value & (1 << size) - 1;
+            digits[i] = (char) (digit < 10 ? '0' + digit : 'a' + digit - 10);
+            value >>>= size;
+        }
+        return from_chars(digits);
+    }
+}
+
+// The methods of strings. `text.name(...)` calls `$String.name(text, ...)`.
+class $String {
+    static native int units(String text);
+    static native char unit(String text, int index);
+    static native String slice(String text, int start, int length);
+    static native String join(String left, String right);
+    static native String upper(String text);
+    static native String lower(String text);
+
+    // What `+` converts values to.
+    static String of(boolean a) { return a ? "true" : "false"; }
+    static String of(char a) {
+        char[] characters = {a};
+        return $Text.from_chars(characters);
+    }
+    static String of(String a) { return a == null ? "null" : a; }
+
+    static int length(String text) { return units(text); }
+    static boolean isEmpty(String text) { return units(text) == 0; }
+    static String toString(String text) { return text; }
+    static char charAt(String text, int index) {
+        if (index < 0 || index >= units(text)) $Throw.stringIndex(index, units(text));
+        return unit(text, index);
+    }
+    static char[] toCharArray(String text) { return $Text.to_chars(text); }
+    static String concat(String text, String other) {
+        return other.length() == 0 ? text : join(text, other);
+    }
+    static String toUpperCase(String text) { return upper(text); }
+    static String toLowerCase(String text) { return lower(text); }
+
+    static boolean equals(String text, String other) {
+        return other != null && units(text) == units(other) && matches(text, 0, other);
+    }
+    static boolean equalsIgnoreCase(String text, String other) {
+        if (other == null || units(text) != units(other)) return false;
+        for (int i = 0; i < units(text); i++) {
+            char a = unit(text, i), b = unit(other, i);
+            if (a != b) {
+                a = Character.toUpperCase(a);
+                b = Character.toUpperCase(b);
+                if (a != b && Character.toLowerCase(a) != Character.toLowerCase(b)) return false;
+            }
+        }
+        return true;
+    }
+    static int compareTo(String text, String other) {
+        int length = Math.min(units(text), other.length());
+        for (int i = 0; i < length; i++) {
+            if (unit(text, i) != unit(other, i)) return unit(text, i) - unit(other, i);
+        }
+        return units(text) - units(other);
+    }
+    static int hashCode(String text) {
+        int hash = 0;
+        for (int i = 0; i < units(text); i++) hash = 31 * hash + unit(text, i);
+        return hash;
+    }
+
+    // Whether `other` is at a position where it fits.
+    private static boolean matches(String text, int start, String other) {
+        for (int i = 0; i < units(other); i++) {
+            if (unit(text, start + i) != unit(other, i)) return false;
+        }
+        return true;
+    }
+    static boolean startsWith(String text, String other) { return startsWith(text, other, 0); }
+    static boolean startsWith(String text, String other, int start) {
+        return start >= 0 && start <= units(text) - other.length() && matches(text, start, other);
+    }
+    static boolean endsWith(String text, String other) {
+        return startsWith(text, other, units(text) - other.length());
+    }
+    static boolean contains(String text, String other) { return indexOf(text, other) >= 0; }
+
+    static int indexOf(String text, String other) { return indexOf(text, other, 0); }
+    static int indexOf(String text, String other, int start) {
+        int last = units(text) - other.length();
+        start = Math.min(Math.max(start, 0), units(text));
+        for (int i = start; i <= last; i++) {
+            if (matches(text, i, other)) return i;
+        }
+        return -1;
+    }
+    static int lastIndexOf(String text, String other) {
+        return lastIndexOf(text, other, units(text));
+    }
+    static int lastIndexOf(String text, String other, int start) {
+        for (int i = Math.min(start, units(text) - other.length()); i >= 0; i--) {
+            if (matches(text, i, other)) return i;
+        }
+        return -1;
+    }
+    static int indexOf(String text, int character) { return indexOf(text, character, 0); }
+    static int indexOf(String text, int character, int start) {
+        if (character > 0xffff) {
+            return character > 0x10ffff ? -1 : indexOf(text, pair(character), start);
+        }
+        for (int i = Math.max(start, 0); i < units(text); i++) {
+            if (unit(text, i) == character) return i;
+        }
+        return -1;
+    }
+    static int lastIndexOf(String text, int character) {
+        return lastIndexOf(text, character, units(text));
+    }
+    static int lastIndexOf(String text, int character, int start) {
+        if (character > 0xffff) {
+            return character > 0x10ffff ? -1 : lastIndexOf(text, pair(character), start);
+        }
+        for (int i = Math.min(start, units(text) - 1); i >= 0; i--) {
+            if (unit(text, i) == character) return i;
+        }
+        return -1;
+    }
+    // The two code units of a character beyond the first 65536.
+    private static String pair(int character) {
+        int rest = character - 0x10000;
+        char[] units = {(char) (0xd800 + (rest >> 10)), (char) (0xdc00 + (rest & 0x3ff))};
+        return $Text.from_chars(units);
+    }
+
+    static String substring(String text, int start) { return substring(text, start, units(text)); }
+    static String substring(String text, int start, int end) {
+        int length = units(text);
+        if (start < 0 || start > end || end > length) $Throw.range(start, end, length);
+        return start == 0 && end == length ? text : slice(text, start, end - start);
+    }
+    static String trim(String text) {
+        int start = 0, end = units(text);
+        while (start < end && unit(text, start) <= ' ') start++;
+        while (start < end && unit(text, end - 1) <= ' ') end--;
+        return substring(text, start, end);
+    }
+    static String strip(String text) {
+        int start = 0, end = units(text);
+        while (start < end && Character.isWhitespace(unit(text, start))) start++;
+        while (start < end && Character.isWhitespace(unit(text, end - 1))) end--;
+        return substring(text, start, end);
+    }
+    static boolean isBlank(String text) { return strip(text).length() == 0; }
+    static String repeat(String text, int count) {
+        if (count < 0) {
+            $Throw.exception("IllegalArgumentException: count is negative: " + count);
+        }
+        if (count == 1) return text;
+        long length = (long) units(text) * count;
+        if (length > Integer.MAX_VALUE) {
+            $Throw.exception("OutOfMemoryError: Required length exceeds implementation limit");
+        }
+        char[] result = new char[(int) length];
+        for (int i = 0; i < result.length; i++) result[i] = unit(text, i % units(text));
+        return $Text.from_chars(result);
+    }
+
+    static String replace(String text, char from, char to) {
+        if (indexOf(text, from) < 0) return text;
+        char[] result = $Text.to_chars(text);
+        for (int i = 0; i < result.length; i++) {
+            if (result[i] == from) result[i] = to;
+        }
+        return $Text.from_chars(result);
+    }
+    static String replace(String text, String from, String to) {
+        int count = 0, step = Math.max(from.length(), 1), added = to.length();
+        for (int i = indexOf(text, from); i >= 0; i = next(text, from, i + step)) count++;
+        if (count == 0) return text;
+        char[] result = new char[units(text) + count * (added - units(from))];
+        int position = 0, copied = 0;
+        for (int i = indexOf(text, from); i >= 0; i = next(text, from, i + step)) {
+            while (copied < i) result[position++] = unit(text, copied++);
+            for (int k = 0; k < added; k++) result[position++] = unit(to, k);
+            copied += units(from);
+        }
+        while (copied < units(text)) result[position++] = unit(text, copied++);
+        return $Text.from_chars(result);
+    }
+    // Like `indexOf`, but finds an empty string only up to the end.
+    private static int next(String text, String other, int start) {
+        return start > units(text) ? -1 : indexOf(text, other, start);
+    }
 }

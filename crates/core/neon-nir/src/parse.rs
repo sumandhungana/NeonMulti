@@ -1168,16 +1168,13 @@ impl<'a> BodyParser<'a> {
                 let (callee, arguments, result) = self.call()?;
                 (InstructionKind::RuntimeCall { callee, arguments }, result)
             }
-            "data_address" => {
-                let position = self.parser.position();
-                let TokenKind::Data(name) = self.parser.peek() else {
-                    return self.parser.expected("a data name");
-                };
-                let Some(&data) = self.parser.data.get(name) else {
-                    return Err(ParseErrorKind::Undefined(format!("&{name}")).at(position));
-                };
-                self.parser.bump();
-                (InstructionKind::DataAddress(data), known(Type::Ptr))
+            "data_address" => (InstructionKind::DataAddress(self.data()?), known(Type::Ptr)),
+            "data_array" => {
+                let heap_type = self.parser.heap_type_reference()?;
+                self.parser.expect(',')?;
+                let data = self.data()?;
+                let kind = InstructionKind::DataArray { heap_type, data };
+                (kind, known(Type::Ref(heap_type)))
             }
             "get_global" => {
                 let global = self.global()?;
@@ -1259,6 +1256,18 @@ impl<'a> BodyParser<'a> {
             "safepoint" => (InstructionKind::Safepoint, None),
             _ => return Err(ParseErrorKind::UnknownInstruction(mnemonic).at(position)),
         })
+    }
+
+    fn data(&mut self) -> Result<DataId> {
+        let TokenKind::Data(name) = self.parser.peek() else {
+            return self.parser.expected("a data name");
+        };
+        let Some(&data) = self.parser.data.get(name) else {
+            let position = self.parser.position();
+            return Err(ParseErrorKind::Undefined(format!("&{name}")).at(position));
+        };
+        self.parser.bump();
+        Ok(data)
     }
 
     fn global(&mut self) -> Result<GlobalId> {

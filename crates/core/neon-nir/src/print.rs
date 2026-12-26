@@ -407,6 +407,10 @@ impl<'a> FunctionPrinter<'a> {
                 let heap_type = HeapTypeName(self.module, heap_type);
                 write!(f, "new_array {heap_type}, {}", self.value(length))
             }
+            InstructionKind::DataArray { heap_type, data } => {
+                let heap_type = HeapTypeName(self.module, heap_type);
+                write!(f, "data_array {heap_type}, {}", self.data(data))
+            }
             InstructionKind::ArrayLength(array) => {
                 write!(f, "array_length {}", self.value(array))
             }

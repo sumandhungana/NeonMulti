@@ -29,7 +29,7 @@ impl Method {
         self.name == "main"
             && self.is_public
             && self.result.is_none()
-            && matches!(&self.parameters[..], [parameter] if parameter.ty.is_none())
+            && matches!(&self.parameters[..], [parameter] if Some(parameter.ty) == JavaType::String.array())
     }
 }
 
@@ -49,8 +49,9 @@ pub(crate) struct Parameter {
     pub(crate) name: String,
     pub(crate) position: Position,
     pub(crate) is_final: bool,
-    /// `None` for `String[]`, which only `main` may use.
-    pub(crate) ty: Option<JavaType>,
+    pub(crate) ty: JavaType,
+    /// Whether it was declared with `...`.
+    pub(crate) is_variable: bool,
 }
 
 #[derive(Debug)]
@@ -76,6 +77,7 @@ pub(crate) enum StatementKind {
         else_body: Option<Box<Statement>>,
     },
     Loop(Box<Loop>),
+    ForEach(Box<ForEach>),
     Switch(Switch),
     /// Ends the surrounding switch expression with a value.
     Yield(Expression),
@@ -87,6 +89,8 @@ pub(crate) enum StatementKind {
 #[derive(Debug)]
 pub(crate) struct Variable {
     pub(crate) name: String,
+    /// The type, if it differs from that of the declaration, as in `int a, b[]`.
+    pub(crate) ty: Option<JavaType>,
     pub(crate) position: Position,
     pub(crate) value: Option<Expression>,
 }
@@ -99,6 +103,19 @@ pub(crate) struct Loop {
     pub(crate) condition: Option<Expression>,
     pub(crate) is_condition_last: bool,
     pub(crate) update: Vec<Expression>,
+    pub(crate) body: Statement,
+}
+
+/// A loop over the elements of an array.
+#[derive(Debug)]
+pub(crate) struct ForEach {
+    pub(crate) labels: Vec<String>,
+    /// `None` for `var`.
+    pub(crate) ty: Option<JavaType>,
+    pub(crate) is_final: bool,
+    pub(crate) name: String,
+    pub(crate) position: Position,
+    pub(crate) collection: Expression,
     pub(crate) body: Statement,
 }
 
@@ -132,24 +149,41 @@ pub(crate) struct Expression {
 #[derive(Debug)]
 pub(crate) enum ExpressionKind {
     Literal(Literal),
-    /// A variable, with the class if it is given.
+    /// Names separated by dots: a variable, a field of a class, or either with
+    /// members of its value.
     Name(Vec<String>),
+    /// A member of a value that is not just named.
+    Member(Box<Expression>, String),
+    /// An element of an array.
+    Index(Box<Expression>, Box<Expression>),
     Call {
         qualifier: Vec<String>,
         name: String,
         arguments: Vec<Expression>,
     },
+    /// A method of a value that is not just named.
+    MethodCall {
+        receiver: Box<Expression>,
+        name: String,
+        arguments: Vec<Expression>,
+    },
+    /// `new` with the type of the array and the lengths of its first dimensions.
+    NewArray(JavaType, Vec<Expression>),
+    /// `{a, b}`, with the type if it follows `new`.
+    Elements(Option<JavaType>, Vec<Expression>),
     Unary(UnaryOp, Box<Expression>),
     Binary(BinaryOp, Box<Expression>, Box<Expression>),
     /// `target = value`, or `target op= value`.
     Assign {
-        target: Vec<String>,
+        /// A `Name` or `Index`.
+        target: Box<Expression>,
         op: Option<BinaryOp>,
         value: Box<Expression>,
     },
     /// `++` or `--`, before or after a variable.
     Step {
-        target: Vec<String>,
+        /// A `Name` or `Index`.
+        target: Box<Expression>,
         is_increment: bool,
         is_prefix: bool,
     },
@@ -166,7 +200,9 @@ pub(crate) enum Literal {
     Long(i64),
     Float(f32),
     Double(f64),
-    Text(String),
+    /// UTF-16 code units, which need not be valid text.
+    Text(Vec<u16>),
+    Null,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

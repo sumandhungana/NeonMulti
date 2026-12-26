@@ -51,6 +51,18 @@ impl Type {
         }
     }
 
+    /// Returns the size of a number in bytes, or `None` for other types.
+    #[must_use]
+    pub const fn number_size(self) -> Option<usize> {
+        match self {
+            Self::I8 => Some(1),
+            Self::I16 => Some(2),
+            Self::I32 | Self::F32 => Some(4),
+            Self::I64 | Self::F64 => Some(8),
+            Self::Bool | Self::Ptr | Self::Ref(_) => None,
+        }
+    }
+
     /// Returns whether this is a floating-point type.
     #[must_use]
     pub const fn is_float(self) -> bool {

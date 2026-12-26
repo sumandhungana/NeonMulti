@@ -1,0 +1,10 @@
+//! The layout of managed objects in memory.
+//!
+//! Every object starts with a header of 8 bytes, which is reserved for the garbage
+//! collector and for type information. It is zero for now.
+
+/// The offset of an array's length, an `int64_t`.
+pub const ARRAY_LENGTH: u64 = 8;
+
+/// The offset of an array's first element. The others follow without gaps.
+pub const ARRAY_ELEMENTS: u64 = 16;

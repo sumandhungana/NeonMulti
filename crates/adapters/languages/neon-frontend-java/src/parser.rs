@@ -1,8 +1,8 @@
 //! Parses tokens into the syntax tree.
 
 use crate::ast::{
-    BinaryOp, Case, Class, Expression, ExpressionKind, Field, Literal, Loop, Method, Parameter,
-    Statement, StatementKind, Switch, UnaryOp, Variable,
+    BinaryOp, Case, Class, Expression, ExpressionKind, Field, ForEach, Literal, Loop, Method,
+    Parameter, Statement, StatementKind, Switch, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
 use crate::lexer::{Token, TokenKind};
@@ -275,13 +275,10 @@ impl Parser {
         let result = if self.eat_keyword("void") {
             None
         } else {
-            Some(self.supported_type("as method and field types")?)
+            Some(self.ty("as a method or field type")?)
         };
         let position = self.position();
         let name = self.identifier()?;
-        if self.is_symbol("[") {
-            return position.unsupported("arrays");
-        }
         if !self.is_symbol("(") {
             let Some(ty) = result else {
                 return self.expected("`(`");
@@ -340,8 +337,9 @@ impl Parser {
         fields: &mut Vec<Field>,
     ) -> Result<()> {
         loop {
+            let field_type = self.brackets(ty)?;
             let value = if self.eat("=") {
-                Some(self.expression()?)
+                Some(self.initial_value()?)
             } else {
                 None
             };
@@ -353,7 +351,7 @@ impl Parser {
                 position,
                 is_private: modifiers.is_private,
                 is_final: modifiers.is_final,
-                ty,
+                ty: field_type,
                 value,
             });
             if !self.eat(",") {
@@ -361,60 +359,120 @@ impl Parser {
             }
             position = self.position();
             name = self.identifier()?;
-            if self.is_symbol("[") {
-                return position.unsupported("arrays");
-            }
         }
     }
 
     fn parameter(&mut self) -> Result<Parameter> {
         let is_final = self.eat_keyword("final");
-        let start = self.position();
-        let is_string = matches!(self.peek(), TokenKind::Identifier(name) if name == "String");
-        let mut ty = None;
-        let mut is_array = false;
-        if is_string {
-            self.bump();
-            is_array = self.array_brackets()? || self.eat("...");
-        } else {
-            ty = Some(self.supported_type("as parameter types")?);
+        let mut ty = self.ty("as a parameter type")?;
+        let position = self.position();
+        let is_variable = self.eat("...");
+        if is_variable {
+            ty = array_of(ty, position)?;
         }
         let position = self.position();
         let name = self.identifier()?;
-        is_array |= is_string && self.array_brackets()?;
-        if is_string && !is_array {
-            return start.unsupported("`String` as a parameter type");
-        }
+        ty = self.brackets(ty)?;
         Ok(Parameter {
             name,
             position,
             is_final,
             ty,
+            is_variable,
         })
     }
 
-    /// Reads one `[]`, if there is one.
-    fn array_brackets(&mut self) -> Result<bool> {
-        if !self.eat("[") {
-            return Ok(false);
-        }
-        self.expect("]")?;
-        Ok(true)
+    /// Reads a type, naming it if it is not supported.
+    fn ty(&mut self, usage: &str) -> Result<JavaType> {
+        let position = self.position();
+        let ty = match self.peek() {
+            TokenKind::Identifier(name) if name == "String" => {
+                self.bump();
+                JavaType::String
+            }
+            TokenKind::Identifier(name) => {
+                return position.unsupported(format!("`{name}` {usage}"));
+            }
+            _ => match self.primitive_type() {
+                Some(ty) => ty,
+                None => return self.expected("a type"),
+            },
+        };
+        self.brackets(ty)
     }
 
-    /// Reads a primitive type, naming the unsupported type otherwise.
-    fn supported_type(&mut self, usage: &str) -> Result<JavaType> {
-        let position = self.position();
-        let Some(ty) = self.primitive_type() else {
-            return match self.peek() {
-                TokenKind::Identifier(name) => position.unsupported(format!("`{name}` {usage}")),
-                _ => self.expected("a type"),
-            };
-        };
-        if self.is_symbol("[") || self.is_symbol("...") {
-            return position.unsupported("arrays");
+    /// Reads any number of `[]` after a type or name.
+    fn brackets(&mut self, mut ty: JavaType) -> Result<JavaType> {
+        while self.is_symbol("[") && self.is_symbol_at(1, "]") {
+            ty = array_of(ty, self.position())?;
+            self.bump();
+            self.bump();
         }
         Ok(ty)
+    }
+
+    /// Whether a supported type in parentheses follows, which makes a cast.
+    fn is_cast(&self) -> bool {
+        let is_primitive = matches!(self.kind_at(1), TokenKind::Keyword(word)
+            if JavaType::from_keyword(word).is_some());
+        let is_string = matches!(self.kind_at(1), TokenKind::Identifier(name) if name == "String");
+        is_primitive || (is_string && (self.is_symbol_at(2, ")") || self.is_symbol_at(2, "[")))
+    }
+
+    /// Reads the elements of an array between braces.
+    fn elements(&mut self, ty: Option<JavaType>) -> Result<Expression> {
+        let position = self.position();
+        self.expect("{")?;
+        let mut elements = Vec::new();
+        while !self.eat("}") {
+            elements.push(self.initial_value()?);
+            if !self.eat(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        self.build(position, ExpressionKind::Elements(ty, elements))
+    }
+
+    /// Reads the initial value of a variable or element.
+    fn initial_value(&mut self) -> Result<Expression> {
+        if self.is_symbol("{") {
+            self.nested(|parser| parser.elements(None))
+        } else {
+            self.expression()
+        }
+    }
+
+    /// Parses an array creation after `new`.
+    fn new_array(&mut self, position: Position) -> Result<Expression> {
+        let start = self.position();
+        let ty = match self.peek() {
+            TokenKind::Identifier(name) if name == "String" => {
+                self.bump();
+                JavaType::String
+            }
+            TokenKind::Keyword(word) if JavaType::from_keyword(word).is_some() => {
+                self.primitive_type().unwrap_or(JavaType::Int)
+            }
+            _ => return position.unsupported("`new` for anything but arrays"),
+        };
+        if !self.is_symbol("[") {
+            return position.unsupported("`new` for anything but arrays");
+        }
+        if self.is_symbol_at(1, "]") {
+            let ty = self.brackets(ty)?;
+            return self.elements(Some(ty));
+        }
+        let mut lengths = Vec::new();
+        let mut array = ty;
+        while self.is_symbol("[") && !self.is_symbol_at(1, "]") {
+            self.bump();
+            lengths.push(self.expression()?);
+            self.expect("]")?;
+            array = array_of(array, start)?;
+        }
+        let array = self.brackets(array)?;
+        self.build(position, ExpressionKind::NewArray(array, lengths))
     }
 
     // Statements
@@ -558,14 +616,16 @@ impl Parser {
         let ty = if is_var {
             self.bump();
             None
-        } else if self.is_reference_declaration() {
+        } else if self.is_reference_declaration()
+            && !matches!(self.peek(), TokenKind::Identifier(name) if name == "String")
+        {
             let name = self.qualified_name()?.join(".");
             return start.unsupported(format!("variables of type `{name}`"));
-        } else if let Some(ty) = self.primitive_type() {
-            if self.is_symbol("[") {
-                return start.unsupported("arrays");
-            }
-            Some(ty)
+        } else if self.is_reference_declaration()
+            || matches!(self.peek(), TokenKind::Keyword(word)
+                if JavaType::from_keyword(word).is_some())
+        {
+            Some(self.ty("as a variable type")?)
         } else if is_final {
             return self.expected("a type");
         } else {
@@ -580,16 +640,18 @@ impl Parser {
         loop {
             let position = self.position();
             let name = self.identifier()?;
-            if self.is_symbol("[") {
-                return position.unsupported("arrays");
-            }
+            let own_type = match ty {
+                Some(ty) if self.is_symbol("[") => Some(self.brackets(ty)?),
+                _ => None,
+            };
             let value = if self.eat("=") {
-                Some(self.expression()?)
+                Some(self.initial_value()?)
             } else {
                 None
             };
             variables.push(Variable {
                 name,
+                ty: own_type,
                 position,
                 value,
             });
@@ -723,8 +785,8 @@ impl Parser {
             if !self.eat(";") {
                 let start = self.position();
                 if let Some(declaration) = self.declaration()? {
-                    if self.is_symbol(":") {
-                        return start.unsupported("`for` over a collection");
+                    if self.eat(":") {
+                        return self.for_each(labels, start, declaration).map(Some);
                     }
                     initializers.push(declaration);
                 } else {
@@ -761,6 +823,38 @@ impl Parser {
         }))))
     }
 
+    /// Parses the rest of a loop over an array after the colon.
+    fn for_each(
+        &mut self,
+        labels: Vec<String>,
+        start: Position,
+        declaration: Statement,
+    ) -> Result<StatementKind> {
+        let StatementKind::Declare {
+            ty,
+            is_final,
+            mut variables,
+        } = declaration.kind
+        else {
+            return start.syntax("expected a variable declaration");
+        };
+        let variable = match (variables.pop(), variables.is_empty()) {
+            (Some(variable), true) if variable.value.is_none() => variable,
+            _ => return start.syntax("a loop over an array declares one variable without a value"),
+        };
+        let collection = self.expression()?;
+        self.expect(")")?;
+        Ok(StatementKind::ForEach(Box::new(ForEach {
+            labels,
+            ty: variable.ty.or(ty),
+            is_final,
+            name: variable.name,
+            position: variable.position,
+            collection,
+            body: self.statement()?,
+        })))
+    }
+
     fn statement_expressions(&mut self) -> Result<Vec<Expression>> {
         let mut expressions = vec![self.statement_expression()?];
         while self.eat(",") {
@@ -775,7 +869,8 @@ impl Parser {
         match expression.kind {
             ExpressionKind::Assign { .. }
             | ExpressionKind::Step { .. }
-            | ExpressionKind::Call { .. } => Ok(expression),
+            | ExpressionKind::Call { .. }
+            | ExpressionKind::MethodCall { .. } => Ok(expression),
             _ => expression.position.syntax("not a statement"),
         }
     }
@@ -793,12 +888,30 @@ impl Parser {
                 .unwrap_or(0)
         };
         let depth = 1 + match &kind {
-            ExpressionKind::Literal(_) | ExpressionKind::Name(_) | ExpressionKind::Step { .. } => 0,
-            ExpressionKind::Call { arguments, .. } => height(&arguments.iter().collect::<Vec<_>>()),
+            ExpressionKind::Literal(_) | ExpressionKind::Name(_) => 0,
+            ExpressionKind::Call { arguments, .. }
+            | ExpressionKind::NewArray(_, arguments)
+            | ExpressionKind::Elements(_, arguments) => {
+                height(&arguments.iter().collect::<Vec<_>>())
+            }
+            ExpressionKind::MethodCall {
+                receiver,
+                arguments,
+                ..
+            } => height(&arguments.iter().chain([&**receiver]).collect::<Vec<_>>()),
             ExpressionKind::Unary(_, operand)
             | ExpressionKind::Cast(_, operand)
-            | ExpressionKind::Assign { value: operand, .. } => operand.depth,
-            ExpressionKind::Binary(_, lhs, rhs) => height(&[lhs, rhs]),
+            | ExpressionKind::Member(operand, _)
+            | ExpressionKind::Step {
+                target: operand, ..
+            } => operand.depth,
+            ExpressionKind::Binary(_, lhs, rhs)
+            | ExpressionKind::Index(lhs, rhs)
+            | ExpressionKind::Assign {
+                target: lhs,
+                value: rhs,
+                ..
+            } => height(&[lhs, rhs]),
             // Includes all expressions in the statements of the cases.
             ExpressionKind::Switch(_) => self.tallest,
             ExpressionKind::Conditional(condition, then_value, else_value) => {
@@ -838,9 +951,7 @@ impl Parser {
             _ => return Ok(target),
         };
         let position = self.position();
-        let ExpressionKind::Name(name) = target.kind else {
-            return target.position.syntax("only variables can be assigned");
-        };
+        let target = assignable(target)?;
         self.bump();
         let value = Box::new(self.expression()?);
         // Point at the variable for plain errors about it, and at the operator
@@ -851,7 +962,7 @@ impl Parser {
             target.position
         };
         let kind = ExpressionKind::Assign {
-            target: name,
+            target: Box::new(target),
             op,
             value,
         };
@@ -930,14 +1041,9 @@ impl Parser {
                 return self.step(target, is_increment, true);
             }
             TokenKind::Symbol("(") => {
-                if let TokenKind::Keyword(word) = self.kind_at(1)
-                    && let Some(ty) = JavaType::from_keyword(word)
-                {
+                if self.is_cast() {
                     self.bump();
-                    self.bump();
-                    if self.is_symbol("[") {
-                        return position.unsupported("arrays");
-                    }
+                    let ty = self.ty("in a cast")?;
                     self.expect(")")?;
                     let operand = Box::new(self.unary()?);
                     return self.build(position, ExpressionKind::Cast(ty, operand));
@@ -957,15 +1063,13 @@ impl Parser {
         is_increment: bool,
         is_prefix: bool,
     ) -> Result<Expression> {
-        let ExpressionKind::Name(name) = target.kind else {
-            return target.position.syntax("only variables can be assigned");
-        };
+        let position = target.position;
         let kind = ExpressionKind::Step {
-            target: name,
+            target: Box::new(assignable(target)?),
             is_increment,
             is_prefix,
         };
-        self.build(target.position, kind)
+        self.build(position, kind)
     }
 
     fn postfix(&mut self) -> Result<Expression> {
@@ -976,16 +1080,46 @@ impl Parser {
                 expression = self.step(expression, true, false)?;
             } else if self.eat("--") {
                 expression = self.step(expression, false, false)?;
-            } else if self.is_symbol("[") {
-                return position.unsupported("arrays");
-            } else if self.is_symbol(".") {
-                return position.unsupported("members of values");
+            } else if self.eat("[") {
+                let index = self.expression()?;
+                self.expect("]")?;
+                let kind = ExpressionKind::Index(Box::new(expression), Box::new(index));
+                expression = self.build(position, kind)?;
+            } else if self.eat(".") {
+                let position = self.position();
+                let name = self.identifier()?;
+                let receiver = Box::new(expression);
+                let kind = if self.eat("(") {
+                    ExpressionKind::MethodCall {
+                        receiver,
+                        name,
+                        arguments: self.arguments()?,
+                    }
+                } else {
+                    ExpressionKind::Member(receiver, name)
+                };
+                expression = self.build(position, kind)?;
             } else if self.is_symbol("::") {
                 return position.unsupported("method references");
             } else {
                 return Ok(expression);
             }
         }
+    }
+
+    /// Reads arguments after the opening parenthesis.
+    fn arguments(&mut self) -> Result<Vec<Expression>> {
+        let mut arguments = Vec::new();
+        if !self.eat(")") {
+            loop {
+                arguments.push(self.expression()?);
+                if self.eat(")") {
+                    break;
+                }
+                self.expect(",")?;
+            }
+        }
+        Ok(arguments)
     }
 
     fn primary(&mut self) -> Result<Expression> {
@@ -1017,27 +1151,21 @@ impl Parser {
                 }
                 let kind = if self.eat("(") {
                     let name = names.pop().unwrap_or_default();
-                    let mut arguments = Vec::new();
-                    if !self.eat(")") {
-                        loop {
-                            arguments.push(self.expression()?);
-                            if self.eat(")") {
-                                break;
-                            }
-                            self.expect(",")?;
-                        }
-                    }
                     ExpressionKind::Call {
                         qualifier: names,
                         name,
-                        arguments,
+                        arguments: self.arguments()?,
                     }
                 } else {
                     ExpressionKind::Name(names)
                 };
                 self.build(position, kind)
             }
-            TokenKind::Keyword(word @ ("new" | "null" | "this" | "super")) => {
+            TokenKind::Keyword("new") => {
+                self.bump();
+                self.new_array(position)
+            }
+            TokenKind::Keyword(word @ ("this" | "super")) => {
                 position.unsupported(format!("`{word}`"))
             }
             TokenKind::Keyword("switch") => {
@@ -1050,6 +1178,22 @@ impl Parser {
             }
             _ => self.expected("an expression"),
         }
+    }
+}
+
+/// The type of arrays with elements of the given type.
+fn array_of(ty: JavaType, position: Position) -> Result<JavaType> {
+    match ty.array() {
+        Some(array) => Ok(array),
+        None => position.unsupported("arrays with this many dimensions"),
+    }
+}
+
+/// Checks that an expression can be the target of an assignment.
+fn assignable(target: Expression) -> Result<Expression> {
+    match target.kind {
+        ExpressionKind::Name(_) | ExpressionKind::Index(..) => Ok(target),
+        _ => target.position.syntax("only variables can be assigned"),
     }
 }
 

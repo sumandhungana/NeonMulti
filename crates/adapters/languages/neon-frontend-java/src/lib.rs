@@ -15,6 +15,7 @@ mod lexer;
 mod parser;
 mod statements;
 mod types;
+mod values;
 
 use neon_compiler::Tracer;
 use neon_compiler::ports::{Frontend, FrontendError, Language, Source};

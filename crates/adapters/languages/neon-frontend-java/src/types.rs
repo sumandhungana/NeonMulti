@@ -1,10 +1,50 @@
-//! Java's primitive types and the conversions between them.
+//! The supported Java types and the conversions between them.
 
 use std::fmt;
 
-use neon_nir::{Constant, ConvertOp, Type};
+use neon_nir::{Constant, ConvertOp, HeapType, HeapTypeId, Type};
 
-/// A primitive type.
+/// The types that arrays can consist of in the end, whatever their dimensions.
+const SCALARS: [JavaType; 9] = [
+    JavaType::Boolean,
+    JavaType::Byte,
+    JavaType::Short,
+    JavaType::Char,
+    JavaType::Int,
+    JavaType::Long,
+    JavaType::Float,
+    JavaType::Double,
+    JavaType::String,
+];
+
+/// How many dimensions an array can have.
+const MAXIMUM_DIMENSIONS: u8 = 8;
+
+/// The position of an array's innermost element type in [`SCALARS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Scalar(u8);
+
+impl Scalar {
+    fn ty(self) -> JavaType {
+        SCALARS[usize::from(self.0)]
+    }
+}
+
+/// Describes the managed types behind all reference types, in the order that
+/// [`JavaType::heap_type`] assumes.
+pub(crate) fn heap_types() -> Vec<HeapType> {
+    let mut types = vec![HeapType::array("String", Type::I16)];
+    for scalar in SCALARS {
+        let mut ty = scalar;
+        while let Some(array) = ty.array() {
+            types.push(HeapType::array(array.to_string(), ty.nir()));
+            ty = array;
+        }
+    }
+    types
+}
+
+/// A type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum JavaType {
     Boolean,
@@ -15,6 +55,11 @@ pub(crate) enum JavaType {
     Long,
     Float,
     Double,
+    String,
+    /// An array with the given number of dimensions.
+    Array(Scalar, u8),
+    /// The type of `null`.
+    Null,
 }
 
 impl fmt::Display for JavaType {
@@ -29,6 +74,12 @@ impl fmt::Display for JavaType {
             Self::Long => "long",
             Self::Float => "float",
             Self::Double => "double",
+            Self::String => "String",
+            Self::Null => "null",
+            Self::Array(scalar, dimensions) => {
+                write!(f, "{}", scalar.ty())?;
+                return (0..*dimensions).try_for_each(|_| f.write_str("[]"));
+            }
         })
     }
 }
@@ -57,7 +108,42 @@ impl JavaType {
             Self::Long => Type::I64,
             Self::Float => Type::F32,
             Self::Double => Type::F64,
+            Self::String | Self::Array(..) | Self::Null => Type::Ref(self.heap_type()),
         }
+    }
+
+    /// The managed type behind a reference type, by its position in [`heap_types`].
+    pub(crate) const fn heap_type(self) -> HeapTypeId {
+        HeapTypeId::from_raw(match self {
+            Self::Array(Scalar(scalar), dimensions) => {
+                scalar as u32 * MAXIMUM_DIMENSIONS as u32 + dimensions as u32
+            }
+            _ => 0,
+        })
+    }
+
+    /// The type of arrays with elements of this type, or `None` if they would have
+    /// too many dimensions.
+    pub(crate) fn array(self) -> Option<Self> {
+        if let Self::Array(scalar, dimensions) = self {
+            return (dimensions < MAXIMUM_DIMENSIONS)
+                .then_some(Self::Array(scalar, dimensions + 1));
+        }
+        let scalar = SCALARS.iter().position(|&scalar| scalar == self)?;
+        Some(Self::Array(Scalar(u8::try_from(scalar).ok()?), 1))
+    }
+
+    /// The type of the elements of an array.
+    pub(crate) fn element(self) -> Option<Self> {
+        match self {
+            Self::Array(scalar, 1) => Some(scalar.ty()),
+            Self::Array(scalar, dimensions) => Some(Self::Array(scalar, dimensions - 1)),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn is_reference(self) -> bool {
+        matches!(self, Self::String | Self::Array(..) | Self::Null)
     }
 
     /// The value that fields have until they are assigned.
@@ -70,11 +156,12 @@ impl JavaType {
             Self::Long => Constant::I64(0),
             Self::Float => Constant::F32(0.0),
             Self::Double => Constant::F64(0.0),
+            Self::String | Self::Array(..) | Self::Null => Constant::NullRef(self.heap_type()),
         }
     }
 
     pub(crate) const fn is_numeric(self) -> bool {
-        !matches!(self, Self::Boolean)
+        !matches!(self, Self::Boolean) && !self.is_reference()
     }
 
     pub(crate) const fn is_floating(self) -> bool {
@@ -87,10 +174,11 @@ impl JavaType {
 
     /// Whether a value converts implicitly, by identity or widening.
     pub(crate) fn widens_to(self, to: Self) -> bool {
-        use JavaType::{Boolean, Byte, Char, Double, Float, Int, Long, Short};
+        use JavaType::{Boolean, Byte, Char, Double, Float, Int, Long, Null, Short};
         self == to
             || match self {
-                Boolean | Double => false,
+                Null => to.is_reference(),
+                Boolean | Double | Self::String | Self::Array(..) => false,
                 Byte => matches!(to, Short | Int | Long | Float | Double),
                 Short | Char => matches!(to, Int | Long | Float | Double),
                 Int => matches!(to, Long | Float | Double),
