@@ -15,7 +15,8 @@ former `PROJECT_CONTEXT.md`.
 - Intermediate representation: NIR.
 - IR design: Typed SSA.
 - Native backend: LLVM.
-- Initial target: macOS ARM64.
+- Initial target: macOS ARM64. Windows x64 runs first, since development happens
+  there.
 - Compilation strategy: Ahead-of-Time.
 - Runtime: Custom NeonMulti runtime.
 - Deployment: Statically linked NeonMulti runtime.
@@ -35,11 +36,11 @@ The first objective is to implement:
 2. NIR data structures. (done)
 3. NIR verifier. (done)
 4. NIR textual printer. (done, and the matching parser)
-5. LLVM integration. (next)
-6. Native macOS ARM64 executable generation.
-7. A working `neon build hello.nir` command.
-
-Do not start full Java compatibility before the native NIR execution pipeline works.
+5. LLVM integration. (done)
+6. Native macOS ARM64 executable generation. (works on Windows x64; untested on
+   macOS)
+7. A working `neon build hello.nir` command. (done)
+8. Java, in the steps planned in `docs/java.md`. (J1 done, J2 next)
 
 Update this list when an item is finished.
 
@@ -48,6 +49,7 @@ Update this list when an item is finished.
 | Need | Read |
 |---|---|
 | NIR rules, text form and approved decisions | `docs/nir.md` |
+| What Java support covers, and its plan | `docs/java.md` |
 | Goals and philosophy | `.claude/context/vision.md` |
 | Pipeline, module and crate plan | `.claude/context/architecture.md` |
 | What NIR must support | `.claude/context/nir.md` |

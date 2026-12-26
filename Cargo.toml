@@ -3,8 +3,14 @@ resolver = "3"
 members = [
     "crates/neon-abi",
     "crates/neon-cli",
+    "crates/neon-codegen-llvm",
+    "crates/neon-compiler",
+    "crates/neon-frontend-java",
     "crates/neon-hir",
+    "crates/neon-linker",
     "crates/neon-nir",
+    "crates/neon-platform",
+    "crates/neon-runtime",
 ]
 
 [workspace.package]
@@ -14,7 +20,14 @@ rust-version = "1.88"
 publish = false
 
 [workspace.dependencies]
+neon-abi = { path = "crates/neon-abi" }
+neon-codegen-llvm = { path = "crates/neon-codegen-llvm" }
+neon-compiler = { path = "crates/neon-compiler" }
+neon-frontend-java = { path = "crates/neon-frontend-java" }
+neon-hir = { path = "crates/neon-hir" }
+neon-linker = { path = "crates/neon-linker" }
 neon-nir = { path = "crates/neon-nir" }
+neon-platform = { path = "crates/neon-platform" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

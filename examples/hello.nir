@@ -1,0 +1,18 @@
+module hello
+
+data &greeting = "Hello NeonMulti"
+
+runtime function @neon_print_text(ptr, i64) -> void
+runtime function @neon_print_line() -> void
+runtime function @neon_flush() -> void
+
+function @main() -> i32 {
+entry:
+    %text = data_address &greeting
+    %length = const.i64 15
+    runtime_call @neon_print_text(%text, %length)
+    runtime_call @neon_print_line()
+    runtime_call @neon_flush()
+    %status = const.i32 0
+    return %status
+}

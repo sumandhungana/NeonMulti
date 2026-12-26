@@ -14,6 +14,15 @@ cargo test --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
+Then run the tests that compile and execute programs. They need `clang`, on the
+path or named by `NEON_CLANG`, and the runtime library that the first command
+builds:
+
+```sh
+cargo build --workspace --locked
+cargo test -p neon-cli --test execution --locked -- --ignored
+```
+
 `--locked` fails if a dependency change has not reached `Cargo.lock`. If the
 change was intended, run `cargo check` once without it.
 

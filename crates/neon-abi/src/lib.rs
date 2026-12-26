@@ -2,9 +2,9 @@
 //! foreign modules.
 //!
 //! This crate sits at the bottom of the dependency graph: both compiler and
-//! runtime crates may depend on it, and it depends on neither. Only the ABI
-//! version is defined so far; data layouts and calling conventions arrive with
-//! native code generation.
+//! runtime crates may depend on it, and it depends on neither.
+
+pub mod runtime;
 
 use std::fmt;
 
@@ -26,6 +26,24 @@ impl fmt::Display for AbiVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.major, self.minor)
     }
+}
+
+/// A type that can cross the native ABI, with the C type it corresponds to.
+///
+/// Narrower integers are widened by the caller, because C ABIs disagree about
+/// who extends them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AbiType {
+    /// `int32_t`
+    I32,
+    /// `int64_t`
+    I64,
+    /// `float`
+    F32,
+    /// `double`
+    F64,
+    /// `void *`
+    Ptr,
 }
 
 #[cfg(test)]

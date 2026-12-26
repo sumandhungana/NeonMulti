@@ -1,0 +1,19 @@
+[package]
+name = "neon-runtime"
+description = "NeonMulti runtime linked into compiled programs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+neon-platform.workspace = true
+
+[dev-dependencies]
+neon-abi.workspace = true

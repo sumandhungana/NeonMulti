@@ -1,0 +1,129 @@
+; Cases that LLVM leaves undefined or that are easy to lower wrongly.
+module edges
+
+data &space = " "
+
+runtime function @neon_print_text(ptr, i64) -> void
+runtime function @neon_print_line() -> void
+runtime function @neon_print_i64(i64) -> void
+runtime function @neon_print_bool(i32) -> void
+runtime function @neon_flush() -> void
+
+function @show(%value: i64) -> void {
+entry:
+    runtime_call @neon_print_i64(%value)
+    %text = data_address &space
+    %length = const.i64 1
+    runtime_call @neon_print_text(%text, %length)
+    return
+}
+
+function @bytes(%a: i8, %b: i8) -> void {
+entry:
+    %quotient = sdiv %a, %b
+    %remainder = srem %a, %b
+    %unsigned = udiv %a, %b
+    %shifted = shl %a, %b
+    %signed = ashr %a, %b
+    %logical = lshr %a, %b
+    %1 = sext i64, %quotient
+    call @show(%1)
+    %2 = sext i64, %remainder
+    call @show(%2)
+    %3 = zext i64, %unsigned
+    call @show(%3)
+    %4 = sext i64, %shifted
+    call @show(%4)
+    %5 = sext i64, %signed
+    call @show(%5)
+    %6 = zext i64, %logical
+    call @show(%6)
+    runtime_call @neon_print_line()
+    return
+}
+
+; Both edges of the branch lead to the same block with different values.
+function @select(%condition: bool, %a: i64, %b: i64) -> i64 {
+entry:
+    branch %condition, end(%a), end(%b)
+end(%result: i64):
+    return %result
+}
+
+; The parameters trade places, so they must change at the same time.
+function @swap(%n: i64) -> i64 {
+entry:
+    %zero = const.i64 0
+    %one = const.i64 1
+    %two = const.i64 2
+    jump loop(%n, %one, %two)
+exit:
+    %ten = const.i64 10
+    %high = mul %a, %ten
+    %sum = add %high, %b
+    return %sum
+loop(%i: i64, %a: i64, %b: i64):
+    %more = icmp.sgt %i, %zero
+    branch %more, body, exit
+body:
+    ; The division splits this block, which the jump below must account for.
+    %step = sdiv %one, %one
+    %next = sub %i, %step
+    %slot = stack_alloc i64
+    store %slot, %next
+    %loaded = load i64, %slot
+    jump loop(%loaded, %b, %a)
+}
+
+function @saturate(%x: f64) -> void {
+entry:
+    %byte = fp_to_si i8, %x
+    %1 = sext i64, %byte
+    call @show(%1)
+    %long = fp_to_si i64, %x
+    call @show(%long)
+    %different = fcmp.ne %x, %x
+    %equal = fcmp.eq %x, %x
+    %2 = zext i64, %different
+    call @show(%2)
+    %3 = zext i64, %equal
+    call @show(%3)
+    runtime_call @neon_print_line()
+    return
+}
+
+function @main() -> i32 {
+entry:
+    %min = const.i8 -128
+    %minus_one = const.i8 -1
+    %seven = const.i8 7
+    %nine = const.i8 9
+    call @bytes(%min, %minus_one)
+    call @bytes(%min, %nine)
+    call @bytes(%minus_one, %seven)
+    %yes = const.bool true
+    %no = const.bool false
+    %one = const.i64 1
+    %two = const.i64 2
+    %1 = call @select(%yes, %one, %two)
+    call @show(%1)
+    %2 = call @select(%no, %one, %two)
+    call @show(%2)
+    %million = const.i64 1000001
+    %3 = call @swap(%million)
+    call @show(%3)
+    runtime_call @neon_print_line()
+    %nan = const.f64 nan:0x7ff8000000000001
+    call @saturate(%nan)
+    %huge = const.f64 -1e300
+    call @saturate(%huge)
+    %small = const.f32 -100.9
+    %4 = fp_ext f64, %small
+    call @saturate(%4)
+    runtime_call @neon_flush()
+    %status = const.i32 0
+    return %status
+unused(%x: i32):
+    %y = sdiv %x, %x
+    return %y
+}

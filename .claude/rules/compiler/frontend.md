@@ -11,5 +11,9 @@ paths:
 - Where NIR traps but the language raises a catchable error, such as null access,
   bounds and division by zero in Java, emit an explicit check.
 - Attach source locations to every instruction that can fail.
+- A frontend produces HIR. `neon_hir::lower` builds SSA form; do not do so in a
+  frontend.
+- Take the expected output of test programs from the language's own
+  implementation, never from NeonMulti.
 - The Java frontend targets a subset of Java 17. Report unsupported features as
   errors; never compile them to something approximate.

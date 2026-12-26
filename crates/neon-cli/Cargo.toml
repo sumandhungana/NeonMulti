@@ -14,4 +14,8 @@ name = "neon"
 path = "src/main.rs"
 
 [dependencies]
+neon-compiler.workspace = true
 neon-nir.workspace = true
+
+[dev-dependencies]
+neon-runtime = { path = "../neon-runtime" }

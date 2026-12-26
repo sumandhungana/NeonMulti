@@ -33,10 +33,16 @@ exit:
 
 | Crate | Purpose | Workspace dependencies |
 |---|---|---|
-| `neon-abi` | Native ABI contract (version only so far) | none |
-| `neon-hir` | High-level IR (placeholder) | none |
+| `neon-abi` | Native ABI contract, list of runtime functions | none |
 | `neon-nir` | NIR data structures, verifier, printer, parser | none |
-| `neon-cli` | The `neon` executable | `neon-nir` |
+| `neon-hir` | High-level IR, lowering to NIR | `neon-abi`, `neon-nir` |
+| `neon-frontend-java` | Java source to HIR | `neon-abi`, `neon-hir`, `neon-nir` |
+| `neon-codegen-llvm` | NIR to LLVM IR text | `neon-abi`, `neon-nir` |
+| `neon-linker` | LLVM IR to executable, through `clang` | none |
+| `neon-compiler` | The whole pipeline | all compiler crates |
+| `neon-cli` | The `neon` executable | `neon-compiler`, `neon-nir` |
+| `neon-platform` | Operating system interface | none |
+| `neon-runtime` | Runtime library linked into programs | `neon-platform` |
 
 ## Decisions (approved 2026-12-26)
 
@@ -64,6 +70,23 @@ exit:
    reject invalid IR; `verify_module` reports all violations at once.
 10. **The text form is not the versioned serialization format.** It exists for
     reading, tests and hand-written modules.
+
+11. **LLVM is used through text and `clang`.** The backend writes LLVM IR and
+    `clang` compiles and links it, so no Rust dependency ties NeonMulti to one
+    LLVM version.
+12. **Windows x64 is the first platform that runs programs,** because development
+    happens there. macOS ARM64 remains the target; it is prepared in
+    `neon-linker` but untested.
+
+## Programs
+
+A function `@main() -> i32` is the entry point; its result is the exit code. It
+must call the runtime function `@neon_flush` before it returns.
+`neon_abi::runtime` lists the runtime functions. `examples/hello.nir` is a
+complete program.
+
+Constant data is declared as `data &name = "text"`, or `data &name = hex "00ff"`
+if it is not UTF-8, and used through `data_address`.
 
 ## Text form
 

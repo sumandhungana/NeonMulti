@@ -10,13 +10,63 @@ version = "0.1.0"
 name = "neon-cli"
 version = "0.1.0"
 dependencies = [
+ "neon-compiler",
+ "neon-nir",
+ "neon-runtime",
+]
+
+[[package]]
+name = "neon-codegen-llvm"
+version = "0.1.0"
+dependencies = [
+ "neon-abi",
+ "neon-nir",
+]
+
+[[package]]
+name = "neon-compiler"
+version = "0.1.0"
+dependencies = [
+ "neon-codegen-llvm",
+ "neon-frontend-java",
+ "neon-hir",
+ "neon-linker",
+ "neon-nir",
+]
+
+[[package]]
+name = "neon-frontend-java"
+version = "0.1.0"
+dependencies = [
+ "neon-abi",
+ "neon-hir",
  "neon-nir",
 ]
 
 [[package]]
 name = "neon-hir"
 version = "0.1.0"
+dependencies = [
+ "neon-abi",
+ "neon-nir",
+]
+
+[[package]]
+name = "neon-linker"
+version = "0.1.0"
 
 [[package]]
 name = "neon-nir"
 version = "0.1.0"
+
+[[package]]
+name = "neon-platform"
+version = "0.1.0"
+
+[[package]]
+name = "neon-runtime"
+version = "0.1.0"
+dependencies = [
+ "neon-abi",
+ "neon-platform",
+]
