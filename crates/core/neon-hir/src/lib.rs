@@ -12,7 +12,7 @@ mod lower;
 
 use neon_abi::runtime::RuntimeFunction;
 use neon_nir::{
-    BinaryOp, Constant, ConvertOp, FloatPredicate, HeapType, HeapTypeId, IntPredicate,
+    BinaryOp, Constant, ConvertOp, FieldIndex, FloatPredicate, HeapType, HeapTypeId, IntPredicate,
     SourceLocation, Type,
 };
 
@@ -192,6 +192,13 @@ pub enum ExpressionKind {
     /// Runs statements and then evaluates an expression. The statements must not
     /// always leave the sequence.
     Sequence(Vec<Statement>, Box<Expression>),
+    /// Creates an object with fields that are zero or null.
+    NewObject(HeapTypeId),
+    /// A field of an object, which must not be null.
+    GetField(Box<Expression>, FieldIndex),
+    /// Assigns a field of an object, which must not be null, and produces its new
+    /// value.
+    SetField(Box<Expression>, FieldIndex, Box<Expression>),
     /// Creates an array with elements that are zero or null. The length is an `i64`
     /// that must not be negative.
     NewArray(HeapTypeId, Box<Expression>),

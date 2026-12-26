@@ -139,6 +139,10 @@ pub const JAVA_SLICE: RuntimeFunction = java("neon_java_slice", &[Ref, I32, I32]
 /// Copies an array of characters into a new string.
 pub const JAVA_FROM_CHARS: RuntimeFunction = java("neon_java_from_chars", &[Ref], Ref);
 
+/// Copies part of an array of characters (offset, length), which must be within it,
+/// into a new string.
+pub const JAVA_FROM_PART: RuntimeFunction = java("neon_java_from_part", &[Ref, I32, I32], Ref);
+
 /// Copies a string into a new array of characters.
 pub const JAVA_TO_CHARS: RuntimeFunction = java("neon_java_to_chars", &[Ref], Ref);
 
@@ -162,6 +166,10 @@ pub const JAVA_UPPER: RuntimeFunction = java("neon_java_upper", &[Ref], Ref);
 
 /// Converts a string to lower case.
 pub const JAVA_LOWER: RuntimeFunction = java("neon_java_lower", &[Ref], Ref);
+
+/// Creates a managed object of the given size in bytes, including its header, filled
+/// with zeros. Like [`ALLOCATE_ARRAY`], it is not part of [`ALL`].
+pub const ALLOCATE_OBJECT: RuntimeFunction = java("neon_allocate_object", &[I64], Ref);
 
 /// Creates a managed array (length, element size in bytes) filled with zeros. The
 /// length must not be negative. Only code generators call this, so it is not part of
@@ -201,6 +209,7 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_JOIN,
     JAVA_SLICE,
     JAVA_FROM_CHARS,
+    JAVA_FROM_PART,
     JAVA_TO_CHARS,
     JAVA_TEXT_I64,
     JAVA_TEXT_F32,

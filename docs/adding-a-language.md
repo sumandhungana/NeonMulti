@@ -158,10 +158,11 @@ Use `neon-frontend-java` as the model for a complete frontend: `lexer.rs`,
 
 | Language | Fits today | Needs first |
 |---|---|---|
-| Go | Functions, integers, floats, loops, `switch`, arrays | Unsigned conversions; objects for slices and structs; a scheduler for goroutines |
+| Go | Functions, integers, floats, loops, `switch`, arrays, structs | Unsigned conversions, slices, interfaces, a scheduler for goroutines |
 | Rust | Functions, integers, loops, `match` on integers | Unsigned conversions, structs in memory, generics, borrow checking |
-| Python | Very little, since every value is an object and types are only known at run time | Objects, garbage collection and dynamic operations in the runtime |
+| Python | Very little, since every value is an object and types are only known at run time | Type information at run time, garbage collection and dynamic operations in the runtime |
 | JavaScript | Like Python | Like Python, and an event loop |
 
 Go is therefore the most natural second language. Python and JavaScript have to wait
-for objects (step J4 in [java.md](java.md)) and a garbage collector.
+for type information at run time (step J4b in [java.md](java.md)) and a garbage
+collector.

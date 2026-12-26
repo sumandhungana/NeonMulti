@@ -472,7 +472,7 @@ fn rejects_misused_text_and_arrays() {
         ("int[] a = new int[2L];", "must be an int, not long"),
         (
             "int[] a = {1}; a.length = 2;",
-            "`a.length` cannot be assigned",
+            "length of an array cannot be assigned",
         ),
         ("int[] a; a[0] = 1;", "might not have been assigned"),
         ("for (int x : i) {}", "cannot loop over a value of type int"),
@@ -501,9 +501,196 @@ fn rejects_misused_text_and_arrays() {
 }
 
 #[test]
+fn accepts_objects() {
+    for source in [
+        "class T { final int a; int b = 1; T(int a) { this.a = a; b += this.a; } T() { this(2); }
+           int f() { return a + this.b + f() + this.f() + g(); } static int g() { return new T().b; } }",
+        "class T { final int a; T(boolean b) { if (b) a = 1; else { a = 2; return; } } }",
+        "class T { final int a; T(int n) { switch (n) { case 1 -> a = 1; default -> a = 2; } } }",
+        "class T { T next; T[] all = {this, next}; T f(T t) { return t == null ? this : t.next.f(all[0]); } }",
+        "class T { static class U { private int x; static int y; U f() { y++; return this; } }
+           int g(U u) { T.U v = new T.U(); u = (U) v; return u.f().x + v.x++ + U.y + T.U.y; } }",
+        "class T { static int s; static void h() {} static class U { static class V { int f() { h(); return s + T.s; } } } }",
+        "class T { int x; void f(int x) { this.x = x; { int y = x; } this.x++; } static void g(T t) { t.x += 1; } }",
+        "class T { static void f(boolean b) { final int x, y; if (b) x = 1; else x = 2; y = x; } }",
+        "class T { private T() { super(); } static T make() { return new T(); } }",
+        "class T { int f; int f() { return f; } static int g(T t) { return t.f() + t.f; } }",
+        "class T { public String toString() { return null; } String f() { return \"\" + this + new T(); } }",
+        "class T { static void f() { StringBuilder s = new StringBuilder(); s.append(1).append(\"a\"); } }",
+    ] {
+        if let Err(error) = compile_file(source) {
+            panic!("{error} in: {source}");
+        }
+    }
+}
+
+#[test]
+fn rejects_misused_objects() {
+    for (source, about) in [
+        (
+            "class T { int x; static int f() { return x; } }",
+            "field `x` needs an object",
+        ),
+        (
+            "class T { int x; static int f() { return T.x; } }",
+            "field `x` needs an object",
+        ),
+        (
+            "class T { void f() {} static void g() { f(); } }",
+            "method `f` needs an object",
+        ),
+        (
+            "class T { void f() {} static void g() { T.f(); } }",
+            "method `f` needs an object",
+        ),
+        (
+            "class T { static T f() { return this; } }",
+            "`this` cannot be used",
+        ),
+        (
+            "class T { int f() { return new T().y; } }",
+            "class `T` has no field `y`",
+        ),
+        (
+            "class T { void f() { this.g(); } }",
+            "class `T` has no method `g`",
+        ),
+        (
+            "class T { void f() { g(); } }",
+            "class `T` has no method `g`",
+        ),
+        (
+            "class T { T(int a) {} static T f() { return new T(); } }",
+            "no accessible method",
+        ),
+        ("class T { T(int a) {} T(int b) {} }", "already defined"),
+        (
+            "class T { T() { int a = 1; this(1); } T(int a) {} }",
+            "must be the first statement",
+        ),
+        (
+            "class T { int a = 1; T() { this(a); } T(int a) {} }",
+            "field `a` needs an object",
+        ),
+        ("class T { T() { super(1); } }", "takes no arguments"),
+        (
+            "class T { private int x; } class U { int f(T t) { return t.x; } }",
+            "`T.x` is private",
+        ),
+        (
+            "class T { private T() {} } class U { T t = new T(); }",
+            "no accessible method",
+        ),
+        (
+            "class T { private void f() {} } class U { void g(T t) { t.f(); } }",
+            "no accessible method",
+        ),
+        (
+            "class T { final int a = 1; void f() { a = 2; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { final int a = 1; void f(T t) { t.a++; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { final int a; }",
+            "`a` might not have been assigned",
+        ),
+        (
+            "class T { final int a; T() {} }",
+            "`a` might not have been assigned",
+        ),
+        (
+            "class T { final int a; T(boolean b) { if (b) return; a = 1; } }",
+            "`a` might not have been",
+        ),
+        (
+            "class T { final int a; T(boolean b) { if (b) a = 1; } }",
+            "`a` might not have been",
+        ),
+        (
+            "class T { final int a; T(boolean b) { if (b) a = 1; a = 2; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { final int a; T() { a = 1; a = 2; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { final int a; T() { int b = a; a = 1; } }",
+            "`a` might not have been",
+        ),
+        (
+            "class T { final int a; T() { a = 1; } void f() { a = 1; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { final int a; T() { this(1); a = 1; } T(int b) { a = b; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { void f(boolean b) { final int x; if (b) x = 1; x = 2; } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { void f(boolean b) { final int x; b = b && (x = 1) > 0; x = 2; } }",
+            "cannot assign the final",
+        ),
+        ("class T { int a = b, b = 1; }", "before it is initialized"),
+        ("class T { int a = 1L; }", "cannot convert long to int"),
+        (
+            "class T { } class U { T t = new U(); }",
+            "cannot convert U to T",
+        ),
+        (
+            "class T { } class U { boolean f(T t, U u) { return t == u; } }",
+            "does not apply to T and U",
+        ),
+        (
+            "class T { } class U { T f(U u) { return (T) u; } }",
+            "cannot convert U to T",
+        ),
+        (
+            "class T { static class T {} }",
+            "has the name of a class around it",
+        ),
+        (
+            "class T { static class U {} static class U {} }",
+            "already defined",
+        ),
+        (
+            "class T { String toString() { return null; } }",
+            "must be public",
+        ),
+        (
+            "class T { public int toString() { return 1; } }",
+            "must be public",
+        ),
+        ("class T { static int f() { return T; } }", "`T` is a class"),
+        (
+            "class T { int[] a; void f() { this.a.length = 1; } }",
+            "cannot be assigned",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    assert_rejected(
+        compile_file("class T { f() {} }"),
+        Syntax,
+        "needs a result type",
+    );
+    assert_rejected(
+        compile_file("class T { static T() {} }"),
+        Syntax,
+        "cannot have this modifier",
+    );
+}
+
+#[test]
 fn reports_unsupported_features_instead_of_guessing() {
     for (statements, about) in [
-        ("Object s = null;", "variables of type `Object`"),
+        ("Object s = null;", "the class `Object`"),
         (
             "int[] a = {}; System.out.println(a);",
             "printing a value of type int[]",
@@ -516,13 +703,21 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("\"a\".split(\",\");", "the method `String.split`"),
         ("\"a\".equals(1);", "the method `String.equals(int)`"),
         ("i = $String.units(\"\");", "the method `$String.units`"),
-        ("Object o = new Object();", "variables of type"),
-        ("i = new Object();", "`new` for anything but arrays"),
-        ("int[][][][][][][][][] a;", "this many dimensions"),
+        ("i = new Object();", "the class `Object`"),
+        ("new T() { };", "anonymous classes"),
+        ("new String(i, l);", "`new String(int, long)`"),
         (
-            "java.util.List<String> s = null;",
-            "variables of type `java.util.List`",
+            "final int x; while (b) x = 1;",
+            "a final variable in a loop",
         ),
+        (
+            "String s = \"\" + new T();",
+            "text of T, which has no `toString`",
+        ),
+        ("new T().equals(null);", "the method `T.equals`"),
+        ("super.f();", "`super`"),
+        ("int[][][][][][][][][] a;", "this many dimensions"),
+        ("java.util.List<String> s = null;", "generic types"),
         ("d = Math.random();", "the method `Math.random`"),
         (
             "i = Integer.parseInt(1);",
@@ -539,7 +734,6 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("try {} finally {}", "`try`"),
         ("throw null;", "`throw`"),
         ("a: { break a; }", "labels on statements"),
-        ("final int x; x = 1;", "final variables without"),
         ("int x = (x = 1) + 1;", "own initial value"),
         ("i = \"\"\"\n\"\"\";", "text blocks"),
         ("i = '\\u000a';", "Unicode escapes"),
@@ -548,22 +742,20 @@ fn reports_unsupported_features_instead_of_guessing() {
     }
     for (source, about) in [
         ("class T extends U {}", "inheritance"),
-        ("class T { int x; }", "instance fields"),
-        ("class T { static final int X; }", "final fields without"),
         (
-            "class T { static Object x; }",
-            "`Object` as a method or field",
+            "class T { static final int X; }",
+            "final static fields without",
         ),
+        ("class T { static Object x; }", "the class `Object`"),
         ("class T { static { } }", "initializer blocks"),
         ("class T { static native void f(); }", "`native`"),
-        ("class T { void f() {} }", "instance methods"),
-        ("class T { T() {} }", "constructors"),
-        ("class T { class U {} }", "nested classes"),
+        ("class T { class U {} }", "inner classes"),
+        ("class T { static interface U {} }", "interfaces"),
         ("interface T {}", "interfaces"),
         ("record T() {}", "records"),
         (
             "class T { static void f(Object s) {} }",
-            "`Object` as a parameter",
+            "the class `Object`",
         ),
         (
             "class T { static void f(int... s) { f(1, 2); } }",
@@ -628,6 +820,11 @@ fn check_deep_nesting() {
         format!("i = {}1;", "a[".repeat(100_000)),
         format!("int[] a = {};", "{".repeat(100_000)),
         format!("i = s{};", ".trim()".repeat(100_000)),
+        format!(
+            "T t = {}null{};",
+            "new T(".repeat(100_000),
+            ")".repeat(100_000)
+        ),
     ] {
         assert_rejected(compile_body(&statements), Unsupported, "");
     }
@@ -640,7 +837,8 @@ fn damaged_source_never_panics() {
         do { y = x--; } while (x > 1 && true || !false); return (byte) x + 'a' * -y; } \
         public static void main(String[] args) { System.out.println(\"\\u0041\" + 1.5e3f); } \
         private static long s = Math.max(1, 2); static String[][] q = {{\"a\", null}, new String[2]}; \
-        static int z(String t) { for (String[] r : q) t += r[0].trim() + new int[3][2][1].length; return t.length(); } static int w(int i) { switch (i) { case 1: i++; default: break; } \
+        static int z(String t) { for (String[] r : q) t += r[0].trim() + new int[3][2][1].length; return t.length(); } \
+        static class N { final int v; N n; N(int v) { this.v = v; } N() { this(1); } N g() { n = new N(); return n.g().n; } } static int w(int i) { switch (i) { case 1: i++; default: break; } \
         return switch (i) { case 1, 2 -> T.f(1); default -> { yield 3; } }; } }";
     assert!(compile_file(source).is_ok());
     const THREADS: usize = 4;

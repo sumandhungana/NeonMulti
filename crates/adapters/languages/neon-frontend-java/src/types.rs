@@ -1,8 +1,10 @@
 //! The supported Java types and the conversions between them.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
-use neon_nir::{Constant, ConvertOp, HeapType, HeapTypeId, Type};
+use neon_nir::{Constant, ConvertOp, Field, HeapType, HeapTypeId, HeapTypeKind, Type};
 
 /// The types that arrays can consist of in the end, whatever their dimensions.
 const SCALARS: [JavaType; 9] = [
@@ -20,28 +22,79 @@ const SCALARS: [JavaType; 9] = [
 /// How many dimensions an array can have.
 const MAXIMUM_DIMENSIONS: u8 = 8;
 
-/// The position of an array's innermost element type in [`SCALARS`].
+/// A class as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Scalar(u8);
+pub(crate) struct ClassType {
+    /// The position among all classes.
+    pub(crate) index: u32,
+    /// The name, for messages. It is kept here so that types can be shown without
+    /// access to the classes.
+    name: &'static str,
+}
 
-impl Scalar {
-    fn ty(self) -> JavaType {
-        SCALARS[usize::from(self.0)]
+impl ClassType {
+    pub(crate) fn new(index: u32, name: &str) -> Self {
+        static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+        // Each name is stored once and never freed, however often it is compiled.
+        let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        let names = names.get_or_insert_default();
+        let name = names.get(name).copied().unwrap_or_else(|| {
+            let name: &'static str = Box::leak(name.to_owned().into_boxed_str());
+            names.insert(name);
+            name
+        });
+        Self { index, name }
     }
 }
 
-/// Describes the managed types behind all reference types, in the order that
-/// [`JavaType::heap_type`] assumes.
-pub(crate) fn heap_types() -> Vec<HeapType> {
-    let mut types = vec![HeapType::array("String", Type::I16)];
-    for scalar in SCALARS {
-        let mut ty = scalar;
-        while let Some(array) = ty.array() {
-            types.push(HeapType::array(array.to_string(), ty.nir()));
-            ty = array;
+/// The innermost element type of an array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Scalar {
+    /// By its position in [`SCALARS`].
+    Basic(u8),
+    Class(ClassType),
+}
+
+impl Scalar {
+    fn ty(self) -> JavaType {
+        match self {
+            Self::Basic(index) => SCALARS[usize::from(index)],
+            Self::Class(class) => JavaType::Class(class),
         }
     }
+}
+
+/// How many managed types there are before those of the first class: `String` and the
+/// arrays of basic types.
+const BASIC_HEAP_TYPES: u32 = 1 + SCALARS.len() as u32 * MAXIMUM_DIMENSIONS as u32;
+
+/// How many managed types a class has: itself, and arrays of it.
+const CLASS_HEAP_TYPES: u32 = 1 + MAXIMUM_DIMENSIONS as u32;
+
+/// Describes the managed types behind all reference types, in the order that
+/// [`JavaType::heap_type`] assumes, given the classes and their fields.
+pub(crate) fn heap_types(
+    classes: impl IntoIterator<Item = (ClassType, Vec<Field>)>,
+) -> Vec<HeapType> {
+    let mut types = vec![HeapType::array("String", Type::I16)];
+    for scalar in SCALARS {
+        add_arrays(scalar, &mut types);
+    }
+    for (class, fields) in classes {
+        types.push(HeapType {
+            name: class.name.to_owned(),
+            kind: HeapTypeKind::Object(fields),
+        });
+        add_arrays(JavaType::Class(class), &mut types);
+    }
     types
+}
+
+fn add_arrays(mut ty: JavaType, types: &mut Vec<HeapType>) {
+    while let Some(array) = ty.array() {
+        types.push(HeapType::array(array.to_string(), ty.nir()));
+        ty = array;
+    }
 }
 
 /// A type.
@@ -56,6 +109,7 @@ pub(crate) enum JavaType {
     Float,
     Double,
     String,
+    Class(ClassType),
     /// An array with the given number of dimensions.
     Array(Scalar, u8),
     /// The type of `null`.
@@ -76,6 +130,7 @@ impl fmt::Display for JavaType {
             Self::Double => "double",
             Self::String => "String",
             Self::Null => "null",
+            Self::Class(class) => class.name,
             Self::Array(scalar, dimensions) => {
                 write!(f, "{}", scalar.ty())?;
                 return (0..*dimensions).try_for_each(|_| f.write_str("[]"));
@@ -108,15 +163,21 @@ impl JavaType {
             Self::Long => Type::I64,
             Self::Float => Type::F32,
             Self::Double => Type::F64,
-            Self::String | Self::Array(..) | Self::Null => Type::Ref(self.heap_type()),
+            Self::String | Self::Class(_) | Self::Array(..) | Self::Null => {
+                Type::Ref(self.heap_type())
+            }
         }
     }
 
     /// The managed type behind a reference type, by its position in [`heap_types`].
     pub(crate) const fn heap_type(self) -> HeapTypeId {
         HeapTypeId::from_raw(match self {
-            Self::Array(Scalar(scalar), dimensions) => {
+            Self::Array(Scalar::Basic(scalar), dimensions) => {
                 scalar as u32 * MAXIMUM_DIMENSIONS as u32 + dimensions as u32
+            }
+            Self::Class(class) => BASIC_HEAP_TYPES + class.index * CLASS_HEAP_TYPES,
+            Self::Array(Scalar::Class(class), dimensions) => {
+                BASIC_HEAP_TYPES + class.index * CLASS_HEAP_TYPES + dimensions as u32
             }
             _ => 0,
         })
@@ -129,8 +190,11 @@ impl JavaType {
             return (dimensions < MAXIMUM_DIMENSIONS)
                 .then_some(Self::Array(scalar, dimensions + 1));
         }
+        if let Self::Class(class) = self {
+            return Some(Self::Array(Scalar::Class(class), 1));
+        }
         let scalar = SCALARS.iter().position(|&scalar| scalar == self)?;
-        Some(Self::Array(Scalar(u8::try_from(scalar).ok()?), 1))
+        Some(Self::Array(Scalar::Basic(u8::try_from(scalar).ok()?), 1))
     }
 
     /// The type of the elements of an array.
@@ -143,7 +207,10 @@ impl JavaType {
     }
 
     pub(crate) const fn is_reference(self) -> bool {
-        matches!(self, Self::String | Self::Array(..) | Self::Null)
+        matches!(
+            self,
+            Self::String | Self::Class(_) | Self::Array(..) | Self::Null
+        )
     }
 
     /// The value that fields have until they are assigned.
@@ -156,7 +223,9 @@ impl JavaType {
             Self::Long => Constant::I64(0),
             Self::Float => Constant::F32(0.0),
             Self::Double => Constant::F64(0.0),
-            Self::String | Self::Array(..) | Self::Null => Constant::NullRef(self.heap_type()),
+            Self::String | Self::Class(_) | Self::Array(..) | Self::Null => {
+                Constant::NullRef(self.heap_type())
+            }
         }
     }
 
@@ -178,7 +247,7 @@ impl JavaType {
         self == to
             || match self {
                 Null => to.is_reference(),
-                Boolean | Double | Self::String | Self::Array(..) => false,
+                Boolean | Double | Self::String | Self::Class(_) | Self::Array(..) => false,
                 Byte => matches!(to, Short | Int | Long | Float | Double),
                 Short | Char => matches!(to, Int | Long | Float | Double),
                 Int => matches!(to, Long | Float | Double),

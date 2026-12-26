@@ -400,7 +400,7 @@ pub(crate) fn print_value(ty: JavaType, value: hir::Expression) -> hir::Statemen
         }
         JavaType::Char => (&runtime::PRINT_UTF16, convert(value, ty, JavaType::Int)),
         JavaType::Float => (&runtime::JAVA_PRINT_F32, value),
-        JavaType::String | JavaType::Array(..) | JavaType::Null => {
+        JavaType::String | JavaType::Class(_) | JavaType::Array(..) | JavaType::Null => {
             (&runtime::JAVA_PRINT_STRING, value)
         }
         JavaType::Double => (&runtime::JAVA_PRINT_F64, value),

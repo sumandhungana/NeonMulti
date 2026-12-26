@@ -1,6 +1,6 @@
 # 8. One HIR for all frontends
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-26
 
 ## Context

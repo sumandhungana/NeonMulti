@@ -671,6 +671,24 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                 self.statements(statements)?;
                 return self.expression(value);
             }
+            ExpressionKind::NewObject(heap_type) => {
+                InstructionKind::NewObject(self.shared.heap_type(*heap_type))
+            }
+            ExpressionKind::GetField(object, field) => InstructionKind::GetField {
+                object: self.value(object)?,
+                field: *field,
+            },
+            ExpressionKind::SetField(object, field, value) => {
+                let object = self.value(object)?;
+                let value = self.value(value)?;
+                let kind = InstructionKind::SetField {
+                    object,
+                    field: *field,
+                    value,
+                };
+                self.push_instruction(kind, None);
+                return Ok(Some(value));
+            }
             ExpressionKind::NewArray(heap_type, length) => {
                 let heap_type = self.shared.heap_type(*heap_type);
                 let length = self.value(length)?;
@@ -889,6 +907,7 @@ fn assigned_in_loop(statement: &Loop, assigned: &mut BTreeSet<LocalId>) {
 fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<LocalId>) {
     match &expression.kind {
         ExpressionKind::Constant(_)
+        | ExpressionKind::NewObject(_)
         | ExpressionKind::DataArray(..)
         | ExpressionKind::Data(_)
         | ExpressionKind::Local(_)
@@ -909,6 +928,7 @@ fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<Local
         | ExpressionKind::CompareInt(_, lhs, rhs)
         | ExpressionKind::CompareFloat(_, lhs, rhs)
         | ExpressionKind::ArrayGet(lhs, rhs)
+        | ExpressionKind::SetField(lhs, _, rhs)
         | ExpressionKind::And(lhs, rhs)
         | ExpressionKind::Or(lhs, rhs) => {
             assigned_in_expression(lhs, assigned);
@@ -917,6 +937,7 @@ fn assigned_in_expression(expression: &Expression, assigned: &mut BTreeSet<Local
         ExpressionKind::FloatNegate(operand)
         | ExpressionKind::Convert(_, operand)
         | ExpressionKind::NewArray(_, operand)
+        | ExpressionKind::GetField(operand, _)
         | ExpressionKind::ArrayLength(operand) => {
             assigned_in_expression(operand, assigned);
         }

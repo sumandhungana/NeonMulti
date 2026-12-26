@@ -248,6 +248,7 @@ class $Throw {
 // Conversions between text and numbers.
 class $Text {
     static native String from_chars(char[] characters);
+    static native String from_part(char[] characters, int start, int length);
     static native char[] to_chars(String text);
     static native int is_number(String text);
     static native double parse_f64(String text);
@@ -481,4 +482,141 @@ class $String {
     private static int next(String text, String other, int start) {
         return start > units(text) ? -1 : indexOf(text, other, start);
     }
+}
+
+class StringBuilder {
+    private char[] units;
+    private int count;
+
+    StringBuilder() { this(16); }
+    StringBuilder(int capacity) { units = new char[capacity]; }
+    StringBuilder(String text) {
+        this(text.length() + 16);
+        append(text);
+    }
+
+    // Makes room for more characters.
+    private void reserve(int added) {
+        int needed = count + added;
+        if (needed < 0) $Throw.exception("OutOfMemoryError: Required length exceeds implementation limit");
+        if (needed <= units.length) return;
+        char[] larger = new char[Math.max(needed, units.length < 1 << 29 ? units.length * 2 + 2 : needed)];
+        for (int i = 0; i < count; i++) larger[i] = units[i];
+        units = larger;
+    }
+    // Moves the characters from `start` on, making or closing a gap.
+    private void move(int start, int distance) {
+        if (distance > 0) {
+            reserve(distance);
+            for (int i = count - 1; i >= start; i--) units[i + distance] = units[i];
+        } else {
+            for (int i = start; i < count; i++) units[i + distance] = units[i];
+        }
+        count += distance;
+    }
+    private void check(int index) {
+        if (index < 0 || index >= count) $Throw.stringIndex(index, count);
+    }
+
+    StringBuilder append(String text) {
+        if (text == null) text = "null";
+        int length = $String.units(text);
+        reserve(length);
+        for (int i = 0; i < length; i++) units[count + i] = $String.unit(text, i);
+        count += length;
+        return this;
+    }
+    StringBuilder append(char a) {
+        reserve(1);
+        units[count++] = a;
+        return this;
+    }
+    StringBuilder append(char[] a) {
+        reserve(a.length);
+        for (char c : a) units[count++] = c;
+        return this;
+    }
+    StringBuilder append(StringBuilder a) { return append(a == null ? "null" : a.toString()); }
+    StringBuilder append(boolean a) { return append("" + a); }
+    StringBuilder append(int a) { return append("" + a); }
+    StringBuilder append(long a) { return append("" + a); }
+    StringBuilder append(float a) { return append("" + a); }
+    StringBuilder append(double a) { return append("" + a); }
+
+    StringBuilder insert(int offset, String text) {
+        if (offset < 0 || offset > count) $Throw.range(offset, count, count);
+        if (text == null) text = "null";
+        move(offset, text.length());
+        for (int i = 0; i < text.length(); i++) units[offset + i] = $String.unit(text, i);
+        return this;
+    }
+    StringBuilder insert(int offset, boolean a) { return insert(offset, "" + a); }
+    StringBuilder insert(int offset, char a) { return insert(offset, "" + a); }
+    StringBuilder insert(int offset, int a) { return insert(offset, "" + a); }
+    StringBuilder insert(int offset, long a) { return insert(offset, "" + a); }
+    StringBuilder insert(int offset, float a) { return insert(offset, "" + a); }
+    StringBuilder insert(int offset, double a) { return insert(offset, "" + a); }
+
+    StringBuilder delete(int start, int end) {
+        end = Math.min(end, count);
+        if (start < 0 || start > end) $Throw.range(start, end, count);
+        move(end, start - end);
+        return this;
+    }
+    StringBuilder deleteCharAt(int index) {
+        check(index);
+        return delete(index, index + 1);
+    }
+    StringBuilder replace(int start, int end, String text) {
+        end = Math.min(end, count);
+        if (start < 0 || start > end) $Throw.range(start, end, count);
+        move(end, text.length() - (end - start));
+        for (int i = 0; i < text.length(); i++) units[start + i] = $String.unit(text, i);
+        return this;
+    }
+    StringBuilder reverse() {
+        for (int i = 0, j = count - 1; i < j; i++, j--) {
+            char c = units[i];
+            units[i] = units[j];
+            units[j] = c;
+        }
+        // The halves of characters beyond the first 65536 keep their order.
+        for (int i = 0; i < count - 1; i++) {
+            char low = units[i], high = units[i + 1];
+            if (low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff) {
+                units[i++] = high;
+                units[i] = low;
+            }
+        }
+        return this;
+    }
+
+    int length() { return count; }
+    boolean isEmpty() { return count == 0; }
+    char charAt(int index) {
+        check(index);
+        return units[index];
+    }
+    void setCharAt(int index, char c) {
+        check(index);
+        units[index] = c;
+    }
+    void setLength(int length) {
+        if (length < 0) {
+            $Throw.exception("StringIndexOutOfBoundsException: String index out of range: " + length);
+        }
+        if (length > count) reserve(length - count);
+        for (int i = count; i < length; i++) units[i] = 0;
+        count = length;
+    }
+    String substring(int start) { return substring(start, count); }
+    String substring(int start, int end) {
+        if (start < 0 || start > end || end > count) $Throw.range(start, end, count);
+        return $Text.from_part(units, start, end - start);
+    }
+    int indexOf(String text) { return toString().indexOf(text); }
+    int indexOf(String text, int start) { return toString().indexOf(text, start); }
+    int lastIndexOf(String text) { return toString().lastIndexOf(text); }
+    int compareTo(StringBuilder other) { return toString().compareTo(other.toString()); }
+    public String toString() { return $Text.from_part(units, 0, count); }
 }

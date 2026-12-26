@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 
 use neon_abi::{AbiType, layout, runtime};
 use neon_nir::{
-    BinaryOp, BlockId, Constant, ConvertOp, DataId, FloatPredicate, Function, FunctionId,
-    FunctionKind, HeapTypeId, HeapTypeKind, Instruction, InstructionKind, IntPredicate, JumpTarget,
+    BinaryOp, BlockId, Constant, ConvertOp, DataId, FieldIndex, FloatPredicate, Function,
+    FunctionId, FunctionKind, HeapTypeId, HeapTypeKind, InstructionKind, IntPredicate, JumpTarget,
     Module, TerminatorKind, Type, ValueId,
 };
 
@@ -60,6 +60,11 @@ pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
     }
     constant_arrays(&mut output, module);
     output.push_str(INTRINSICS);
+    line!(
+        output,
+        "declare {REFERENCE} @{}(i64)",
+        runtime::ALLOCATE_OBJECT.symbol
+    );
     line!(
         output,
         "declare {REFERENCE} @{}(i64, i64)",
@@ -298,24 +303,6 @@ impl<'a> FunctionEmitter<'a> {
         {
             return Err(CodegenError::InvalidMain);
         }
-        let is_object = |instruction: &Instruction| {
-            matches!(
-                instruction.kind,
-                InstructionKind::NewObject(_)
-                    | InstructionKind::GetField { .. }
-                    | InstructionKind::SetField { .. }
-            )
-        };
-        if function
-            .blocks()
-            .iter()
-            .any(|block| block.instructions.iter().any(is_object))
-        {
-            return Err(CodegenError::Unsupported {
-                function: function.name.clone(),
-                feature: "managed objects are",
-            });
-        }
         let mut operands: Vec<String> = (0..function.values().len())
             .map(|index| format!("%v{index}"))
             .collect();
@@ -553,12 +540,58 @@ impl<'a> FunctionEmitter<'a> {
                 let value = self.typed(value);
                 line!(self.code, "  store {value}, {REFERENCE} {address}");
             }
-            InstructionKind::NewObject(_)
-            | InstructionKind::GetField { .. }
-            | InstructionKind::SetField { .. } => {
-                unreachable!("functions that use objects are rejected on construction")
+            InstructionKind::NewObject(heap_type) => {
+                let structure = self.structure(heap_type);
+                // The size is the distance between two such structures.
+                line!(
+                    self.code,
+                    "  {name} = call {REFERENCE} @{}(i64 ptrtoint \
+                     (ptr getelementptr ({structure}, ptr null, i64 1) to i64))",
+                    runtime::ALLOCATE_OBJECT.symbol
+                );
+            }
+            InstructionKind::GetField { object, field } => {
+                let ty = result.map_or("i8", |result| self.type_of(result));
+                let address = self.field(object, field);
+                line!(self.code, "  {name} = load {ty}, {REFERENCE} {address}");
+            }
+            InstructionKind::SetField {
+                object,
+                field,
+                value,
+            } => {
+                let address = self.field(object, field);
+                let value = self.typed(value);
+                line!(self.code, "  store {value}, {REFERENCE} {address}");
             }
         }
+    }
+
+    /// The LLVM type of an object with its header.
+    fn structure(&self, heap_type: HeapTypeId) -> String {
+        let mut parts = vec!["i64"];
+        if let Some(HeapTypeKind::Object(fields)) =
+            self.module.heap_type(heap_type).map(|ty| &ty.kind)
+        {
+            parts.extend(fields.iter().map(|field| llvm_type(field.ty)));
+        }
+        format!("{{ {} }}", parts.join(", "))
+    }
+
+    /// Computes the address of a field, trapping if the object is null.
+    fn field(&mut self, object: ValueId, field: FieldIndex) -> String {
+        let structure = match self.nir_type(object) {
+            Type::Ref(heap_type) => self.structure(heap_type),
+            _ => "{ i64 }".to_owned(),
+        };
+        let object = self.operand(object);
+        let is_null = self.compute(&format!("icmp eq {REFERENCE} {object}, null"));
+        self.trap_if(&is_null);
+        // The header comes first.
+        let position = u64::from(field.as_u32()) + 1;
+        self.compute(&format!(
+            "getelementptr inbounds {structure}, {REFERENCE} {object}, i32 0, i32 {position}"
+        ))
     }
 
     /// The LLVM type of an array type's elements.

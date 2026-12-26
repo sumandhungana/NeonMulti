@@ -1,6 +1,6 @@
 # 12. Strings are arrays of UTF-16 code units
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-27
 
 ## Context

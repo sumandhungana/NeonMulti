@@ -1,8 +1,9 @@
 //! Parses tokens into the syntax tree.
 
 use crate::ast::{
-    BinaryOp, Case, Class, Expression, ExpressionKind, Field, ForEach, Literal, Loop, Method,
-    Parameter, Statement, StatementKind, Switch, UnaryOp, Variable,
+    BaseType, BinaryOp, Case, Class, Constructor, Expression, ExpressionKind, Field, ForEach,
+    Literal, Loop, Method, Parameter, Statement, StatementKind, Switch, TypeName, UnaryOp,
+    Variable,
 };
 use crate::error::{JavaError, Position};
 use crate::lexer::{Token, TokenKind};
@@ -221,6 +222,10 @@ impl Parser {
 
     fn class(&mut self) -> Result<Class> {
         self.modifiers()?;
+        self.class_after_modifiers()
+    }
+
+    fn class_after_modifiers(&mut self) -> Result<Class> {
         let position = self.position();
         match self.peek() {
             TokenKind::Keyword("interface") => return position.unsupported("interfaces"),
@@ -243,55 +248,90 @@ impl Parser {
             _ => {}
         }
         self.expect("{")?;
-        let mut fields = Vec::new();
-        let mut methods = Vec::new();
-        while !self.eat("}") {
-            if !self.eat(";") {
-                self.member(&mut fields, &mut methods)?;
-            }
-        }
-        Ok(Class {
+        let mut class = Class {
             name,
             position,
-            fields,
-            methods,
-        })
+            fields: Vec::new(),
+            constructors: Vec::new(),
+            methods: Vec::new(),
+            nested: Vec::new(),
+        };
+        while !self.eat("}") {
+            if !self.eat(";") {
+                self.member(&mut class)?;
+            }
+        }
+        Ok(class)
     }
 
-    fn member(&mut self, fields: &mut Vec<Field>, methods: &mut Vec<Method>) -> Result<()> {
-        let start = self.position();
+    fn member(&mut self, class: &mut Class) -> Result<()> {
         let modifiers = self.modifiers()?;
+        let position = self.position();
         match self.peek() {
-            TokenKind::Keyword("class" | "interface" | "enum") => {
-                return self.position().unsupported("nested classes");
+            TokenKind::Keyword("class") if !modifiers.is_static => {
+                return position.unsupported("inner classes (add `static`)");
             }
-            TokenKind::Symbol("{") => return self.position().unsupported("initializer blocks"),
-            TokenKind::Symbol("<") => return self.position().unsupported("generic methods"),
-            TokenKind::Identifier(_) if self.is_symbol_at(1, "(") => {
-                return self.position().unsupported("constructors");
+            TokenKind::Keyword("class" | "interface" | "enum") => {
+                class.nested.push(self.nested(Self::class_after_modifiers)?);
+                return Ok(());
+            }
+            TokenKind::Symbol("{") => return position.unsupported("initializer blocks"),
+            TokenKind::Symbol("<") => return position.unsupported("generic methods"),
+            TokenKind::Identifier(name) if self.is_symbol_at(1, "(") => {
+                if *name != class.name {
+                    return position.syntax("a method needs a result type");
+                }
+                if modifiers.is_static || modifiers.is_final {
+                    return position.syntax("a constructor cannot have this modifier");
+                }
+                self.bump();
+                self.bump();
+                let parameters = self.parameters()?;
+                class.constructors.push(Constructor {
+                    position,
+                    is_private: modifiers.is_private,
+                    parameters,
+                    body: self.block()?,
+                });
+                return Ok(());
             }
             _ => {}
         }
         let result = if self.eat_keyword("void") {
             None
         } else {
-            Some(self.ty("as a method or field type")?)
+            Some(self.ty()?)
         };
         let position = self.position();
         let name = self.identifier()?;
-        if !self.is_symbol("(") {
+        if !self.eat("(") {
             let Some(ty) = result else {
                 return self.expected("`(`");
             };
-            if !modifiers.is_static {
-                return position.unsupported("instance fields (add `static`)");
-            }
-            return self.fields(&modifiers, ty, position, name, fields);
+            return self.fields(&modifiers, &ty, position, name, &mut class.fields);
         }
-        if !modifiers.is_static {
-            return start.unsupported("instance methods (add `static`)");
-        }
-        self.expect("(")?;
+        let parameters = self.parameters()?;
+        let body = if modifiers.is_native {
+            self.expect(";")?;
+            None
+        } else {
+            Some(self.block()?)
+        };
+        class.methods.push(Method {
+            name,
+            position,
+            is_public: modifiers.is_public,
+            is_private: modifiers.is_private,
+            is_static: modifiers.is_static,
+            parameters,
+            result,
+            body,
+        });
+        Ok(())
+    }
+
+    /// Reads parameters and a `throws` clause after the opening parenthesis.
+    fn parameters(&mut self) -> Result<Vec<Parameter>> {
         let mut parameters = Vec::new();
         if !self.eat(")") {
             loop {
@@ -309,48 +349,32 @@ impl Parser {
                 self.qualified_name()?;
             }
         }
-        let body = if modifiers.is_native {
-            self.expect(";")?;
-            None
-        } else {
-            Some(self.block()?)
-        };
-        methods.push(Method {
-            name,
-            position,
-            is_public: modifiers.is_public,
-            is_private: modifiers.is_private,
-            parameters,
-            result,
-            body,
-        });
-        Ok(())
+        Ok(parameters)
     }
 
     /// Parses the rest of a field declaration after the first name.
     fn fields(
         &mut self,
         modifiers: &Modifiers,
-        ty: JavaType,
+        ty: &TypeName,
         mut position: Position,
         mut name: String,
         fields: &mut Vec<Field>,
     ) -> Result<()> {
         loop {
-            let field_type = self.brackets(ty)?;
+            let mut field_type = ty.clone();
+            self.brackets(&mut field_type);
             let value = if self.eat("=") {
                 Some(self.initial_value()?)
             } else {
                 None
             };
-            if modifiers.is_final && value.is_none() {
-                return position.unsupported("final fields without an initial value");
-            }
             fields.push(Field {
                 name,
                 position,
                 is_private: modifiers.is_private,
                 is_final: modifiers.is_final,
+                is_static: modifiers.is_static,
                 ty: field_type,
                 value,
             });
@@ -364,15 +388,12 @@ impl Parser {
 
     fn parameter(&mut self) -> Result<Parameter> {
         let is_final = self.eat_keyword("final");
-        let mut ty = self.ty("as a parameter type")?;
-        let position = self.position();
+        let mut ty = self.ty()?;
         let is_variable = self.eat("...");
-        if is_variable {
-            ty = array_of(ty, position)?;
-        }
+        ty.dimensions += usize::from(is_variable);
         let position = self.position();
         let name = self.identifier()?;
-        ty = self.brackets(ty)?;
+        self.brackets(&mut ty);
         Ok(Parameter {
             name,
             position,
@@ -382,45 +403,81 @@ impl Parser {
         })
     }
 
-    /// Reads a type, naming it if it is not supported.
-    fn ty(&mut self, usage: &str) -> Result<JavaType> {
+    /// Reads a type.
+    fn ty(&mut self) -> Result<TypeName> {
+        let mut ty = self.base_type()?;
+        self.brackets(&mut ty);
+        Ok(ty)
+    }
+
+    /// Reads a type without `[]`.
+    fn base_type(&mut self) -> Result<TypeName> {
         let position = self.position();
-        let ty = match self.peek() {
+        let base = match self.peek() {
             TokenKind::Identifier(name) if name == "String" => {
                 self.bump();
-                JavaType::String
+                BaseType::Basic(JavaType::String)
             }
-            TokenKind::Identifier(name) => {
-                return position.unsupported(format!("`{name}` {usage}"));
-            }
+            TokenKind::Identifier(_) => BaseType::Class(self.qualified_name()?),
             _ => match self.primitive_type() {
-                Some(ty) => ty,
+                Some(ty) => BaseType::Basic(ty),
                 None => return self.expected("a type"),
             },
         };
-        self.brackets(ty)
+        if self.is_symbol("<") {
+            return position.unsupported("generic types");
+        }
+        Ok(TypeName {
+            position,
+            base,
+            dimensions: 0,
+        })
     }
 
     /// Reads any number of `[]` after a type or name.
-    fn brackets(&mut self, mut ty: JavaType) -> Result<JavaType> {
+    fn brackets(&mut self, ty: &mut TypeName) {
         while self.is_symbol("[") && self.is_symbol_at(1, "]") {
-            ty = array_of(ty, self.position())?;
+            ty.dimensions += 1;
             self.bump();
             self.bump();
         }
-        Ok(ty)
     }
 
     /// Whether a supported type in parentheses follows, which makes a cast.
     fn is_cast(&self) -> bool {
-        let is_primitive = matches!(self.kind_at(1), TokenKind::Keyword(word)
-            if JavaType::from_keyword(word).is_some());
-        let is_string = matches!(self.kind_at(1), TokenKind::Identifier(name) if name == "String");
-        is_primitive || (is_string && (self.is_symbol_at(2, ")") || self.is_symbol_at(2, "[")))
+        let is_primitive = |offset| {
+            matches!(self.kind_at(offset), TokenKind::Keyword(word)
+                if JavaType::from_keyword(word).is_some())
+        };
+        if is_primitive(1) {
+            return true;
+        }
+        let mut offset = 1;
+        loop {
+            if !matches!(self.kind_at(offset), TokenKind::Identifier(_)) {
+                return false;
+            }
+            offset += 1;
+            if !self.is_symbol_at(offset, ".") {
+                break;
+            }
+            offset += 1;
+        }
+        while self.is_symbol_at(offset, "[") && self.is_symbol_at(offset + 1, "]") {
+            offset += 2;
+        }
+        // Otherwise it is an expression in parentheses, perhaps before an operator.
+        self.is_symbol_at(offset, ")")
+            && match self.kind_at(offset + 1) {
+                TokenKind::Identifier(_) | TokenKind::Literal(_) => true,
+                TokenKind::Keyword(word) => matches!(*word, "this" | "new" | "switch" | "super"),
+                TokenKind::Symbol(symbol) => matches!(*symbol, "(" | "!" | "~"),
+                _ => false,
+            }
     }
 
     /// Reads the elements of an array between braces.
-    fn elements(&mut self, ty: Option<JavaType>) -> Result<Expression> {
+    fn elements(&mut self, ty: Option<TypeName>) -> Result<Expression> {
         let position = self.position();
         self.expect("{")?;
         let mut elements = Vec::new();
@@ -443,36 +500,32 @@ impl Parser {
         }
     }
 
-    /// Parses an array creation after `new`.
-    fn new_array(&mut self, position: Position) -> Result<Expression> {
-        let start = self.position();
-        let ty = match self.peek() {
-            TokenKind::Identifier(name) if name == "String" => {
-                self.bump();
-                JavaType::String
+    /// Parses the creation of an object or array after `new`.
+    fn creation(&mut self, position: Position) -> Result<Expression> {
+        let mut ty = self.base_type()?;
+        if self.eat("(") {
+            let arguments = self.arguments()?;
+            if self.is_symbol("{") {
+                return position.unsupported("anonymous classes");
             }
-            TokenKind::Keyword(word) if JavaType::from_keyword(word).is_some() => {
-                self.primitive_type().unwrap_or(JavaType::Int)
-            }
-            _ => return position.unsupported("`new` for anything but arrays"),
-        };
+            return self.build(position, ExpressionKind::New(ty, arguments));
+        }
         if !self.is_symbol("[") {
-            return position.unsupported("`new` for anything but arrays");
+            return self.expected("`(` or `[`");
         }
         if self.is_symbol_at(1, "]") {
-            let ty = self.brackets(ty)?;
+            self.brackets(&mut ty);
             return self.elements(Some(ty));
         }
         let mut lengths = Vec::new();
-        let mut array = ty;
         while self.is_symbol("[") && !self.is_symbol_at(1, "]") {
             self.bump();
             lengths.push(self.expression()?);
             self.expect("]")?;
-            array = array_of(array, start)?;
         }
-        let array = self.brackets(array)?;
-        self.build(position, ExpressionKind::NewArray(array, lengths))
+        ty.dimensions = lengths.len();
+        self.brackets(&mut ty);
+        self.build(position, ExpressionKind::NewArray(ty, lengths))
     }
 
     // Statements
@@ -617,15 +670,10 @@ impl Parser {
             self.bump();
             None
         } else if self.is_reference_declaration()
-            && !matches!(self.peek(), TokenKind::Identifier(name) if name == "String")
-        {
-            let name = self.qualified_name()?.join(".");
-            return start.unsupported(format!("variables of type `{name}`"));
-        } else if self.is_reference_declaration()
             || matches!(self.peek(), TokenKind::Keyword(word)
                 if JavaType::from_keyword(word).is_some())
         {
-            Some(self.ty("as a variable type")?)
+            Some(self.ty()?)
         } else if is_final {
             return self.expected("a type");
         } else {
@@ -640,8 +688,12 @@ impl Parser {
         loop {
             let position = self.position();
             let name = self.identifier()?;
-            let own_type = match ty {
-                Some(ty) if self.is_symbol("[") => Some(self.brackets(ty)?),
+            let own_type = match &ty {
+                Some(ty) if self.is_symbol("[") => {
+                    let mut ty = ty.clone();
+                    self.brackets(&mut ty);
+                    Some(ty)
+                }
                 _ => None,
             };
             let value = if self.eat("=") {
@@ -704,6 +756,16 @@ impl Parser {
                     self.expect(";")?;
                     return Ok(StatementKind::Yield(value));
                 }
+            }
+            TokenKind::Keyword(word @ ("this" | "super")) if self.is_symbol_at(1, "(") => {
+                self.bump();
+                self.bump();
+                let arguments = self.arguments()?;
+                self.expect(";")?;
+                return Ok(StatementKind::ConstructorCall {
+                    is_super: word == "super",
+                    arguments,
+                });
             }
             TokenKind::Keyword(word @ ("try" | "throw" | "synchronized" | "assert")) => {
                 return position.unsupported(format!("`{word}`"));
@@ -870,7 +932,8 @@ impl Parser {
             ExpressionKind::Assign { .. }
             | ExpressionKind::Step { .. }
             | ExpressionKind::Call { .. }
-            | ExpressionKind::MethodCall { .. } => Ok(expression),
+            | ExpressionKind::MethodCall { .. }
+            | ExpressionKind::New(..) => Ok(expression),
             _ => expression.position.syntax("not a statement"),
         }
     }
@@ -888,8 +951,9 @@ impl Parser {
                 .unwrap_or(0)
         };
         let depth = 1 + match &kind {
-            ExpressionKind::Literal(_) | ExpressionKind::Name(_) => 0,
+            ExpressionKind::Literal(_) | ExpressionKind::Name(_) | ExpressionKind::This => 0,
             ExpressionKind::Call { arguments, .. }
+            | ExpressionKind::New(_, arguments)
             | ExpressionKind::NewArray(_, arguments)
             | ExpressionKind::Elements(_, arguments) => {
                 height(&arguments.iter().collect::<Vec<_>>())
@@ -1043,7 +1107,7 @@ impl Parser {
             TokenKind::Symbol("(") => {
                 if self.is_cast() {
                     self.bump();
-                    let ty = self.ty("in a cast")?;
+                    let ty = self.ty()?;
                     self.expect(")")?;
                     let operand = Box::new(self.unary()?);
                     return self.build(position, ExpressionKind::Cast(ty, operand));
@@ -1163,11 +1227,13 @@ impl Parser {
             }
             TokenKind::Keyword("new") => {
                 self.bump();
-                self.new_array(position)
+                self.creation(position)
             }
-            TokenKind::Keyword(word @ ("this" | "super")) => {
-                position.unsupported(format!("`{word}`"))
+            TokenKind::Keyword("this") => {
+                self.bump();
+                self.build(position, ExpressionKind::This)
             }
+            TokenKind::Keyword("super") => position.unsupported("`super`"),
             TokenKind::Keyword("switch") => {
                 self.bump();
                 let outer = std::mem::replace(&mut self.tallest, 0);
@@ -1181,18 +1247,12 @@ impl Parser {
     }
 }
 
-/// The type of arrays with elements of the given type.
-fn array_of(ty: JavaType, position: Position) -> Result<JavaType> {
-    match ty.array() {
-        Some(array) => Ok(array),
-        None => position.unsupported("arrays with this many dimensions"),
-    }
-}
-
 /// Checks that an expression can be the target of an assignment.
 fn assignable(target: Expression) -> Result<Expression> {
     match target.kind {
-        ExpressionKind::Name(_) | ExpressionKind::Index(..) => Ok(target),
+        ExpressionKind::Name(_) | ExpressionKind::Member(..) | ExpressionKind::Index(..) => {
+            Ok(target)
+        }
         _ => target.position.syntax("only variables can be assigned"),
     }
 }

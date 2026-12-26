@@ -11,7 +11,7 @@ neon languages                        # list the languages
 
 | Language | State |
 |---|---|
-| Java | A growing subset: static methods and fields, primitive types, strings, arrays, control flow, `Math` |
+| Java | A growing subset: classes without inheritance, strings, arrays, primitive types, control flow, `Math`, `StringBuilder` |
 | Rust, Go, Python, JavaScript | Planned |
 
 ## Documentation

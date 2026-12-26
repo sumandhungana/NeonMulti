@@ -1,6 +1,6 @@
 # 9. Global variables have their own instructions
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-26
 
 ## Context

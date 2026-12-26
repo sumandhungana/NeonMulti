@@ -13,11 +13,12 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [5](0005-llvm-through-text-and-clang.md) | Use LLVM through text and clang | Accepted |
 | [6](0006-windows-first.md) | Run on Windows x64 first | Accepted |
 | [7](0007-java-from-source.md) | Compile Java from source, not bytecode | Accepted |
-| [8](0008-shared-hir.md) | One HIR for all frontends | Proposed |
-| [9](0009-global-variables.md) | Global variables have their own instructions | Proposed |
-| [10](0010-java-library-in-java.md) | Write the Java library in Java | Proposed |
-| [11](0011-allocate-without-freeing.md) | Allocate managed memory without freeing it, for now | Proposed |
-| [12](0012-strings-are-arrays.md) | Strings are arrays of UTF-16 code units | Proposed |
+| [8](0008-shared-hir.md) | One HIR for all frontends | Accepted |
+| [9](0009-global-variables.md) | Global variables have their own instructions | Accepted |
+| [10](0010-java-library-in-java.md) | Write the Java library in Java | Accepted |
+| [11](0011-allocate-without-freeing.md) | Allocate managed memory without freeing it, for now | Accepted |
+| [12](0012-strings-are-arrays.md) | Strings are arrays of UTF-16 code units | Accepted |
+| [13](0013-objects-as-structures.md) | Objects are structures that begin with a header | Accepted |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 

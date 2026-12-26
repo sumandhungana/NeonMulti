@@ -3,6 +3,10 @@
 //! Every object starts with a header of 8 bytes, which is reserved for the garbage
 //! collector and for type information. It is zero for now.
 
+/// The size of the header. The fields of an object follow it, laid out like those of
+/// a C structure.
+pub const HEADER: u64 = 8;
+
 /// The offset of an array's length, an `int64_t`.
 pub const ARRAY_LENGTH: u64 = 8;
 

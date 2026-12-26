@@ -1,0 +1,597 @@
+//! Checks variables, fields and elements: finding, reading and assigning them.
+
+use neon_hir as hir;
+use neon_hir::LocalId;
+use neon_nir::FieldIndex;
+
+use crate::ast::{Expression, ExpressionKind};
+use crate::check::{Blank, MethodChecker, Name, Place, Result, Variable};
+use crate::classes::ClassIndex;
+use crate::error::Position;
+use crate::types::{ClassType, JavaType};
+use crate::values::{array_get, array_length, convert, expression, sequence};
+impl<'c, 'a> MethodChecker<'c, 'a> {
+    /// Prepares the final fields that the constructor has to assign.
+    pub(crate) fn declare_blank_fields(&mut self) {
+        let classes = self.classes;
+        for (index, field) in classes.list[self.class.0].fields.iter().enumerate() {
+            if field.member.is_some() && field.source.is_final && field.source.value.is_none() {
+                let assigned = self.new_local(&field.source.name, JavaType::Boolean, false);
+                self.declare_blank(Variable::Member(index), assigned);
+            }
+        }
+    }
+
+    /// Follows a final variable that can be assigned once. Whether it certainly has a
+    /// value, and whether it certainly has none, are treated like the states of two
+    /// variables of their own.
+    pub(crate) fn declare_blank(&mut self, variable: Variable, assigned: LocalId) {
+        let unassigned = self.new_local("unassigned", JavaType::Boolean, false);
+        self.assign(unassigned);
+        let loop_count = self.loop_depth();
+        self.blanks.push(Blank {
+            variable,
+            assigned,
+            unassigned,
+            loop_count,
+        });
+    }
+
+    pub(crate) fn is_certain(&self, local: LocalId) -> bool {
+        let certain = |state: &Vec<bool>| state.get(local.0).copied().unwrap_or(false);
+        self.state.as_ref().is_none_or(certain)
+    }
+
+    /// Checks that the constructor has assigned all final fields.
+    pub(crate) fn check_blank_fields(&self, position: Position) -> Result<()> {
+        for blank in &self.blanks {
+            if let Variable::Member(index) = blank.variable
+                && !self.is_certain(blank.assigned)
+            {
+                let name = &self.classes.list[self.class.0].fields[index].source.name;
+                return position
+                    .semantic(format!("final field `{name}` might not have been assigned"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that a final variable can be assigned here, and records that it is.
+    pub(crate) fn assign_blank(
+        &mut self,
+        variable: Variable,
+        name: &str,
+        position: Position,
+    ) -> Result<()> {
+        let found = self.blanks.iter().find(|blank| blank.variable == variable);
+        let Some(blank) = found.filter(|blank| self.is_certain(blank.unassigned)) else {
+            return position.semantic(format!("cannot assign the final variable `{name}`"));
+        };
+        if self.loop_depth() > blank.loop_count {
+            return position.unsupported("assigning a final variable in a loop");
+        }
+        let (assigned, unassigned) = (blank.assigned, blank.unassigned);
+        self.assign(assigned);
+        if let Some(state) = &mut self.state {
+            state[unassigned.0] = false;
+        }
+        Ok(())
+    }
+
+    /// Finds the variable that names separated by dots begin with, and how many of
+    /// the names belong to it. The others are members of its value.
+    pub(crate) fn find(&self, path: &[String], position: Position) -> Result<(Variable, usize)> {
+        let first = &path[0];
+        match self.scope.iter().rev().find(|(name, _)| name == first) {
+            Some((_, Name::Local(local))) => return Ok((Variable::Local(*local), 1)),
+            Some((_, Name::BeingDeclared)) => {
+                return position.unsupported("variables used in their own initial value");
+            }
+            None => {}
+        }
+        if let Some((class, field)) = self.find_visible_field(first) {
+            if self.classes.list[class.0].fields[field].member.is_none() {
+                return Ok((Variable::Static(class, field), 1));
+            }
+            if class != self.class || self.this.is_none() {
+                return position.semantic(format!(
+                    "field `{first}` needs an object, but there is none here"
+                ));
+            }
+            return Ok((Variable::Member(field), 1));
+        }
+        let Some((class, count)) = self.classes.find_path(path, self.class) else {
+            return if path.len() == 1 {
+                position.semantic(format!("variable `{first}` is not defined"))
+            } else {
+                position.unsupported(format!("the field `{}`", path.join(".")))
+            };
+        };
+        let Some(name) = path.get(count) else {
+            return position.semantic(format!("`{}` is a class", path.join(".")));
+        };
+        let field = self.accessible_field(class, name, position)?;
+        if self.classes.list[class.0].fields[field].member.is_some() {
+            return position.semantic(format!("field `{name}` needs an object, not a class"));
+        }
+        Ok((Variable::Static(class, field), count + 1))
+    }
+
+    /// Finds a field that can be used by its name alone, in this class or one around
+    /// it.
+    pub(crate) fn find_visible_field(&self, name: &str) -> Option<(ClassIndex, usize)> {
+        let mut surrounding = Some(self.class);
+        while let Some(class) = surrounding {
+            if let Some(field) = self.find_field(class, name) {
+                return Some((class, field));
+            }
+            surrounding = self.classes.list[class.0].outer;
+        }
+        None
+    }
+
+    /// Finds a field of a class that this code may use.
+    pub(crate) fn accessible_field(
+        &self,
+        class: ClassIndex,
+        name: &str,
+        position: Position,
+    ) -> Result<usize> {
+        let info = &self.classes.list[class.0];
+        match self.find_field(class, name) {
+            Some(field) if info.fields[field].source.is_private && !self.is_friend(class) => {
+                position.semantic(format!("field `{}.{name}` is private", info.name))
+            }
+            Some(field) => Ok(field),
+            None if info.is_library => {
+                position.unsupported(format!("the field `{}.{name}`", info.name))
+            }
+            None => position.semantic(format!("class `{}` has no field `{name}`", info.name)),
+        }
+    }
+
+    /// Whether this code can use the private members of a class.
+    pub(crate) fn is_friend(&self, class: ClassIndex) -> bool {
+        self.classes.outermost(class) == self.classes.outermost(self.class)
+    }
+
+    /// Checks a variable with members, given as names separated by dots.
+    pub(crate) fn named(
+        &mut self,
+        path: &[String],
+        position: Position,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let (variable, count) = self.find(path, position)?;
+        let (mut ty, value) = self.read(variable, &path[..count], position)?;
+        let mut value = self.initialized(variable, value);
+        for name in &path[count..] {
+            (ty, value) = self.member(position, ty, value, name)?;
+        }
+        Ok((ty, value))
+    }
+
+    /// Checks access to a member of a value.
+    pub(crate) fn member(
+        &mut self,
+        position: Position,
+        ty: JavaType,
+        value: hir::Expression,
+        name: &str,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let mut statements = Vec::new();
+        if let JavaType::Class(class) = ty {
+            let (member, field) = self.object_field(position, class, name)?;
+            let object = self.hold(ty, value, &mut statements);
+            statements.push(self.check_null(&object)?);
+            let kind = hir::ExpressionKind::GetField(Box::new(object), member);
+            return Ok((field, sequence(statements, expression(field.nir(), kind))));
+        }
+        if ty.element().is_none() || name != "length" {
+            return position.semantic(format!("{ty} has no field `{name}`"));
+        }
+        let array = self.hold(ty, value, &mut statements);
+        statements.push(self.check_null(&array)?);
+        let length = array_length(array);
+        Ok((JavaType::Int, sequence(statements, length)))
+    }
+
+    /// Finds a field of an object by name and returns its position and type.
+    pub(crate) fn object_field(
+        &self,
+        position: Position,
+        class: ClassType,
+        name: &str,
+    ) -> Result<(FieldIndex, JavaType)> {
+        let class = ClassIndex(class.index as usize);
+        let field = self.accessible_field(class, name, position)?;
+        let field = &self.classes.list[class.0].fields[field];
+        match field.member {
+            Some(member) => Ok((member, field.ty)),
+            None => position.unsupported("static fields used through an object"),
+        }
+    }
+
+    /// The position of a field if an expression is `this.name`. Such fields follow
+    /// the same rules as those used by their name alone.
+    pub(crate) fn own_field(&self, object: &Expression, name: &str) -> Option<Variable> {
+        let is_this = matches!(object.kind, ExpressionKind::This) && self.this.is_some();
+        let field = self.find_field(self.class, name).filter(|_| is_this)?;
+        let info = &self.classes.list[self.class.0].fields[field];
+        info.member.is_some().then_some(Variable::Member(field))
+    }
+
+    pub(crate) fn find_field(&self, class: ClassIndex, name: &str) -> Option<usize> {
+        let fields = &self.classes.list[class.0].fields;
+        fields.iter().position(|field| field.source.name == name)
+    }
+
+    /// Checks that a variable has a value and returns an expression for it, which
+    /// expects its class to be initialized.
+    pub(crate) fn read(
+        &self,
+        variable: Variable,
+        path: &[String],
+        position: Position,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let unassigned = |kind: &str| {
+            let name = path.join(".");
+            position.semantic(format!("{kind} `{name}` might not have been assigned"))
+        };
+        let (class, index) = match variable {
+            Variable::Local(local) => {
+                if !self.is_certain(local) {
+                    return unassigned("variable");
+                }
+                return Ok(self.local(local));
+            }
+            Variable::Static(class, index) => (class, index),
+            Variable::Member(index) => (self.class, index),
+        };
+        let field = &self.classes.list[class.0].fields[index];
+        // The initial values of static fields and of an object's fields are computed
+        // at different times, so only fields of the same kind matter.
+        let is_early = class == self.class
+            && path.len() == 1
+            && self.field.is_some_and(|current| {
+                let current_field = &self.classes.list[self.class.0].fields[current];
+                index >= current && current_field.member.is_some() == field.member.is_some()
+            });
+        if is_early {
+            let name = path.join(".");
+            return position.semantic(format!("field `{name}` is used before it is initialized"));
+        }
+        let ty = field.ty;
+        if let Some(value) = &field.constant {
+            return Ok((ty, expression(ty.nir(), value.clone())));
+        }
+        let kind = match (field.member, field.global) {
+            (Some(member), _) => {
+                let blank = self.blanks.iter().find(|blank| blank.variable == variable);
+                if blank.is_some_and(|blank| !self.is_certain(blank.assigned)) {
+                    return unassigned("final field");
+                }
+                hir::ExpressionKind::GetField(Box::new(self.this(position)?), member)
+            }
+            (None, Some(global)) => hir::ExpressionKind::Global(global),
+            // Only seen while looking for constants, which ignores errors.
+            (None, None) => return position.semantic("this field is not constant"),
+        };
+        Ok((ty, expression(ty.nir(), kind)))
+    }
+
+    /// The object that this code belongs to.
+    pub(crate) fn this(&self, position: Position) -> Result<hir::Expression> {
+        match self.this {
+            Some(this) => Ok(self.local(this).1),
+            None => position.semantic("there is no object here, so `this` cannot be used"),
+        }
+    }
+
+    /// Checks the target of an assignment and returns it with its type. Statements
+    /// that have to run before the new value is computed are added to `before`.
+    pub(crate) fn place(
+        &mut self,
+        target: &'a Expression,
+        before: &mut Vec<hir::Statement>,
+    ) -> Result<(Place, JavaType)> {
+        let position = target.position;
+        let (variable, name) = match &target.kind {
+            ExpressionKind::Index(array, index) => {
+                let (array, index, ty) = self.element(array, index, before)?;
+                return Ok((Place::Element(array, index), ty));
+            }
+            ExpressionKind::Member(object, name) => match self.own_field(object, name) {
+                Some(variable) => (variable, format!("this.{name}")),
+                None => {
+                    let (ty, object) = self.expression(object)?;
+                    return self.object_place(position, ty, object, name, before);
+                }
+            },
+            ExpressionKind::Name(path) => {
+                let (variable, count) = self.find(path, position)?;
+                if let Some((name, object)) = path.split_last().filter(|_| count < path.len()) {
+                    let (ty, object) = self.named(object, position)?;
+                    return self.object_place(position, ty, object, name, before);
+                }
+                (variable, path.join("."))
+            }
+            _ => return position.syntax("only variables can be assigned"),
+        };
+        let (is_final, ty) = match variable {
+            Variable::Local(local) => {
+                let local = &self.locals[local.0];
+                (local.is_final, local.ty)
+            }
+            Variable::Static(class, index) => {
+                let field = &self.classes.list[class.0].fields[index];
+                (field.source.is_final, field.ty)
+            }
+            Variable::Member(index) => {
+                let field = &self.classes.list[self.class.0].fields[index];
+                (field.source.is_final, field.ty)
+            }
+        };
+        Ok((
+            Place::Variable {
+                variable,
+                final_name: is_final.then_some(name),
+            },
+            ty,
+        ))
+    }
+
+    /// Checks a field of an object as the target of an assignment.
+    pub(crate) fn object_place(
+        &mut self,
+        position: Position,
+        ty: JavaType,
+        object: hir::Expression,
+        name: &str,
+        before: &mut Vec<hir::Statement>,
+    ) -> Result<(Place, JavaType)> {
+        let JavaType::Class(class) = ty else {
+            return position.semantic(if ty.element().is_some() && name == "length" {
+                "the length of an array cannot be assigned".to_owned()
+            } else {
+                format!("{ty} has no field `{name}`")
+            });
+        };
+        let (member, field) = self.object_field(position, class, name)?;
+        let fields = &self.classes.list[class.index as usize].fields;
+        if fields
+            .iter()
+            .any(|field| field.member == Some(member) && field.source.is_final)
+        {
+            return position.semantic(format!("cannot assign the final variable `{name}`"));
+        }
+        let object = self.hold(ty, object, before);
+        Ok((Place::Member(object, member), field))
+    }
+
+    /// Checks an array and an index and holds both in variables. Returns the type of
+    /// the elements as well.
+    pub(crate) fn element(
+        &mut self,
+        array: &'a Expression,
+        index: &'a Expression,
+        before: &mut Vec<hir::Statement>,
+    ) -> Result<(hir::Expression, hir::Expression, JavaType)> {
+        let (ty, value) = self.expression(array)?;
+        let Some(element) = ty.element() else {
+            return array.position.semantic(format!("{ty} is not an array"));
+        };
+        let array = self.hold(ty, value, before);
+        let index = self.int(index, "an array index")?;
+        let index = self.hold(JavaType::Int, index, before);
+        Ok((array, index, element))
+    }
+
+    /// Checks a value that has to be an `int` after promotion.
+    pub(crate) fn int(&mut self, source: &'a Expression, usage: &str) -> Result<hir::Expression> {
+        let (ty, value) = self.expression(source)?;
+        if ty.promoted() != JavaType::Int {
+            return source
+                .position
+                .semantic(format!("{usage} must be an int, not {ty}"));
+        }
+        Ok(convert(value, ty, JavaType::Int))
+    }
+
+    /// Creates the assignment of a place. It produces the new value.
+    pub(crate) fn assign_place(
+        &mut self,
+        place: Place,
+        ty: JavaType,
+        value: hir::Expression,
+        position: Position,
+    ) -> Result<hir::Expression> {
+        let kind = match place {
+            Place::Variable {
+                variable,
+                final_name,
+            } => {
+                if let Some(name) = final_name {
+                    self.assign_blank(variable, &name, position)?;
+                }
+                return self.store(variable, ty, value, false, position);
+            }
+            Place::Member(object, member) => {
+                hir::ExpressionKind::SetField(Box::new(object), member, Box::new(value))
+            }
+            Place::Element(array, index) => {
+                let index = Box::new(convert(index, JavaType::Int, JavaType::Long));
+                hir::ExpressionKind::ArraySet(Box::new(array), index, Box::new(value))
+            }
+        };
+        Ok(expression(ty.nir(), kind))
+    }
+
+    /// Checks an assignment without an operator.
+    pub(crate) fn assignment(
+        &mut self,
+        target: &'a Expression,
+        value: &'a Expression,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let mut before = Vec::new();
+        let (place, ty) = self.place(target, &mut before)?;
+        let mut value = self.assigned_expression(value, ty)?;
+        // The class is initialized, and the object or element looked up, after the
+        // value is evaluated.
+        match &place {
+            Place::Variable {
+                variable: Variable::Static(class, _),
+                ..
+            } => {
+                if let Some(initialization) = self.initialization(*class) {
+                    value = self.hold(ty, value, &mut before);
+                    before.push(initialization);
+                }
+            }
+            Place::Variable { .. } => {}
+            Place::Member(object, _) => {
+                value = self.hold(ty, value, &mut before);
+                before.push(self.check_null(object)?);
+            }
+            Place::Element(array, index) => {
+                value = self.hold(ty, value, &mut before);
+                before.extend(self.check_element(array, index)?);
+            }
+        }
+        let assignment = self.assign_place(place, ty, value, target.position)?;
+        Ok((ty, sequence(before, assignment)))
+    }
+
+    /// Checks an assignment that computes the new value from the previous one with
+    /// `compute`. It produces the new value, or the previous one if `is_exchange`.
+    pub(crate) fn update(
+        &mut self,
+        target: &'a Expression,
+        is_exchange: bool,
+        compute: impl FnOnce(&mut Self, JavaType, hir::Expression) -> Result<hir::Expression>,
+    ) -> Result<(JavaType, hir::Expression)> {
+        let position = target.position;
+        let mut before = Vec::new();
+        let (place, ty) = self.place(target, &mut before)?;
+        let previous = match &place {
+            Place::Variable {
+                final_name: Some(name),
+                ..
+            } => {
+                return position.semantic(format!("cannot assign the final variable `{name}`"));
+            }
+            Place::Variable { variable, .. } => {
+                let variable = *variable;
+                let previous = match &target.kind {
+                    ExpressionKind::Name(path) => self.read(variable, path, position)?.1,
+                    ExpressionKind::Member(_, name) => {
+                        let path = ["this".to_owned(), name.clone()];
+                        self.read(variable, &path, position)?.1
+                    }
+                    _ => return position.syntax("only variables can be assigned"),
+                };
+                let value = compute(self, ty, previous)?;
+                let stored = self.store(variable, ty, value, is_exchange, position)?;
+                return Ok((ty, self.initialized(variable, stored)));
+            }
+            Place::Member(object, member) => {
+                before.push(self.check_null(object)?);
+                let kind = hir::ExpressionKind::GetField(Box::new(object.clone()), *member);
+                expression(ty.nir(), kind)
+            }
+            Place::Element(array, index) => {
+                before.extend(self.check_element(array, index)?);
+                array_get(array.clone(), index.clone(), ty)
+            }
+        };
+        let previous = self.hold(ty, previous, &mut before);
+        let value = compute(self, ty, previous.clone())?;
+        let mut result = self.assign_place(place, ty, value, position)?;
+        if is_exchange {
+            before.push(hir::Statement::Expression(result));
+            result = previous;
+        }
+        Ok((ty, sequence(before, result)))
+    }
+
+    /// Creates an expression that assigns a variable. It produces the new value,
+    /// or the previous one if `is_exchange`.
+    pub(crate) fn store(
+        &mut self,
+        variable: Variable,
+        ty: JavaType,
+        value: hir::Expression,
+        is_exchange: bool,
+        position: Position,
+    ) -> Result<hir::Expression> {
+        let value = Box::new(value);
+        let kind = match variable {
+            Variable::Local(local) => {
+                self.assign(local);
+                if is_exchange {
+                    hir::ExpressionKind::Exchange(local, value)
+                } else {
+                    hir::ExpressionKind::Assign(local, value)
+                }
+            }
+            Variable::Static(class, index) => {
+                match self.classes.list[class.0].fields[index].global {
+                    Some(global) if is_exchange => {
+                        hir::ExpressionKind::ExchangeGlobal(global, value)
+                    }
+                    Some(global) => hir::ExpressionKind::AssignGlobal(global, value),
+                    // Only constants have no variable, and they are final.
+                    None => return Ok(*value),
+                }
+            }
+            Variable::Member(index) => {
+                let this = Box::new(self.this(position)?);
+                let Some(member) = self.classes.list[self.class.0].fields[index].member else {
+                    return Ok(*value);
+                };
+                if is_exchange {
+                    let mut statements = Vec::new();
+                    let previous = hir::ExpressionKind::GetField(this.clone(), member);
+                    let previous = expression(ty.nir(), previous);
+                    let previous = self.hold(ty, previous, &mut statements);
+                    let kind = hir::ExpressionKind::SetField(this, member, value);
+                    statements.push(hir::Statement::Expression(expression(ty.nir(), kind)));
+                    return Ok(sequence(statements, previous));
+                }
+                hir::ExpressionKind::SetField(this, member, value)
+            }
+        };
+        Ok(expression(ty.nir(), kind))
+    }
+
+    /// Returns a call that initializes a class, if using it from here might be
+    /// what triggers that.
+    pub(crate) fn initialization(&self, class: ClassIndex) -> Option<hir::Statement> {
+        let (initializer, _) = self.classes.list[class.0].initializer?;
+        (class != self.class).then(|| {
+            hir::Statement::Expression(hir::Expression {
+                ty: None,
+                kind: hir::ExpressionKind::Call(initializer, Vec::new()),
+                location: None,
+            })
+        })
+    }
+
+    /// Makes sure that the class of a variable is initialized before `value` is
+    /// evaluated.
+    pub(crate) fn initialized(
+        &self,
+        variable: Variable,
+        value: hir::Expression,
+    ) -> hir::Expression {
+        let initialization = match variable {
+            // Constants are used without their class.
+            Variable::Static(class, index)
+                if self.classes.list[class.0].fields[index].constant.is_none() =>
+            {
+                self.initialization(class)
+            }
+            _ => None,
+        };
+        sequence(initialization.into_iter().collect(), value)
+    }
+}

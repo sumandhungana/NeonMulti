@@ -16,6 +16,13 @@ pub type Reference = Option<NonNull<Array>>;
 /// The offset of the first element.
 const ELEMENTS: usize = size_of::<Array>();
 
+/// Implements `neon_abi::runtime::ALLOCATE_OBJECT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_allocate_object(size: i64) -> Option<NonNull<u8>> {
+    let memory = usize::try_from(size).ok().and_then(neon_memory::allocate);
+    memory.or_else(|| crate::fail("out of memory"))
+}
+
 /// Implements `neon_abi::runtime::ALLOCATE_ARRAY`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_allocate_array(length: i64, element_size: i64) -> Reference {

@@ -6,22 +6,20 @@
 
 use neon_abi::runtime;
 use neon_hir as hir;
-use neon_hir::{FunctionIndex, GlobalIndex, LocalId, LoopId};
-use neon_nir::{Constant, IntPredicate, SourceFileId, SourceLocation, Type};
+use neon_hir::{FunctionIndex, LocalId, LoopId};
+use neon_nir::{Constant, FieldIndex, IntPredicate, SourceFileId, SourceLocation, Type};
 
-use crate::ast::{self, BinaryOp, Expression, ExpressionKind, Literal, Method};
-use crate::classes::{Callee, ClassIndex, Classes, Intrinsic};
+use crate::ast::{self, BinaryOp, Expression, ExpressionKind, Literal, Method, StatementKind};
+use crate::classes::{Class, ClassIndex, Classes, Code};
 use crate::error::{JavaError, Position};
 use crate::fold::{fold, integer_value};
 use crate::statements::{Expected, JumpTarget, State, merge};
 use crate::types::JavaType;
 use crate::values::{
-    add_pieces, array_get, array_length, assignable, binary, cast, compare, conditional_type,
-    constant, convert, expression, join, print_text, print_value, runtime_statement, sequence,
-    string, unary,
+    add_pieces, array_get, assignable, binary, cast, compare, conditional_type, constant, convert,
+    expression, sequence, string, unary,
 };
-use crate::{lexer, parser, types};
-
+use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
 
 /// The part of the Java library that NeonMulti provides.
@@ -35,40 +33,50 @@ pub(crate) fn check(path: &str, program: &[ast::Class]) -> Result<hir::Program> 
     let library = parser::parse_library(lexer::tokenize(LIBRARY)?)?;
     let classes = Classes::new(program, &library)?;
 
-    let mut functions = Vec::new();
-    let mut main = None;
-    let indices = || (0..classes.list.len()).map(ClassIndex);
-    for index in indices().take(program.len()) {
-        for method in &classes.list[index.0].source.methods {
-            if method.is_main() && main.is_none() {
-                main = Some((index, FunctionIndex(functions.len())));
-            }
-            functions.push(MethodChecker::new(&classes, index).method(method)?);
+    // Some rules concern fields that no code may use.
+    for index in (0..classes.list.len()).map(ClassIndex) {
+        check_final_fields(&classes.list[index.0])?;
+        if classes.list[index.0].initializer.is_none() {
+            MethodChecker::new(&classes, index).static_values()?;
         }
     }
-    let mut globals = classes.globals.clone();
-    for index in indices() {
-        let initializer = MethodChecker::new(&classes, index).initializer(&mut globals)?;
-        functions.extend(initializer);
-    }
-    // Compiling a library method can request others.
-    let mut next = 0;
+    let mut functions = Vec::new();
+    let mut main = None;
+    let mut has_library_code = false;
+    // Compiling a function can request others.
     loop {
-        let request = match classes.requests.borrow().get(next) {
-            Some(request) => (request.class, request.method),
-            None => break,
+        let index = functions.len();
+        let request = classes.functions.borrow().get(index).copied();
+        let Some((class, code)) = request else {
+            break;
         };
-        functions.push(MethodChecker::new(&classes, request.0).method(request.1)?);
-        next += 1;
+        let info = &classes.list[class.0];
+        has_library_code |= info.is_library;
+        let checker = MethodChecker::new(&classes, class);
+        functions.push(match code {
+            Code::Method(method) => {
+                let is_program = !info.is_library && info.outer.is_none();
+                if is_program && method.is_main() && main.is_none() {
+                    main = Some((class, FunctionIndex(index)));
+                }
+                checker.method(method)?
+            }
+            Code::Constructor(constructor) => checker.constructor(constructor)?,
+            Code::Initializer => checker.initializer()?,
+        });
     }
 
     let mut source_files = vec![path.to_owned()];
-    if next > 0 {
+    if has_library_code {
         source_files.push(LIBRARY_PATH.to_owned());
     }
     let mut entry = Vec::new();
     if let Some((class, main)) = main {
-        entry.extend(classes.list[class.0].initializer);
+        entry.extend(
+            classes.list[class.0]
+                .initializer
+                .map(|(function, _)| function),
+        );
         entry.push(FunctionIndex(functions.len()));
         functions.push(start(main));
     }
@@ -77,11 +85,26 @@ pub(crate) fn check(path: &str, program: &[ast::Class]) -> Result<hir::Program> 
             .first()
             .map_or_else(|| "empty".to_owned(), |class| class.name.clone()),
         source_files,
-        heap_types: types::heap_types(),
-        globals,
+        heap_types: classes.heap_types(),
+        globals: classes.globals.clone(),
         functions,
         entry,
     })
+}
+
+/// Checks that final fields have a value if there is no constructor to assign it.
+fn check_final_fields(class: &Class<'_>) -> Result<()> {
+    if !class.source.constructors.is_empty() {
+        return Ok(());
+    }
+    let is_blank = |field: &&ast::Field| field.is_final && field.value.is_none();
+    match class.source.fields.iter().find(is_blank) {
+        Some(field) => field.position.semantic(format!(
+            "final field `{}` might not have been assigned",
+            field.name
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The function that passes the program's arguments to `main`.
@@ -105,11 +128,11 @@ fn start(main: FunctionIndex) -> hir::Function {
     }
 }
 
-struct Local {
-    ty: JavaType,
-    is_final: bool,
+pub(crate) struct Local {
+    pub(crate) ty: JavaType,
+    pub(crate) is_final: bool,
     /// The value of a final variable that Java treats as a constant.
-    constant: Option<hir::ExpressionKind>,
+    pub(crate) constant: Option<hir::ExpressionKind>,
 }
 
 /// Part of a text that `+` joins.
@@ -126,8 +149,14 @@ pub(crate) enum Joined {
 
 /// What an assignment changes. Operands are held in variables, so that they are
 /// evaluated only once.
-enum Place {
-    Variable(Variable),
+pub(crate) enum Place {
+    Variable {
+        variable: Variable,
+        /// The name to show if the variable is final.
+        final_name: Option<String>,
+    },
+    /// A field of an object other than `this`.
+    Member(hir::Expression, FieldIndex),
     /// An array and an index.
     Element(hir::Expression, hir::Expression),
 }
@@ -141,21 +170,47 @@ pub(crate) enum Name {
 }
 
 /// A variable that an expression refers to.
-#[derive(Clone, Copy)]
-enum Variable {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Variable {
     Local(LocalId),
-    Field(ClassIndex, usize),
+    /// A static field, by its class and position.
+    Static(ClassIndex, usize),
+    /// A field of `this`, by its position in the class.
+    Member(usize),
+}
+
+/// A final variable that is assigned after its declaration.
+pub(crate) struct Blank {
+    pub(crate) variable: Variable,
+    /// Stands for whether the variable certainly has a value.
+    pub(crate) assigned: LocalId,
+    /// Stands for whether the variable certainly has no value.
+    pub(crate) unassigned: LocalId,
+    /// How many loops surround the declaration.
+    pub(crate) loop_count: usize,
+}
+
+/// What a method is called on.
+pub(crate) enum Receiver {
+    None,
+    This(hir::Expression),
+    Object(hir::Expression),
+    Text(hir::Expression),
 }
 
 pub(crate) struct MethodChecker<'c, 'a> {
-    classes: &'c Classes<'a>,
-    class: ClassIndex,
+    pub(crate) classes: &'c Classes<'a>,
+    pub(crate) class: ClassIndex,
+    /// The variable that holds the object, if the code belongs to one.
+    pub(crate) this: Option<LocalId>,
+    pub(crate) is_constructor: bool,
+    pub(crate) blanks: Vec<Blank>,
     /// While initializing a field, its position. Later ones cannot be read yet.
-    field: Option<usize>,
+    pub(crate) field: Option<usize>,
     /// Whether this only looks for constants, so that no code may be requested.
-    is_probing: bool,
+    pub(crate) is_probing: bool,
     pub(crate) result: Option<JavaType>,
-    locals: Vec<Local>,
+    pub(crate) locals: Vec<Local>,
     pub(crate) hir_locals: Vec<hir::Local>,
     /// The visible local names.
     pub(crate) scope: Vec<(&'a str, Name)>,
@@ -169,6 +224,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Self {
             classes,
             class,
+            this: None,
+            is_constructor: false,
+            blanks: Vec::new(),
             field: None,
             is_probing: false,
             result: None,
@@ -181,7 +239,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
     }
 
-    fn location(&self, position: Position) -> Option<SourceLocation> {
+    pub(crate) fn location(&self, position: Position) -> Option<SourceLocation> {
         // The program is the first source file, and the library the second.
         let file = u32::from(self.classes.list[self.class.0].is_library);
         Some(SourceLocation {
@@ -207,61 +265,172 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         is_constant.then_some(value)
     }
 
-    /// Checks the initial values of all fields. Returns a function that computes
-    /// them unless they are all constant, and adds the variable that keeps it from
-    /// running twice.
-    fn initializer(mut self, globals: &mut Vec<hir::Global>) -> Result<Option<hir::Function>> {
-        let class = &self.classes.list[self.class.0];
+    /// Checks the initial values of static fields. Returns statements that assign them,
+    /// except those of constants.
+    pub(crate) fn static_values(&mut self) -> Result<Vec<hir::Statement>> {
+        let classes = self.classes;
         let mut body = Vec::new();
-        for (index, field) in class.fields.iter().enumerate() {
+        for (index, field) in classes.list[self.class.0].fields.iter().enumerate() {
+            let Some(value) = field
+                .source
+                .value
+                .as_ref()
+                .filter(|_| field.member.is_none())
+            else {
+                continue;
+            };
             self.field = Some(index);
-            if let Some(value) = &field.source.value {
-                let value = self.assigned_expression(value, field.source.ty)?;
-                if let Some(global) = field.global {
-                    let kind = hir::ExpressionKind::AssignGlobal(global, Box::new(value));
-                    body.push(hir::Statement::Expression(expression(
-                        field.source.ty.nir(),
-                        kind,
-                    )));
-                }
+            let value = self.assigned_expression(value, field.ty)?;
+            if let Some(global) = field.global {
+                let kind = hir::ExpressionKind::AssignGlobal(global, Box::new(value));
+                body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
             }
         }
-        if class.initializer.is_none() {
-            return Ok(None);
-        }
-        let name = format!("{}.<clinit>()", class.source.name);
-        let started = GlobalIndex(globals.len());
-        globals.push(hir::Global {
-            name: format!("{name} started"),
-            initial: Constant::Bool(false),
-        });
-        // Set first, so that code called from here can use the class.
-        let start =
-            hir::ExpressionKind::AssignGlobal(started, Box::new(constant(Constant::Bool(true))));
-        body.insert(0, hir::Statement::Expression(expression(Type::Bool, start)));
-        Ok(Some(hir::Function {
-            name,
-            parameter_count: 0,
-            locals: self.hir_locals,
-            result: None,
-            body: vec![hir::Statement::If {
+        self.field = None;
+        Ok(body)
+    }
+
+    /// Creates the function that initializes the class when it is first used.
+    pub(crate) fn initializer(mut self) -> Result<hir::Function> {
+        let mut body = self.static_values()?;
+        let class = &self.classes.list[self.class.0];
+        if let Some((_, started)) = class.initializer {
+            // Set first, so that code called from here can use the class.
+            let start = hir::ExpressionKind::AssignGlobal(
+                started,
+                Box::new(constant(Constant::Bool(true))),
+            );
+            body.insert(0, hir::Statement::Expression(expression(Type::Bool, start)));
+            body = vec![hir::Statement::If {
                 condition: expression(Type::Bool, hir::ExpressionKind::Global(started)),
                 then_body: Vec::new(),
                 else_body: body,
-            }],
-        }))
+            }];
+        }
+        Ok(hir::Function {
+            name: format!("{}.<clinit>()", class.name),
+            parameter_count: 0,
+            locals: self.hir_locals,
+            result: None,
+            body,
+        })
     }
 
-    fn method(mut self, method: &'a Method) -> Result<hir::Function> {
-        self.result = method.result;
+    /// Declares `this` for code that belongs to an object.
+    pub(crate) fn declare_this(&mut self) -> hir::Expression {
+        let ty = self.classes.class_type(self.class);
+        let this = self.new_local("this", ty, true);
+        self.assign(this);
+        self.this = Some(this);
+        expression(ty.nir(), hir::ExpressionKind::Local(this))
+    }
+
+    /// Declares parameters and returns their types as text.
+    pub(crate) fn declare_parameters(
+        &mut self,
+        parameters: &'a [ast::Parameter],
+    ) -> Result<String> {
         let mut types = Vec::new();
-        for parameter in &method.parameters {
-            let ty = parameter.ty;
+        for parameter in parameters {
+            let ty = self.resolve(&parameter.ty)?;
             let local =
                 self.declare(&parameter.name, parameter.position, ty, parameter.is_final)?;
             self.assign(local);
             types.push(ty.to_string());
         }
+        Ok(types.join(", "))
+    }
+
+    pub(crate) fn resolve(&self, name: &ast::TypeName) -> Result<JavaType> {
+        self.classes.resolve(name, self.class)
+    }
+
+    /// Creates the function that initializes an object, which it takes as its first
+    /// parameter.
+    pub(crate) fn constructor(
+        mut self,
+        source: Option<&'a ast::Constructor>,
+    ) -> Result<hir::Function> {
+        let class = &self.classes.list[self.class.0];
+        let this = self.declare_this();
+        let mut types = String::new();
+        if let Some(source) = source {
+            types = self.declare_parameters(&source.parameters)?;
+        }
+        let parameter_count = self.locals.len();
+
+        let mut statements = source.map_or(&[][..], |source| &source.body);
+        let mut body = Vec::new();
+        let mut is_delegated = false;
+        if let [first, rest @ ..] = statements
+            && let StatementKind::ConstructorCall {
+                is_super,
+                arguments,
+            } = &first.kind
+        {
+            statements = rest;
+            is_delegated = !is_super;
+            if *is_super && !arguments.is_empty() {
+                return first
+                    .position
+                    .semantic("the constructor of `Object` takes no arguments");
+            }
+            if is_delegated {
+                // The object cannot be used yet.
+                let object = self.this.take();
+                let call = self.construct(first.position, self.class, this.clone(), arguments)?;
+                self.this = object;
+                body.extend(call.into_iter().map(hir::Statement::Expression));
+            }
+        }
+        if !is_delegated {
+            self.declare_blank_fields();
+            body.extend(self.field_values(&this)?);
+        }
+        self.is_constructor = true;
+        body.extend(self.block(statements)?);
+        if self.state.is_some() {
+            let position = source.map_or(class.source.position, |source| source.position);
+            self.check_blank_fields(position)?;
+        }
+        Ok(hir::Function {
+            name: format!("{}.<init>({types})", class.name),
+            parameter_count,
+            locals: self.hir_locals,
+            result: None,
+            body,
+        })
+    }
+
+    /// Assigns the initial values of the object's fields.
+    pub(crate) fn field_values(&mut self, this: &hir::Expression) -> Result<Vec<hir::Statement>> {
+        // They are outside of the constructor, so its parameters are not visible.
+        let scope = std::mem::take(&mut self.scope);
+        let classes = self.classes;
+        let mut body = Vec::new();
+        for (index, field) in classes.list[self.class.0].fields.iter().enumerate() {
+            let (Some(member), Some(value)) = (field.member, &field.source.value) else {
+                continue;
+            };
+            self.field = Some(index);
+            let value = Box::new(self.assigned_expression(value, field.ty)?);
+            let kind = hir::ExpressionKind::SetField(Box::new(this.clone()), member, value);
+            body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
+        }
+        self.field = None;
+        self.scope = scope;
+        Ok(body)
+    }
+
+    pub(crate) fn method(mut self, method: &'a Method) -> Result<hir::Function> {
+        if !method.is_static {
+            self.declare_this();
+        }
+        self.result = match &method.result {
+            Some(result) => Some(self.resolve(result)?),
+            None => None,
+        };
+        let types = self.declare_parameters(&method.parameters)?;
         let parameter_count = self.locals.len();
         let body = match &method.body {
             Some(body) => self.block(body)?,
@@ -275,19 +444,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         Ok(hir::Function {
             name: format!(
-                "{}.{}({})",
-                self.classes.list[self.class.0].source.name,
-                method.name,
-                types.join(", ")
+                "{}.{}({types})",
+                self.classes.list[self.class.0].name, method.name
             ),
             parameter_count,
             locals: self.hir_locals,
-            result: method.result.map(JavaType::nir),
+            result: self.result.map(JavaType::nir),
             body,
         })
     }
-
-    // Variables
 
     pub(crate) fn declare(
         &mut self,
@@ -348,424 +513,6 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
     }
 
-    /// Finds the variable that names separated by dots begin with, and how many of
-    /// the names belong to it. The others are members of its value.
-    fn find(&self, path: &[String], position: Position) -> Result<(Variable, usize)> {
-        let first = &path[0];
-        match self.scope.iter().rev().find(|(name, _)| name == first) {
-            Some((_, Name::Local(local))) => return Ok((Variable::Local(*local), 1)),
-            Some((_, Name::BeingDeclared)) => {
-                return position.unsupported("variables used in their own initial value");
-            }
-            None => {}
-        }
-        if let Some(field) = self.find_field(self.class, first) {
-            return Ok((Variable::Field(self.class, field), 1));
-        }
-        let [class, name, ..] = path else {
-            return position.semantic(format!("variable `{first}` is not defined"));
-        };
-        let Some(index) = self.classes.find(class, self.class) else {
-            return position.unsupported(format!("the field `{}`", path.join(".")));
-        };
-        let info = &self.classes.list[index.0];
-        match self.find_field(index, name) {
-            Some(field) if info.fields[field].source.is_private && index != self.class => {
-                position.semantic(format!("field `{class}.{name}` is private"))
-            }
-            Some(field) => Ok((Variable::Field(index, field), 2)),
-            None if info.is_library => position.unsupported(format!("the field `{class}.{name}`")),
-            None => position.semantic(format!("class `{class}` has no field `{name}`")),
-        }
-    }
-
-    /// Checks a variable with members, given as names separated by dots.
-    fn named(
-        &mut self,
-        path: &[String],
-        position: Position,
-    ) -> Result<(JavaType, hir::Expression)> {
-        let (variable, count) = self.find(path, position)?;
-        let (mut ty, value) = self.read(variable, &path[..count], position)?;
-        let mut value = self.initialized(variable, value);
-        for name in &path[count..] {
-            (ty, value) = self.member(position, ty, value, name)?;
-        }
-        Ok((ty, value))
-    }
-
-    /// Checks access to a member of a value.
-    fn member(
-        &mut self,
-        position: Position,
-        ty: JavaType,
-        value: hir::Expression,
-        name: &str,
-    ) -> Result<(JavaType, hir::Expression)> {
-        if ty.element().is_none() || name != "length" {
-            return position.semantic(format!("{ty} has no field `{name}`"));
-        }
-        let mut statements = Vec::new();
-        let array = self.hold(ty, value, &mut statements);
-        statements.push(self.check_null(&array)?);
-        let length = array_length(array);
-        Ok((JavaType::Int, sequence(statements, length)))
-    }
-
-    fn find_field(&self, class: ClassIndex, name: &str) -> Option<usize> {
-        let fields = &self.classes.list[class.0].fields;
-        fields.iter().position(|field| field.source.name == name)
-    }
-
-    /// Finds a variable that must have a value.
-    /// Checks that a variable has a value and returns an expression for it, which
-    /// expects its class to be initialized.
-    fn read(
-        &self,
-        variable: Variable,
-        path: &[String],
-        position: Position,
-    ) -> Result<(JavaType, hir::Expression)> {
-        match variable {
-            Variable::Local(local) => {
-                let is_assigned = |state: &Vec<bool>| state.get(local.0).copied().unwrap_or(false);
-                if self.state.as_ref().is_some_and(|state| !is_assigned(state)) {
-                    let name = path.join(".");
-                    return position
-                        .semantic(format!("variable `{name}` might not have been assigned"));
-                }
-                Ok(self.local(local))
-            }
-            Variable::Field(class, index) => {
-                let is_early = self.field.is_some_and(|current| index >= current);
-                if is_early && path.len() == 1 {
-                    return position.semantic(format!(
-                        "field `{}` is used before it is initialized",
-                        path.join(".")
-                    ));
-                }
-                let field = &self.classes.list[class.0].fields[index];
-                let ty = field.source.ty;
-                Ok(match (field.constant.clone(), field.global) {
-                    (None, Some(global)) => (
-                        ty,
-                        expression(ty.nir(), hir::ExpressionKind::Global(global)),
-                    ),
-                    (Some(value), _) => (ty, expression(ty.nir(), value)),
-                    // Only seen while looking for constants, which ignores errors.
-                    (None, None) => return position.semantic("this field is not constant"),
-                })
-            }
-        }
-    }
-
-    /// Finds a variable that must be assignable.
-    /// Checks the target of an assignment and returns it with its type. Statements
-    /// that have to run before the new value is computed are added to `before`.
-    fn place(
-        &mut self,
-        target: &'a Expression,
-        before: &mut Vec<hir::Statement>,
-    ) -> Result<(Place, JavaType)> {
-        let position = target.position;
-        let path = match &target.kind {
-            ExpressionKind::Index(array, index) => {
-                let (array, index, ty) = self.element(array, index, before)?;
-                return Ok((Place::Element(array, index), ty));
-            }
-            ExpressionKind::Name(path) => path,
-            _ => return position.syntax("only variables can be assigned"),
-        };
-        let (variable, count) = self.find(path, position)?;
-        let name = path.join(".");
-        if count < path.len() {
-            return position.semantic(format!("`{name}` cannot be assigned"));
-        }
-        let (is_final, ty) = match variable {
-            Variable::Local(local) => {
-                let local = &self.locals[local.0];
-                (local.is_final, local.ty)
-            }
-            Variable::Field(class, index) => {
-                let field = self.classes.list[class.0].fields[index].source;
-                (field.is_final, field.ty)
-            }
-        };
-        if is_final {
-            return position.semantic(format!("cannot assign the final variable `{name}`"));
-        }
-        Ok((Place::Variable(variable), ty))
-    }
-
-    /// Checks an array and an index and holds both in variables. Returns the type of
-    /// the elements as well.
-    fn element(
-        &mut self,
-        array: &'a Expression,
-        index: &'a Expression,
-        before: &mut Vec<hir::Statement>,
-    ) -> Result<(hir::Expression, hir::Expression, JavaType)> {
-        let (ty, value) = self.expression(array)?;
-        let Some(element) = ty.element() else {
-            return array.position.semantic(format!("{ty} is not an array"));
-        };
-        let array = self.hold(ty, value, before);
-        let index = self.int(index, "an array index")?;
-        let index = self.hold(JavaType::Int, index, before);
-        Ok((array, index, element))
-    }
-
-    /// Checks a value that has to be an `int` after promotion.
-    fn int(&mut self, source: &'a Expression, usage: &str) -> Result<hir::Expression> {
-        let (ty, value) = self.expression(source)?;
-        if ty.promoted() != JavaType::Int {
-            return source
-                .position
-                .semantic(format!("{usage} must be an int, not {ty}"));
-        }
-        Ok(convert(value, ty, JavaType::Int))
-    }
-
-    /// Creates the assignment of a place. It produces the new value.
-    fn assign_place(
-        &mut self,
-        place: Place,
-        ty: JavaType,
-        value: hir::Expression,
-    ) -> hir::Expression {
-        match place {
-            Place::Variable(variable) => self.store(variable, ty, value, false),
-            Place::Element(array, index) => {
-                let index = Box::new(convert(index, JavaType::Int, JavaType::Long));
-                let kind = hir::ExpressionKind::ArraySet(Box::new(array), index, Box::new(value));
-                expression(ty.nir(), kind)
-            }
-        }
-    }
-
-    /// Checks an assignment without an operator.
-    fn assignment(
-        &mut self,
-        target: &'a Expression,
-        value: &'a Expression,
-    ) -> Result<(JavaType, hir::Expression)> {
-        let mut before = Vec::new();
-        let (place, ty) = self.place(target, &mut before)?;
-        let mut value = self.assigned_expression(value, ty)?;
-        // The class is initialized, and the element looked up, after the value is
-        // evaluated.
-        match &place {
-            Place::Variable(Variable::Field(class, _)) => {
-                if let Some(initialization) = self.initialization(*class) {
-                    value = self.hold(ty, value, &mut before);
-                    before.push(initialization);
-                }
-            }
-            Place::Variable(Variable::Local(_)) => {}
-            Place::Element(array, index) => {
-                value = self.hold(ty, value, &mut before);
-                before.extend(self.check_element(array, index)?);
-            }
-        }
-        let assignment = self.assign_place(place, ty, value);
-        Ok((ty, sequence(before, assignment)))
-    }
-
-    /// Checks an assignment that computes the new value from the previous one with
-    /// `compute`. It produces the new value, or the previous one if `is_exchange`.
-    fn update(
-        &mut self,
-        target: &'a Expression,
-        is_exchange: bool,
-        compute: impl FnOnce(&mut Self, JavaType, hir::Expression) -> Result<hir::Expression>,
-    ) -> Result<(JavaType, hir::Expression)> {
-        let mut before = Vec::new();
-        let (place, ty) = self.place(target, &mut before)?;
-        let previous = match (&place, &target.kind) {
-            (Place::Element(array, index), _) => {
-                before.extend(self.check_element(array, index)?);
-                let previous = array_get(array.clone(), index.clone(), ty);
-                self.hold(ty, previous, &mut before)
-            }
-            (Place::Variable(variable), ExpressionKind::Name(path)) => {
-                self.read(*variable, path, target.position)?.1
-            }
-            _ => return target.position.syntax("only variables can be assigned"),
-        };
-        match place {
-            Place::Variable(variable) => {
-                let value = compute(self, ty, previous)?;
-                let stored = self.store(variable, ty, value, is_exchange);
-                Ok((ty, self.initialized(variable, stored)))
-            }
-            Place::Element(..) => {
-                let value = compute(self, ty, previous.clone())?;
-                let mut result = self.assign_place(place, ty, value);
-                if is_exchange {
-                    before.push(hir::Statement::Expression(result));
-                    result = previous;
-                }
-                Ok((ty, sequence(before, result)))
-            }
-        }
-    }
-
-    // Checks at run time
-
-    /// Creates a statement that ends the program if a reference is null.
-    pub(crate) fn check_null(&self, reference: &hir::Expression) -> Result<hir::Statement> {
-        let null = match reference.ty {
-            Some(Type::Ref(heap_type)) => constant(Constant::NullRef(heap_type)),
-            _ => constant(Constant::NullPtr),
-        };
-        let is_null = compare(IntPredicate::Eq, reference.clone(), null);
-        Ok(self.fail_if(is_null, "nullPointer", Vec::new()))
-    }
-
-    /// Creates statements that end the program unless an array has an element at an
-    /// index.
-    fn check_element(
-        &self,
-        array: &hir::Expression,
-        index: &hir::Expression,
-    ) -> Result<[hir::Statement; 2]> {
-        let length = expression(
-            Type::I64,
-            hir::ExpressionKind::ArrayLength(Box::new(array.clone())),
-        );
-        // As unsigned numbers, negative indices are too large as well.
-        let wide = convert(index.clone(), JavaType::Int, JavaType::Long);
-        let is_outside = compare(IntPredicate::Uge, wide, length);
-        let arguments = vec![index.clone(), array_length(array.clone())];
-        Ok([
-            self.check_null(array)?,
-            self.fail_if(is_outside, "arrayIndex", arguments),
-        ])
-    }
-
-    /// Ends the program through a method of the library if a condition is true.
-    fn fail_if(
-        &self,
-        condition: hir::Expression,
-        method: &str,
-        arguments: Vec<hir::Expression>,
-    ) -> hir::Statement {
-        let types = vec![JavaType::Int; arguments.len()];
-        let call = self.library_call("$Throw", method, &types, arguments);
-        hir::Statement::If {
-            condition,
-            then_body: vec![
-                hir::Statement::Expression(call),
-                hir::Statement::Unreachable,
-            ],
-            else_body: Vec::new(),
-        }
-    }
-
-    /// Calls a library method with exactly these parameter types.
-    pub(crate) fn library_call(
-        &self,
-        class: &str,
-        name: &str,
-        types: &[JavaType],
-        arguments: Vec<hir::Expression>,
-    ) -> hir::Expression {
-        let index = self
-            .classes
-            .in_library(class)
-            .expect("the library has the classes that the compiler uses");
-        let method = self.classes.list[index.0].methods[name]
-            .iter()
-            .find(|method| method.parameters == types)
-            .expect("the library has the methods that the compiler uses");
-        self.callee(index, method, arguments)
-    }
-
-    /// Creates a call with arguments that already have the right types.
-    fn callee(
-        &self,
-        class: ClassIndex,
-        method: &crate::classes::Method<'a>,
-        mut arguments: Vec<hir::Expression>,
-    ) -> hir::Expression {
-        let ty = method.result.map(JavaType::nir);
-        let kind = match self.classes.callee(class, method) {
-            Callee::Function(function) => hir::ExpressionKind::Call(function, arguments),
-            Callee::Runtime(function) => hir::ExpressionKind::RuntimeCall(function, arguments),
-            Callee::Intrinsic(Intrinsic::Units) => return array_length(arguments.remove(0)),
-            Callee::Intrinsic(Intrinsic::Unit) => {
-                let string = arguments.remove(0);
-                return array_get(string, arguments.remove(0), JavaType::Char);
-            }
-        };
-        hir::Expression {
-            ty,
-            kind,
-            location: None,
-        }
-    }
-
-    /// Creates an expression that assigns a variable. It produces the new value,
-    /// or the previous one if `is_exchange`.
-    fn store(
-        &mut self,
-        variable: Variable,
-        ty: JavaType,
-        value: hir::Expression,
-        is_exchange: bool,
-    ) -> hir::Expression {
-        let value = Box::new(value);
-        let kind = match variable {
-            Variable::Local(local) => {
-                self.assign(local);
-                if is_exchange {
-                    hir::ExpressionKind::Exchange(local, value)
-                } else {
-                    hir::ExpressionKind::Assign(local, value)
-                }
-            }
-            Variable::Field(class, index) => {
-                match self.classes.list[class.0].fields[index].global {
-                    Some(global) if is_exchange => {
-                        hir::ExpressionKind::ExchangeGlobal(global, value)
-                    }
-                    Some(global) => hir::ExpressionKind::AssignGlobal(global, value),
-                    // Only constants have no variable, and they are final.
-                    None => return *value,
-                }
-            }
-        };
-        expression(ty.nir(), kind)
-    }
-
-    /// Returns a call that initializes a class, if using it from here might be
-    /// what triggers that.
-    fn initialization(&self, class: ClassIndex) -> Option<hir::Statement> {
-        let initializer = self.classes.list[class.0].initializer?;
-        (class != self.class).then(|| {
-            hir::Statement::Expression(hir::Expression {
-                ty: None,
-                kind: hir::ExpressionKind::Call(initializer, Vec::new()),
-                location: None,
-            })
-        })
-    }
-
-    /// Makes sure that the class of a variable is initialized before `value` is
-    /// evaluated.
-    fn initialized(&self, variable: Variable, value: hir::Expression) -> hir::Expression {
-        let initialization = match variable {
-            // Constants are used without their class.
-            Variable::Field(class, index)
-                if self.classes.list[class.0].fields[index].constant.is_none() =>
-            {
-                self.initialization(class)
-            }
-            _ => None,
-        };
-        sequence(initialization.into_iter().collect(), value)
-    }
-
     /// Evaluates a value into a new variable, for use after other statements.
     pub(crate) fn hold(
         &mut self,
@@ -784,153 +531,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Some(vec![true; self.locals.len()])
     }
 
-    // Printing
-
-    pub(crate) fn is_standard_output(&self, qualifier: &[String]) -> bool {
-        qualifier == ["System", "out"] && !self.classes.is_redefined("System")
-    }
-
-    pub(crate) fn print(
-        &mut self,
-        position: Position,
-        name: &str,
-        arguments: &'a [Expression],
-    ) -> Result<Vec<hir::Statement>> {
-        let ends_line = match name {
-            "println" => true,
-            "print" => false,
-            _ => return position.unsupported(format!("`System.out.{name}`")),
-        };
-        let pieces = match arguments {
-            [] if ends_line => Vec::new(),
-            [argument] => {
-                let joined = if matches!(argument.kind, ExpressionKind::Switch(_)) {
-                    let (ty, value) = self.argument(argument)?;
-                    Joined::Value(ty, value)
-                } else {
-                    self.joined(argument)?
-                };
-                match joined {
-                    Joined::Text(pieces) => pieces,
-                    Joined::Value(ty, value) => vec![Piece::Value(ty, value)],
-                }
-            }
-            _ => {
-                return position.semantic(format!("`{name}` does not take these arguments"));
-            }
-        };
-
-        // Printing the parts one by one saves creating a string.
-        let mut statements = Vec::new();
-        let mut calls = Vec::new();
-        let is_joined = pieces.len() > 1;
-        for piece in pieces {
-            match piece {
-                Piece::Text(units) if units.is_empty() => {}
-                Piece::Text(units) => calls.push(print_text(&units)),
-                Piece::Value(ty, mut value) => {
-                    if ty == JavaType::Null {
-                        return position.semantic(format!("`{name}(null)` is ambiguous"));
-                    }
-                    if ty.element() == Some(JavaType::Char) {
-                        value = self.hold(ty, value, &mut statements);
-                        statements.push(self.check_null(&value)?);
-                        let arguments = vec![value];
-                        let function = &runtime::JAVA_FROM_CHARS;
-                        let kind = hir::ExpressionKind::RuntimeCall(function, arguments);
-                        value = expression(JavaType::String.nir(), kind);
-                        calls.push(print_value(JavaType::String, value));
-                        continue;
-                    }
-                    if ty.element().is_some() {
-                        return position.unsupported(format!("printing a value of type {ty}"));
-                    }
-                    // Joined text is complete before any of it is printed, so all
-                    // values are computed first.
-                    if is_joined {
-                        value = self.hold(ty, value, &mut statements);
-                    }
-                    calls.push(print_value(ty, value));
-                }
-            }
-        }
-        statements.append(&mut calls);
-        if ends_line {
-            statements.push(runtime_statement(&runtime::PRINT_LINE, Vec::new()));
-        }
-        Ok(statements)
-    }
-
-    /// Checks an expression, keeping the parts of text that `+` joins separate.
-    fn joined(&mut self, source: &'a Expression) -> Result<Joined> {
-        let ExpressionKind::Binary(BinaryOp::Add, lhs, rhs) = &source.kind else {
-            let (ty, value) = self.expression(source)?;
-            return Ok(Joined::Value(ty, value));
-        };
-        let position = source.position;
-        match (self.joined(lhs)?, self.joined(rhs)?) {
-            (Joined::Value(left, lhs), Joined::Value(right, rhs))
-                if left != JavaType::String && right != JavaType::String =>
-            {
-                let (ty, mut value) = binary(position, BinaryOp::Add, (left, lhs), (right, rhs))?;
-                value.location = self.location(position);
-                Ok(Joined::Value(ty, value))
-            }
-            (lhs, rhs) => {
-                let mut pieces = Vec::new();
-                for operand in [lhs, rhs] {
-                    add_pieces(operand, position, &mut pieces)?;
-                }
-                Ok(Joined::Text(pieces))
-            }
-        }
-    }
-
-    /// Creates a string from its parts.
-    fn text(&self, pieces: Vec<Piece>, position: Position) -> Result<hir::Expression> {
-        if let [Piece::Text(units)] = &pieces[..] {
-            return Ok(string(units));
-        }
-        if self.is_probing {
-            return position.semantic("this text is not constant");
-        }
-        let is_single = pieces.len() == 1;
-        let mut parts = pieces.into_iter().map(|piece| match piece {
-            Piece::Text(units) => string(&units),
-            Piece::Value(ty, value) => self.to_string(ty, value),
-        });
-        let first = parts.next().unwrap_or_else(|| string(&[]));
-        // Joining always creates a new string, even with an empty one.
-        let first = if is_single {
-            join(first, string(&[]))
-        } else {
-            first
-        };
-        Ok(parts.fold(first, join))
-    }
-
-    /// Converts a value to a string as `+` does.
-    fn to_string(&self, ty: JavaType, value: hir::Expression) -> hir::Expression {
-        let (function, value) = match ty {
-            JavaType::Float => (&runtime::JAVA_TEXT_F32, value),
-            JavaType::Double => (&runtime::JAVA_TEXT_F64, value),
-            JavaType::Boolean | JavaType::Char | JavaType::String => {
-                return self.library_call("$String", "of", &[ty], vec![value]);
-            }
-            _ => (&runtime::JAVA_TEXT_I64, convert(value, ty, JavaType::Long)),
-        };
-        let kind = hir::ExpressionKind::RuntimeCall(function, vec![value]);
-        expression(JavaType::String.nir(), kind)
-    }
-
-    // Arrays
-
     /// Checks an array creation with given lengths.
-    fn new_array(
+    pub(crate) fn new_array(
         &mut self,
-        ty: JavaType,
+        name: &ast::TypeName,
         lengths: &'a [Expression],
     ) -> Result<(JavaType, hir::Expression)> {
+        let ty = self.resolve(name)?;
         let mut statements = Vec::new();
         let mut held = Vec::new();
         for length in lengths {
@@ -947,7 +554,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Creates an array, and arrays for its elements if there are more lengths.
-    fn allocate(&mut self, ty: JavaType, lengths: &[hir::Expression]) -> hir::Expression {
+    pub(crate) fn allocate(
+        &mut self,
+        ty: JavaType,
+        lengths: &[hir::Expression],
+    ) -> hir::Expression {
         let Some((length, inner)) = lengths.split_first() else {
             return constant(ty.zero());
         };
@@ -1009,7 +620,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Checks an array given by its elements.
-    fn elements(
+    pub(crate) fn elements(
         &mut self,
         ty: JavaType,
         elements: &'a [Expression],
@@ -1032,8 +643,6 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok(sequence(statements, array))
     }
 
-    // Expressions
-
     /// Checks an expression that must have a value.
     pub(crate) fn expression(
         &mut self,
@@ -1055,7 +664,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 (ty, constant(value))
             }
             ExpressionKind::Name(path) => self.named(path, position)?,
+            ExpressionKind::This => (self.classes.class_type(self.class), self.this(position)?),
+            ExpressionKind::New(name, arguments) => self.new_object(position, name, arguments)?,
             ExpressionKind::Member(value, name) => {
+                if let Some(variable) = self.own_field(value, name) {
+                    let path = ["this".to_owned(), name.clone()];
+                    return self.read(variable, &path, position);
+                }
                 let (ty, value) = self.expression(value)?;
                 self.member(position, ty, value, name)?
             }
@@ -1065,9 +680,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 statements.extend(self.check_element(&array, &index)?);
                 (ty, sequence(statements, array_get(array, index, ty)))
             }
-            ExpressionKind::NewArray(ty, lengths) => self.new_array(*ty, lengths)?,
-            ExpressionKind::Elements(Some(ty), elements) => {
-                (*ty, self.elements(*ty, elements, position)?)
+            ExpressionKind::NewArray(name, lengths) => self.new_array(name, lengths)?,
+            ExpressionKind::Elements(Some(name), elements) => {
+                let ty = self.resolve(name)?;
+                (ty, self.elements(ty, elements, position)?)
             }
             ExpressionKind::Elements(None, _) => {
                 return position.semantic("`{...}` needs a variable with an array type");
@@ -1089,7 +705,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let lhs = Box::new(self.condition(lhs)?);
                 let after = self.state.clone();
                 let rhs = Box::new(self.condition(rhs)?);
-                self.state = after;
+                // What the second operand assigns is not certain, nor is the opposite.
+                self.state = merge(after, self.state.take());
                 let kind = match op {
                     BinaryOp::And => hir::ExpressionKind::And(lhs, rhs),
                     _ => hir::ExpressionKind::Or(lhs, rhs),
@@ -1142,14 +759,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let (result, next) = binary(position, op, (ty, previous), one)?;
                 Ok(convert(next, result, ty))
             })?,
-            ExpressionKind::Cast(ty, operand) => {
+            ExpressionKind::Cast(name, operand) => {
+                let ty = self.resolve(name)?;
                 if let ExpressionKind::Switch(switch) = &operand.kind {
                     // The cast applies to each result.
-                    let expected = Some(Expected::Cast(*ty));
+                    let expected = Some(Expected::Cast(ty));
                     return self.switch_expression(operand.position, switch, expected);
                 }
                 let (from, operand) = self.expression(operand)?;
-                (*ty, cast(operand, from, *ty, position)?)
+                (ty, cast(operand, from, ty, position)?)
             }
             ExpressionKind::Conditional(condition, then_value, else_value) => {
                 let condition = self.condition(condition)?;
@@ -1177,155 +795,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok((ty, checked))
     }
 
-    fn local(&self, local: LocalId) -> (JavaType, hir::Expression) {
+    pub(crate) fn local(&self, local: LocalId) -> (JavaType, hir::Expression) {
         let Local { ty, constant, .. } = &self.locals[local.0];
         let kind = constant
             .clone()
             .unwrap_or(hir::ExpressionKind::Local(local));
         (*ty, expression(ty.nir(), kind))
-    }
-
-    /// Checks a call. The type is `None` if the method returns nothing.
-    pub(crate) fn call(
-        &mut self,
-        source: &'a Expression,
-    ) -> Result<(Option<JavaType>, hir::Expression)> {
-        let position = source.position;
-        let (receiver, name, arguments) = match &source.kind {
-            ExpressionKind::MethodCall {
-                receiver,
-                name,
-                arguments,
-            } => (self.expression(receiver)?, name, arguments),
-            ExpressionKind::Call {
-                qualifier,
-                name,
-                arguments,
-            } => {
-                if self.is_standard_output(qualifier) {
-                    return position
-                        .semantic(format!("`System.out.{name}` does not return a value"));
-                }
-                let is_variable = |name: &str| {
-                    self.scope.iter().any(|(other, _)| *other == name)
-                        || self.find_field(self.class, name).is_some()
-                };
-                let class = match &qualifier[..] {
-                    [] => Some(self.class),
-                    [class] if !is_variable(class) => self.classes.find(class, self.class),
-                    _ => None,
-                };
-                if let Some(class) = class {
-                    return self.invoke(position, class, None, name, arguments);
-                }
-                if !is_variable(&qualifier[0])
-                    && self.classes.find(&qualifier[0], self.class).is_none()
-                {
-                    let name = format!("{}.{name}", qualifier.join("."));
-                    return position.unsupported(format!("the method `{name}`"));
-                }
-                (self.named(qualifier, position)?, name, arguments)
-            }
-            _ => return position.syntax("expected a method call"),
-        };
-        match (receiver.0, self.classes.in_library("$String")) {
-            (JavaType::String, Some(class)) => {
-                self.invoke(position, class, Some(receiver.1), name, arguments)
-            }
-            (ty @ JavaType::Array(..), _) => {
-                position.unsupported(format!("the method `{name}` of {ty}"))
-            }
-            (ty, _) => position.semantic(format!("{ty} has no method `{name}`")),
-        }
-    }
-
-    /// Checks a call of a method of a class. The methods of `String` are declared in
-    /// the library with the string as their first parameter.
-    fn invoke(
-        &mut self,
-        position: Position,
-        index: ClassIndex,
-        receiver: Option<hir::Expression>,
-        name: &str,
-        arguments: &'a [Expression],
-    ) -> Result<(Option<JavaType>, hir::Expression)> {
-        let classes = self.classes;
-        let class = &classes.list[index.0];
-        let class_name = class.source.name.trim_start_matches('$');
-        let Some(overloads) = class.methods.get(name) else {
-            return if class.is_library {
-                position.unsupported(format!("the method `{class_name}.{name}`"))
-            } else {
-                position.semantic(format!("class `{class_name}` has no method `{name}`"))
-            };
-        };
-
-        let has_receiver = receiver.is_some();
-        let mut before = Vec::new();
-        let mut types = Vec::new();
-        let mut values = Vec::new();
-        if let Some(receiver) = receiver {
-            types.push(JavaType::String);
-            values.push(self.hold(JavaType::String, receiver, &mut before));
-        }
-        for argument in arguments {
-            let (ty, value) = self.argument(argument)?;
-            types.push(ty);
-            values.push(value);
-        }
-        let widens = |from: &[JavaType], to: &[JavaType]| {
-            from.len() == to.len() && from.iter().zip(to).all(|(from, to)| from.widens_to(*to))
-        };
-        let applicable: Vec<_> = overloads
-            .iter()
-            .filter(|method| !method.is_private || index == self.class)
-            .filter(|method| widens(&types, &method.parameters))
-            .collect();
-        // The most specific method could pass its arguments on to all others.
-        let method = applicable.iter().find(|method| {
-            applicable
-                .iter()
-                .all(|other| widens(&method.parameters, &other.parameters))
-        });
-        let Some(method) = method else {
-            let shown = types.iter().skip(usize::from(has_receiver));
-            let shown: Vec<String> = shown.map(ToString::to_string).collect();
-            let call = format!("{name}({})", shown.join(", "));
-            if !applicable.is_empty() {
-                return position.semantic(format!("the call `{call}` is ambiguous"));
-            }
-            if class.is_library {
-                return position.unsupported(format!("the method `{class_name}.{call}`"));
-            }
-            if overloads.iter().any(|method| method.is_variable) {
-                return position.unsupported("calls with a variable number of arguments");
-            }
-            return position.semantic(format!(
-                "class `{class_name}` has no accessible method that matches `{call}`"
-            ));
-        };
-        let mut arguments: Vec<hir::Expression> = values
-            .into_iter()
-            .zip(types.iter().zip(&method.parameters))
-            .map(|(value, (&from, &to))| convert(value, from, to))
-            .collect();
-        // The class is initialized, and the receiver checked, after the arguments are
-        // evaluated.
-        let initialization = self.initialization(index);
-        if initialization.is_some() || has_receiver {
-            arguments = arguments
-                .into_iter()
-                .zip(&method.parameters)
-                .map(|(value, &ty)| self.hold(ty, value, &mut before))
-                .collect();
-        }
-        before.extend(initialization);
-        if has_receiver {
-            before.push(self.check_null(&arguments[0])?);
-        }
-        let mut call = self.callee(index, method, arguments);
-        call.location = self.location(position);
-        Ok((method.result, sequence(before, call)))
     }
 
     /// Checks a value that is assigned to a variable of type `ty`, or used in the
@@ -1345,14 +820,5 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         let (from, value) = self.expression(source)?;
         assignable(value, from, ty, source.position)
-    }
-
-    /// Checks an argument of a call. Java would convert each result of a switch to
-    /// the type of the parameter, which is only known once an overload is chosen.
-    fn argument(&mut self, source: &'a Expression) -> Result<(JavaType, hir::Expression)> {
-        if let ExpressionKind::Switch(switch) = &source.kind {
-            return self.switch_argument(source.position, switch);
-        }
-        self.expression(source)
     }
 }

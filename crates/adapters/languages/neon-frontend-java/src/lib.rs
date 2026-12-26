@@ -7,13 +7,16 @@
 //! compiled to something approximate.
 
 mod ast;
+mod calls;
 mod check;
 mod classes;
 mod error;
 mod fold;
 mod lexer;
 mod parser;
+mod places;
 mod statements;
+mod text;
 mod types;
 mod values;
 

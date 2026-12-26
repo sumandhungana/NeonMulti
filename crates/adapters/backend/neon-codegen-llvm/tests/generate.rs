@@ -87,9 +87,6 @@ fn rejects_what_it_cannot_compile() {
             "{result:?}"
         );
     };
-    unsupported(
-        "module m\ntype $T = object { x: i32 }\nfunction @f() -> void {\nentry:\n%o = new_object $T\nreturn\n}\n",
-    );
     unsupported("module m\nexternal function @f(i8) -> void\n");
     unsupported("module m\nexternal function @llvm.trap() -> void\n");
 
@@ -153,4 +150,24 @@ fn lays_out_constant_arrays_like_others() {
     assert!(text.contains(array), "{text}");
     let result = r#"ret ptr addrspace(1) addrspacecast (ptr @"array.1.A.d" to ptr addrspace(1))"#;
     assert!(text.contains(result), "{text}");
+}
+
+#[test]
+fn accesses_fields_after_the_header() {
+    let source = "module m\ntype $T = object { a: bool, b: f64, c: ref $T }\n\
+                  function @f(%t: ref $T, %d: f64) -> ref $T {\nentry:\n%n = new_object $T\n\
+                  set_field %n, b, %d\n%c = get_field %t, c\nreturn %c\n}\n";
+    let text = definitions(source);
+    let structure = "{ i64, i1, double, ptr addrspace(1) }";
+    for expected in [
+        format!(
+            "%v2 = call ptr addrspace(1) @neon_allocate_object(i64 ptrtoint \
+             (ptr getelementptr ({structure}, ptr null, i64 1) to i64))"
+        ),
+        format!("getelementptr inbounds {structure}, ptr addrspace(1) %v2, i32 0, i32 2"),
+        format!("getelementptr inbounds {structure}, ptr addrspace(1) %v0, i32 0, i32 3"),
+        "icmp eq ptr addrspace(1) %v0, null".to_owned(),
+    ] {
+        assert!(text.contains(&expected), "{expected}\n{text}");
+    }
 }

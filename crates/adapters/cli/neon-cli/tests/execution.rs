@@ -106,6 +106,14 @@ fn failures_end_java_programs_like_exceptions() {
         ("int[] a = null; a[1] = 1;", "NullPointerException"),
         ("String s = null; s.length();", "NullPointerException"),
         (
+            "StringBuilder b = null; b.append(1);",
+            "NullPointerException",
+        ),
+        (
+            "new StringBuilder(\"ab\").deleteCharAt(2);",
+            "StringIndexOutOfBoundsException: Index 2 out of bounds for length 2",
+        ),
+        (
             "\"abc\".charAt(3);",
             "StringIndexOutOfBoundsException: Index 3 out of bounds for length 3",
         ),
@@ -176,12 +184,12 @@ fn exit_codes_are_passed_on() {
 
 #[test]
 fn errors_name_the_file_and_position() {
-    let output = run_java("Broken", "\n  int field;");
+    let output = run_java("Broken", "\n  Object field;");
     assert_eq!(output.status.code(), Some(1));
     let errors = text(&output.stderr);
     assert!(errors.starts_with("error: "), "{errors}");
     assert!(
-        errors.ends_with("Broken.java:2:7: not supported yet: instance fields (add `static`)\n"),
+        errors.ends_with("Broken.java:2:3: not supported yet: the class `Object`\n"),
         "{errors}"
     );
 }

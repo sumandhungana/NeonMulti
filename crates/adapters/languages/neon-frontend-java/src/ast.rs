@@ -3,12 +3,31 @@
 use crate::error::Position;
 use crate::types::JavaType;
 
+/// A type as it is written.
+#[derive(Debug, Clone)]
+pub(crate) struct TypeName {
+    pub(crate) position: Position,
+    pub(crate) base: BaseType,
+    /// How many `[]` follow.
+    pub(crate) dimensions: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BaseType {
+    /// A primitive type or `String`.
+    Basic(JavaType),
+    /// Names separated by dots.
+    Class(Vec<String>),
+}
+
 #[derive(Debug)]
 pub(crate) struct Class {
     pub(crate) name: String,
     pub(crate) position: Position,
     pub(crate) fields: Vec<Field>,
+    pub(crate) constructors: Vec<Constructor>,
     pub(crate) methods: Vec<Method>,
+    pub(crate) nested: Vec<Class>,
 }
 
 #[derive(Debug)]
@@ -17,8 +36,9 @@ pub(crate) struct Method {
     pub(crate) position: Position,
     pub(crate) is_public: bool,
     pub(crate) is_private: bool,
+    pub(crate) is_static: bool,
     pub(crate) parameters: Vec<Parameter>,
-    pub(crate) result: Option<JavaType>,
+    pub(crate) result: Option<TypeName>,
     /// `None` for a native method, which only the library has.
     pub(crate) body: Option<Vec<Statement>>,
 }
@@ -29,18 +49,31 @@ impl Method {
         self.name == "main"
             && self.is_public
             && self.result.is_none()
-            && matches!(&self.parameters[..], [parameter] if Some(parameter.ty) == JavaType::String.array())
+            && self.is_static
+            && matches!(&self.parameters[..], [parameter]
+                if matches!(parameter.ty.base, BaseType::Basic(JavaType::String))
+                    && parameter.ty.dimensions == 1)
     }
 }
 
-/// A static field.
+/// A constructor.
+#[derive(Debug)]
+pub(crate) struct Constructor {
+    pub(crate) position: Position,
+    pub(crate) is_private: bool,
+    pub(crate) parameters: Vec<Parameter>,
+    pub(crate) body: Vec<Statement>,
+}
+
+/// A field.
 #[derive(Debug)]
 pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) position: Position,
     pub(crate) is_private: bool,
     pub(crate) is_final: bool,
-    pub(crate) ty: JavaType,
+    pub(crate) is_static: bool,
+    pub(crate) ty: TypeName,
     pub(crate) value: Option<Expression>,
 }
 
@@ -49,7 +82,7 @@ pub(crate) struct Parameter {
     pub(crate) name: String,
     pub(crate) position: Position,
     pub(crate) is_final: bool,
-    pub(crate) ty: JavaType,
+    pub(crate) ty: TypeName,
     /// Whether it was declared with `...`.
     pub(crate) is_variable: bool,
 }
@@ -65,7 +98,7 @@ pub(crate) enum StatementKind {
     Empty,
     Declare {
         /// `None` for `var`.
-        ty: Option<JavaType>,
+        ty: Option<TypeName>,
         is_final: bool,
         variables: Vec<Variable>,
     },
@@ -79,6 +112,11 @@ pub(crate) enum StatementKind {
     Loop(Box<Loop>),
     ForEach(Box<ForEach>),
     Switch(Switch),
+    /// `this(...)` or `super(...)` at the start of a constructor.
+    ConstructorCall {
+        is_super: bool,
+        arguments: Vec<Expression>,
+    },
     /// Ends the surrounding switch expression with a value.
     Yield(Expression),
     Break(Option<String>),
@@ -90,7 +128,7 @@ pub(crate) enum StatementKind {
 pub(crate) struct Variable {
     pub(crate) name: String,
     /// The type, if it differs from that of the declaration, as in `int a, b[]`.
-    pub(crate) ty: Option<JavaType>,
+    pub(crate) ty: Option<TypeName>,
     pub(crate) position: Position,
     pub(crate) value: Option<Expression>,
 }
@@ -111,7 +149,7 @@ pub(crate) struct Loop {
 pub(crate) struct ForEach {
     pub(crate) labels: Vec<String>,
     /// `None` for `var`.
-    pub(crate) ty: Option<JavaType>,
+    pub(crate) ty: Option<TypeName>,
     pub(crate) is_final: bool,
     pub(crate) name: String,
     pub(crate) position: Position,
@@ -167,27 +205,30 @@ pub(crate) enum ExpressionKind {
         name: String,
         arguments: Vec<Expression>,
     },
+    This,
+    /// `new` with the arguments of the constructor.
+    New(TypeName, Vec<Expression>),
     /// `new` with the type of the array and the lengths of its first dimensions.
-    NewArray(JavaType, Vec<Expression>),
+    NewArray(TypeName, Vec<Expression>),
     /// `{a, b}`, with the type if it follows `new`.
-    Elements(Option<JavaType>, Vec<Expression>),
+    Elements(Option<TypeName>, Vec<Expression>),
     Unary(UnaryOp, Box<Expression>),
     Binary(BinaryOp, Box<Expression>, Box<Expression>),
     /// `target = value`, or `target op= value`.
     Assign {
-        /// A `Name` or `Index`.
+        /// A `Name`, `Member` or `Index`.
         target: Box<Expression>,
         op: Option<BinaryOp>,
         value: Box<Expression>,
     },
     /// `++` or `--`, before or after a variable.
     Step {
-        /// A `Name` or `Index`.
+        /// A `Name`, `Member` or `Index`.
         target: Box<Expression>,
         is_increment: bool,
         is_prefix: bool,
     },
-    Cast(JavaType, Box<Expression>),
+    Cast(TypeName, Box<Expression>),
     Conditional(Box<Expression>, Box<Expression>, Box<Expression>),
     Switch(Box<Switch>),
 }

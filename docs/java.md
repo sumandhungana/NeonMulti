@@ -11,14 +11,17 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 ## What works
 
-- Static methods in any number of classes per file: overloading, recursion.
+- Classes with fields, constructors, methods and `this`; `static` nested classes; any
+  number of classes per file; overloading and recursion.
+- `StringBuilder`, except `append` and `insert` of arbitrary objects.
+- Text of objects through their `toString` method.
 - Static fields, with initial values and the order in which Java initializes classes.
 - `String`: literals, `+` and `+=`, `==`, `switch`, and the methods `length`, `charAt`,
   `isEmpty`, `isBlank`, `equals`, `equalsIgnoreCase`, `compareTo`, `hashCode`, `indexOf`,
   `lastIndexOf`, `contains`, `startsWith`, `endsWith`, `substring`, `trim`, `strip`,
   `replace`, `repeat`, `concat`, `toUpperCase`, `toLowerCase`, `toCharArray` and
-  `String.valueOf`.
-- Arrays of primitive types and strings, with up to 8 dimensions: `new`, `{...}`,
+  `String.valueOf`; `new String` of a string or `char[]`.
+- Arrays of primitive types, strings and objects, with up to 8 dimensions: `new`, `{...}`,
   `length`, and `for` over their elements.
 - Program arguments: `neon run Main.java first second`.
 - All eight primitive types, `var` and `final`, every operator on them, implicit
@@ -57,9 +60,11 @@ Everything else is reported as "not supported yet" with its position.
   is not wrapped in `ExceptionInInitializerError`.
 - Trigonometric functions, `exp`, `log`, `cbrt` and `pow` can differ in the last digit,
   which Java permits.
+- Constructors that call each other in a circle with `this(...)` are not rejected.
 - Endless recursion crashes instead of throwing `StackOverflowError`.
 - Assignments inside `&&`, `||` and `?:` count as assigning a variable only if
-  they always happen, so a few valid programs are rejected.
+  they always happen, and final variables cannot be assigned in loops, so a few valid
+  programs are rejected.
 - The existence of imported classes is not checked.
 
 ## Plan
@@ -69,7 +74,8 @@ Everything else is reported as "not supported yet" with its position.
 | J1 (done) | Static methods, primitive types, control flow, printing | - |
 | J2 (done) | `switch`, static fields, `Math`, `Integer.MAX_VALUE` and the like | Global variables in NIR |
 | J3 (done) | `String` values, arrays, `for` over arrays, program arguments | A managed heap in the runtime; arrays in the LLVM backend |
-| J4 | Classes: fields, constructors, instance methods, inheritance, interfaces; then `StringBuilder` | Objects in the LLVM backend; subtyping and virtual calls in NIR |
+| J4a (done) | Classes: fields, constructors, methods, static nested classes; `StringBuilder` | Objects in the LLVM backend |
+| J4b | Inheritance, interfaces, abstract classes, `Object`, `instanceof`, enums, records | Subtyping, type information and virtual calls in NIR |
 | J5 | `throw`, `try`, `catch`, stack traces | Unwinding in the runtime and backend |
 | J6 | Generics, lambdas, core collections | J4 and J5 |
 

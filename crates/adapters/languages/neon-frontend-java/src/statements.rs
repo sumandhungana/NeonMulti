@@ -6,7 +6,7 @@ use neon_hir::{self as hir, LocalId, LoopId};
 use neon_nir::{Constant, Type};
 
 use crate::ast::{Expression, ExpressionKind, ForEach, Loop, Statement, StatementKind, Switch};
-use crate::check::{MethodChecker, Name, Result};
+use crate::check::{MethodChecker, Name, Result, Variable};
 use crate::error::Position;
 use crate::fold::{constant_value, integer_value};
 use crate::types::JavaType;
@@ -97,25 +97,27 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             } => {
                 let mut declarations = Vec::new();
                 for variable in variables {
-                    let ty = &variable.ty.or(*ty);
+                    let ty = match variable.ty.as_ref().or(ty.as_ref()) {
+                        Some(ty) => Some(self.resolve(ty)?),
+                        None => None,
+                    };
                     let position = variable.position;
                     self.require_new(&variable.name, position)?;
                     let Some(value) = &variable.value else {
-                        let Some(ty) = *ty else {
+                        let Some(ty) = ty else {
                             return position.semantic("`var` needs an initial value");
                         };
+                        let local = self.declare(&variable.name, position, ty, *is_final)?;
                         if *is_final {
-                            return position
-                                .unsupported("final variables without an initial value");
+                            self.declare_blank(Variable::Local(local), local);
                         }
-                        let local = self.declare(&variable.name, position, ty, false)?;
                         declarations.push(hir::Statement::Declare(local, None));
                         continue;
                     };
                     // Java already sees the variable in its own initial value,
                     // where it can be assigned but not read.
                     self.scope.push((&variable.name, Name::BeingDeclared));
-                    let (ty, checked) = match *ty {
+                    let (ty, checked) = match ty {
                         Some(ty) => (ty, self.assigned_expression(value, ty)?),
                         None => self.expression(value)?,
                     };
@@ -168,6 +170,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             StatementKind::Switch(switch) => {
                 vec![hir::Statement::Block(self.switch_statement(switch)?)]
             }
+            StatementKind::ConstructorCall { .. } => {
+                return position.semantic(
+                    "`this(...)` and `super(...)` must be the first statement of a constructor",
+                );
+            }
             StatementKind::Yield(value) => self.yield_statement(position, value)?,
             StatementKind::Break(label) => {
                 let state = self.state.take();
@@ -202,6 +209,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                         return position.semantic(format!("must return a value of type {result}"));
                     }
                 };
+                if self.is_constructor {
+                    self.check_blank_fields(position)?;
+                }
                 self.state = None;
                 vec![hir::Statement::Return(value)]
             }
@@ -240,6 +250,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             (None, None) if is_break => position.semantic("`break` outside of a loop or switch"),
             (None, None) => position.semantic("`continue` outside of a loop"),
         }
+    }
+
+    /// How many loops surround the current statement.
+    pub(crate) fn loop_depth(&self) -> usize {
+        let is_loop = |target: &&JumpTarget<'_>| matches!(target.kind, TargetKind::Loop(_));
+        self.targets.iter().filter(is_loop).count()
     }
 
     pub(crate) fn new_target_id(&mut self) -> LoopId {
@@ -624,7 +640,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         checked.push(self.check_null(&array)?);
 
         let before = self.state.clone();
-        let ty = statement.ty.unwrap_or(element);
+        let ty = match &statement.ty {
+            Some(ty) => self.resolve(ty)?,
+            None => element,
+        };
         let variable = self.declare(&statement.name, statement.position, ty, statement.is_final)?;
         self.assign(variable);
         let id = self.push_target(&statement.labels, TargetKind::Loop(None));

@@ -3,8 +3,6 @@
 //! NIR defines the behavior of every operation, while LLVM leaves several of the
 //! same cases undefined. This crate adds the checks and adjustments that close
 //! the gap, so the result may be optimized freely.
-//!
-//! Managed objects other than arrays are not supported yet.
 
 mod emit;
 

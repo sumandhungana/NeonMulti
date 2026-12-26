@@ -114,6 +114,21 @@ pub unsafe extern "C" fn neon_java_slice(string: Reference, start: i32, length: 
     from_slice(range.unwrap_or_default())
 }
 
+/// Implements `neon_abi::runtime::JAVA_FROM_PART`.
+///
+/// # Safety
+///
+/// `characters` must be an array of characters.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_from_part(
+    characters: Reference,
+    start: i32,
+    length: i32,
+) -> Reference {
+    // SAFETY: strings and arrays of characters have the same layout.
+    unsafe { neon_java_slice(characters, start, length) }
+}
+
 /// Implements `neon_abi::runtime::JAVA_FROM_CHARS`.
 ///
 /// # Safety
