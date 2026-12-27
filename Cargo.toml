@@ -36,6 +36,16 @@ neon-runtime = { path = "crates/runtime/neon-runtime" }
 missing_docs = "warn"
 unsafe_code = "deny"
 
+# The tests compile thousands of programs, along with the whole library each time.
+[profile.dev.package.neon-frontend-java]
+opt-level = 1
+
+[profile.dev.package.neon-nir]
+opt-level = 1
+
+[profile.dev.package.neon-hir]
+opt-level = 1
+
 # These become part of compiled programs, which should be fast even if the compiler
 # itself is built for development.
 [profile.dev.package.neon-runtime]

@@ -296,6 +296,21 @@ impl JavaType {
         Self::Loose(&intern_types(&[bound])[0])
     }
 
+    /// The type without type arguments that could still be replaced by supertypes.
+    pub(crate) fn settled(self) -> Self {
+        match self {
+            Self::Loose(bound) if *bound != Self::Null => bound.settled(),
+            Self::Class(class) if !class.arguments.is_empty() => {
+                let arguments: Vec<Self> = class.arguments.iter().map(|ty| ty.settled()).collect();
+                Self::Class(ClassType {
+                    arguments: intern_types(&arguments),
+                    ..class
+                })
+            }
+            _ => self,
+        }
+    }
+
     /// The type argument `?`.
     pub(crate) fn any() -> Self {
         Self::wildcard(OBJECT, false)

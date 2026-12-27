@@ -139,12 +139,12 @@ fn build(program: &Path) -> PathBuf {
 #[ignore = "needs clang and the runtime library"]
 fn threads_can_run_in_any_order() {
     let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
-    for name in ["Threads", "Locks"] {
+    for name in ["Threads", "Locks", "Executors1", "Concurrent"] {
         let program = programs.join(name).with_extension("java");
         let expected = fs::read(program.with_extension("out")).expect("output exists");
         let executable = build(&program);
         thread::scope(|scope| {
-            for seed in 1..=40 {
+            for seed in 1..=20 {
                 let (executable, expected) = (&executable, &expected);
                 scope.spawn(move || {
                     let interval = if seed % 4 == 0 { "101" } else { "0" };

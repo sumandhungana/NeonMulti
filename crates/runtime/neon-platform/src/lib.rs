@@ -66,6 +66,12 @@ pub fn nanoseconds() -> i64 {
     i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX)
 }
 
+/// Returns the number of processors that the program can use.
+#[must_use]
+pub fn processors() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
 /// Ends the process.
 pub fn exit(code: i32) -> ! {
     std::process::exit(code)

@@ -214,6 +214,18 @@ impl Heap {
         self.maximum = maximum;
     }
 
+    /// How many bytes the heap can get from the system.
+    #[must_use]
+    pub const fn maximum(&self) -> usize {
+        self.maximum
+    }
+
+    /// How many bytes were made available for objects, except for those that were freed.
+    #[must_use]
+    pub const fn used(&self) -> usize {
+        self.remaining.saturating_add(self.allocated)
+    }
+
     /// How many bytes the heap got from the system and did not return.
     #[must_use]
     pub const fn reserved(&self) -> usize {

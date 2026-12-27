@@ -9,8 +9,8 @@ use neon_hir::{self as hir, LocalId};
 use neon_nir::FieldIndex;
 
 use crate::ast::{
-    self, Expression, ExpressionKind, Lambda, LambdaBody, MethodReference, Qualifier, Statement,
-    StatementKind,
+    self, Expression, ExpressionKind, Lambda, LambdaBody, Literal, MethodReference, Qualifier,
+    Statement, StatementKind,
 };
 use crate::calls::Given;
 use crate::check::{MethodChecker, Name, Receiver, Result};
@@ -119,6 +119,64 @@ fn superclass_is_interface(class: &Class<'_>) -> bool {
 }
 
 /// Whether an expression can stand on its own, so that its value can be ignored.
+/// Whether the body of a loop contains a `break`, except in other loops.
+fn leaves_loop(body: &Statement) -> bool {
+    match &body.kind {
+        StatementKind::Break(_) => true,
+        StatementKind::Block(statements) => statements.iter().any(leaves_loop),
+        StatementKind::If {
+            then_body,
+            else_body,
+            ..
+        } => leaves_loop(then_body) || else_body.as_ref().is_some_and(|body| leaves_loop(body)),
+        StatementKind::Try(statement) => {
+            let catches = statement.catches.iter().map(|catch| &catch.body);
+            let bodies = [&statement.body].into_iter().chain(catches);
+            let mut statements = bodies.chain(&statement.finally).flatten();
+            statements.any(leaves_loop)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the end of statements can be reached, judging by their form as Java does.
+fn ends_normally(statements: &[Statement]) -> bool {
+    let is_true = |condition: &Option<Expression>| {
+        condition.as_ref().is_none_or(|condition| {
+            matches!(
+                condition.kind,
+                ExpressionKind::Literal(Literal::Boolean(true))
+            )
+        })
+    };
+    let Some(last) = statements.last() else {
+        return true;
+    };
+    match &last.kind {
+        StatementKind::Throw(_) | StatementKind::Return(_) => false,
+        StatementKind::Block(statements) => ends_normally(statements),
+        StatementKind::If {
+            then_body,
+            else_body: Some(else_body),
+            ..
+        } => [then_body, else_body]
+            .iter()
+            .any(|body| ends_normally(std::slice::from_ref(&***body))),
+        StatementKind::Loop(statement) => {
+            !is_true(&statement.condition) || leaves_loop(&statement.body)
+        }
+        StatementKind::Try(statement) => {
+            let finally = statement.finally.as_deref();
+            let is_blocked = finally.is_some_and(|finally| !ends_normally(finally));
+            let mut catches = statement.catches.iter();
+            !is_blocked
+                && (ends_normally(&statement.body)
+                    || catches.any(|catch| ends_normally(&catch.body)))
+        }
+        _ => true,
+    }
+}
+
 fn is_statement(expression: &Expression) -> bool {
     matches!(
         expression.kind,
@@ -577,8 +635,140 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         })
     }
 
+    /// The type of simple expressions, without checking them. Returns `None` if it is not clear.
+    fn type_of(&self, source: &Expression) -> Option<JavaType> {
+        match &source.kind {
+            ExpressionKind::This => Some(self.classes.class_type(self.class)),
+            ExpressionKind::New(name, _) => self.resolve(name).ok(),
+            ExpressionKind::Literal(Literal::Text(_)) => Some(JavaType::String),
+            ExpressionKind::Name(path) => self.type_of_name(path),
+            ExpressionKind::Call { .. } | ExpressionKind::MethodCall { .. } => {
+                self.result_of(source)?
+            }
+            _ => None,
+        }
+    }
+
+    fn type_of_name(&self, path: &[String]) -> Option<JavaType> {
+        let (first, rest) = path.split_first()?;
+        let field =
+            |(class, field): (ClassIndex, usize)| self.classes.list[class.0].fields[field].ty;
+        let mut ty = match self.visible(first) {
+            Some(Name::Local(local)) => self.locals[local.0].ty,
+            Some(Name::Outer(outer)) => self.surrounding.outers[outer].ty,
+            Some(_) => return None,
+            None => field(self.find_visible_field(first)?),
+        };
+        for name in rest {
+            let JavaType::Class(class) = ty else {
+                return None;
+            };
+            let found = self
+                .classes
+                .find_field(ClassIndex(class.index as usize), name)?;
+            ty = member_type(ty, u32::try_from(found.0.0).ok()?, field(found), Side::Out);
+        }
+        Some(ty)
+    }
+
+    /// What methods of a name return, if all that take this many arguments return the same.
+    fn result_of_methods(
+        &self,
+        receiver: JavaType,
+        name: &str,
+        count: usize,
+    ) -> Option<Option<JavaType>> {
+        let JavaType::Class(class) = self.with_method(receiver, name) else {
+            return None;
+        };
+        let class = ClassIndex(class.index as usize);
+        let methods = self.classes.methods(class, name).into_iter();
+        let mut results = methods.filter_map(|(class, index)| {
+            let method = self.classes.method((class, index));
+            let number = u32::try_from(class.0).ok()?;
+            let is_suitable = method.parameters.len() == count || method.is_variable;
+            is_suitable.then(|| {
+                let view = |ty| member_type(receiver, number, ty, Side::Out);
+                method.result.map(view)
+            })
+        });
+        let first = results.next()?;
+        results.all(|other| other == first).then_some(first)
+    }
+
+    /// What a call returns, if that is clear without checking it.
+    fn result_of(&self, source: &Expression) -> Option<Option<JavaType>> {
+        match &source.kind {
+            ExpressionKind::Call {
+                qualifier,
+                name,
+                arguments,
+                ..
+            } => {
+                if self.is_standard_output(qualifier, name) {
+                    return Some(None);
+                }
+                let receiver = if qualifier.is_empty() {
+                    self.classes.class_type(self.find_visible_method(name))
+                } else if let Some(ty) = self.type_of_name(qualifier) {
+                    ty
+                } else {
+                    let (class, count) = self.classes.find_path(qualifier, self.class)?;
+                    (count == qualifier.len()).then(|| self.classes.class_type(class))?
+                };
+                self.result_of_methods(receiver, name, arguments.len())
+            }
+            ExpressionKind::MethodCall {
+                receiver,
+                name,
+                arguments,
+                ..
+            } => self.result_of_methods(self.type_of(receiver)?, name, arguments.len()),
+            _ => None,
+        }
+    }
+
+    /// Whether an expression certainly has no value.
+    fn is_void(&self, source: &Expression) -> bool {
+        matches!(self.result_of(source), Some(None))
+    }
+
+    /// Whether a method reference that takes this many arguments certainly returns nothing.
+    fn is_void_reference(&self, reference: &MethodReference, count: usize) -> bool {
+        let Some(name) = &reference.name else {
+            return false;
+        };
+        let result = match &reference.qualifier {
+            Qualifier::Expression(source) => match (&source.kind, self.type_of(source)) {
+                (ExpressionKind::Name(path), _) if self.is_standard_output(path, name) => {
+                    return true;
+                }
+                (_, Some(ty)) => self.result_of_methods(ty, name, count),
+                (ExpressionKind::Name(path), None) => {
+                    let class = self.classes.find_path(path, self.class);
+                    class
+                        .filter(|(_, count)| *count == path.len())
+                        .and_then(|(class, _)| {
+                            let ty = self.classes.class_type(class);
+                            let of = |count| self.result_of_methods(ty, name, count);
+                            // Either the class has a static method, or the first argument is
+                            // the object.
+                            of(count).or_else(|| of(count.checked_sub(1)?))
+                        })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!(result, Some(None))
+    }
+
     /// Whether a function could be passed to a parameter, judging by its form alone.
     pub(crate) fn fits(&self, source: &Expression, parameter: JavaType) -> bool {
+        // It is not known yet what the type variable stands for.
+        if let JavaType::Variable(_) = parameter {
+            return true;
+        }
         match &source.kind {
             ExpressionKind::Lambda(lambda) => {
                 let Some(function) = self.function_type(parameter) else {
@@ -587,27 +777,22 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let returns = !matches!(function.result, Returned::Nothing);
                 function.parameters.len() == lambda.parameters.len()
                     && match &lambda.body {
-                        LambdaBody::Expression(body) => returns || is_statement(body),
+                        LambdaBody::Expression(body) if returns => !self.is_void(body),
+                        LambdaBody::Expression(body) => is_statement(body),
                         LambdaBody::Block(body) => match returns_value(body) {
                             Some(returns_value) => returns_value == returns,
                             // It cannot end normally if it has to return something.
-                            None => {
-                                !returns
-                                    || body.last().is_some_and(|last| {
-                                        !matches!(
-                                            last.kind,
-                                            StatementKind::Expression(_)
-                                                | StatementKind::Declare { .. }
-                                        )
-                                    })
-                            }
+                            None => !returns || !ends_normally(body),
                         },
                     }
             }
             ExpressionKind::MethodReference(reference) => {
                 let function = self.function_type(parameter);
                 function.is_some_and(|function| {
-                    self.reference_takes(reference, function.parameters.len())
+                    let count = function.parameters.len();
+                    let returns = !matches!(function.result, Returned::Nothing);
+                    self.reference_takes(reference, count)
+                        && !(returns && self.is_void_reference(reference, count))
                 })
             }
             ExpressionKind::Conditional(_, left, right) => {

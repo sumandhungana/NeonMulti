@@ -224,6 +224,13 @@ pub const JAVA_EXIT: RuntimeFunction = procedure("neon_java_exit", &[I32]);
 /// Returns 1 if a Unicode character is a letter, plus 2 for upper case or 4 for lower case.
 pub const JAVA_LETTER: RuntimeFunction = java("neon_java_letter", &[I32], I32);
 
+/// Returns the number of processors.
+pub const JAVA_PROCESSORS: RuntimeFunction = java("neon_java_processors", &[], I32);
+
+/// Returns a number of bytes on the managed heap: all for 0, those that are in use for 1, or the
+/// most that it can have for 2.
+pub const JAVA_MEMORY: RuntimeFunction = java("neon_java_memory", &[I32], I64);
+
 /// The name of the function that threads call. It takes and returns nothing. Compiled code passes
 /// its address to [`START`] if it has one.
 pub const THREAD_ENTRY: &str = "<thread>";
@@ -382,6 +389,8 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_NANOS,
     JAVA_EXIT,
     JAVA_LETTER,
+    JAVA_PROCESSORS,
+    JAVA_MEMORY,
     PAUSE_REQUESTED,
     THREAD_PAUSE,
     THREAD_START,

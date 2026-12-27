@@ -870,8 +870,8 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("i = $String.units(\"\");", "the method `$String.units`"),
         ("new Process();", "the class `Process`"),
         (
-            "java.util.concurrent.Future<String> s = null;",
-            "the class `java.util.concurrent.Future`",
+            "java.util.concurrent.Phaser s = null;",
+            "the class `java.util.concurrent.Phaser`",
         ),
         ("new java.util.ArrayList<T>().spliterator();", "the method"),
         ("new String(i, l);", "`new String(int, long)`"),
@@ -2012,6 +2012,75 @@ fn rejects_invalid_locks_and_class_literals() {
             "class T { void f() { volatile int a = 1; } }",
             Syntax,
             "expected an expression",
+        ),
+    ] {
+        assert_rejected(compile_file(source), kind, about);
+    }
+}
+
+#[test]
+fn accepts_concurrency() {
+    assert_accepted(&[
+        "class T { Future<Integer> f(ExecutorService e) { return e.submit(() -> 1); } Future<?> g(ExecutorService e) { return e.submit(() -> { for (;;) { break; } }); } void h() { } Future<?> i(ExecutorService e) { return e.submit(() -> h()); } Future<?> j(ExecutorService e) { return e.submit(this::h); } }",
+        "class T { Future<String> f(ExecutorService e) { return e.submit(() -> { throw new Exception(); }); } Future<Object> g(ExecutorService e) { return e.submit(() -> { while (true) Thread.sleep(1); }); } }",
+        "class T { List<Callable<Integer>> f() { return List.of(() -> 1, () -> { return 2; }); } List<Supplier<String>> g(String s) { return Arrays.asList(s::trim, () -> s); } }",
+        "class T { int f(CompletableFuture<Integer> a) { return a.thenApply(x -> x + 1).exceptionally(e -> 0).join(); } }",
+        "class T { void f(java.util.concurrent.locks.Lock l, java.util.concurrent.atomic.AtomicInteger a) { l.lock(); a.updateAndGet(x -> x + 1); } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_uses_of_concurrency() {
+    for (source, kind, about) in [
+        (
+            "class T { int f(ExecutorService e) { return e.submit(() -> 1).get(); } }",
+            Semantic,
+            "the exception `InterruptedException` must be caught",
+        ),
+        (
+            "class T { void f(ExecutorService e) { Future<Integer> x = e.submit(() -> \"a\"); } }",
+            Semantic,
+            "cannot convert String to Integer",
+        ),
+        (
+            "class T { void f(ExecutorService e) { e.execute(() -> { Thread.sleep(1); }); } }",
+            Semantic,
+            "the exception `InterruptedException` must be caught",
+        ),
+        (
+            "class T { void h() { } void f(ExecutorService e) { Future<String> x = e.submit(() -> h()); } }",
+            Semantic,
+            "cannot convert Future<?",
+        ),
+        (
+            "class T { void f() { var l = List.of(() -> 1); } }",
+            Semantic,
+            "a function cannot be passed here",
+        ),
+        (
+            "class T { void f(CompletableFuture<Integer> a) { String s = a.thenApply(x -> x + 1).join(); } }",
+            Semantic,
+            "cannot convert Integer to String",
+        ),
+        (
+            "class T { void f(Map<String, Integer> m) { ConcurrentMap<String, Integer> c = m; } }",
+            Semantic,
+            "cannot convert Map<String, Integer> to ConcurrentMap",
+        ),
+        (
+            "class T { void f(BlockingQueue<Integer> q) { q.put(1); } }",
+            Semantic,
+            "the exception `InterruptedException` must be caught",
+        ),
+        (
+            "class T { void f(CompletableFuture<Integer> a) { a.thenAccept(x -> { return x; }); } }",
+            Unsupported,
+            "CompletableFuture.thenAccept(function)",
+        ),
+        (
+            "class T { Object o = new ThreadLocal<>() { }; }",
+            Unsupported,
+            "anonymous classes with `<>`",
         ),
     ] {
         assert_rejected(compile_file(source), kind, about);

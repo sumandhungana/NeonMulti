@@ -22,6 +22,8 @@ class Thread implements Runnable {
     private int $priority = NORM_PRIORITY;
     private boolean $isDaemon;
     private UncaughtExceptionHandler $handler;
+    // The values of variables that each thread has for itself.
+    HashMap<ThreadLocal<?>, Object> $locals;
 
     public Thread() { this(null, "Thread-" + $named++); }
     public Thread(Runnable action) { this(action, "Thread-" + $named++); }
@@ -119,9 +121,12 @@ class Thread implements Runnable {
     static void sleep(long milliseconds, int nanoseconds) throws InterruptedException {
         if (milliseconds < 0) throw new IllegalArgumentException("timeout value is negative");
         if (nanoseconds < 0 || nanoseconds > 999999) throw new IllegalArgumentException("nanosecond timeout value out of range");
+        $sleep($nanoseconds(milliseconds) + nanoseconds);
+    }
+    static void $sleep(long nanoseconds) throws InterruptedException {
         long[] frames = $Trace.frames;
         int depth = $Trace.depth;
-        int isInterrupted = thread_sleep($nanoseconds(milliseconds) + nanoseconds);
+        int isInterrupted = thread_sleep(nanoseconds);
         $Trace.frames = frames;
         $Trace.depth = depth;
         if (isInterrupted != 0) throw new InterruptedException("sleep interrupted");
@@ -198,6 +203,32 @@ class Thread implements Runnable {
     static UncaughtExceptionHandler getDefaultUncaughtExceptionHandler() { return $handlerForAll; }
     static void setDefaultUncaughtExceptionHandler(UncaughtExceptionHandler handler) { $handlerForAll = handler; }
     public String toString() { return "Thread[#" + $identifier + "," + $name + "," + $priority + ",main]"; }
+}
+
+class ThreadLocal<T> {
+    public ThreadLocal() { }
+    static <S> ThreadLocal<S> withInitial(Supplier<? extends S> create) {
+        Objects.requireNonNull(create);
+        return new ThreadLocal<S>() {
+            protected S initialValue() { return create.get(); }
+        };
+    }
+    protected T initialValue() { return null; }
+    private static HashMap<ThreadLocal<?>, Object> $values() {
+        Thread thread = Thread.currentThread();
+        if (thread.$locals == null) thread.$locals = new HashMap<ThreadLocal<?>, Object>();
+        return thread.$locals;
+    }
+    @SuppressWarnings("unchecked")
+    public T get() {
+        HashMap<ThreadLocal<?>, Object> values = $values();
+        if (values.containsKey(this)) return (T) values.get(this);
+        T value = initialValue();
+        values.put(this, value);
+        return value;
+    }
+    public void set(T value) { $values().put(this, value); }
+    public void remove() { $values().remove(this); }
 }
 
 class IllegalThreadStateException extends IllegalArgumentException {

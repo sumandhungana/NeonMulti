@@ -1496,6 +1496,27 @@ interface Iterable<T> {
     }
 }
 
+final class Void { private Void() { } }
+
+class Runtime {
+    private static Runtime $current;
+    private Runtime() { }
+    static Runtime getRuntime() {
+        if ($current == null) $current = new Runtime();
+        return $current;
+    }
+    private static native int processors();
+    private static native long memory(int kind);
+    public int availableProcessors() { return processors(); }
+    public long totalMemory() { return memory(0); }
+    public long freeMemory() { return memory(0) - memory(1); }
+    public long maxMemory() { return memory(2); }
+    // Garbage is collected when it is necessary.
+    public void gc() { }
+    public void exit(int code) { System.exit(code); }
+    public void halt(int code) { System.exit(code); }
+}
+
 // The compiler prints with `System.out.print` and `println` itself.
 class System {
     static final InputStream in = new InputStream();
@@ -1505,6 +1526,7 @@ class System {
     static long currentTimeMillis() { return $Clock.millis(); }
     static long nanoTime() { return $Clock.nanos(); }
     static void exit(int code) { $Clock.exit(code); }
+    static void gc() { }
     static int identityHashCode(Object a) { return a == null ? 0 : $Type.identity(a); }
     static String lineSeparator() { return $Trace.line_separator(); }
     static void arraycopy(Object source, int from, Object target, int to, int length) {

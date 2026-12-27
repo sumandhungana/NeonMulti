@@ -1,0 +1,23 @@
+2470 true
+[a, b, cpool-1-]
+any java.util.concurrent.ExecutionException: java.lang.Exception: all <- java.lang.Exception: all
+java.util.concurrent.ExecutionException: java.lang.IllegalArgumentException: bad <- java.lang.IllegalArgumentException: bad
+given
+java.util.concurrent.TimeoutException truetruetrue java.util.concurrent.CancellationException
+true true true
+0m1m2m3m4m
+1 true0m1m2m3m4m stopped
+[1, 1, 1, 1, 1]
+2 2 1
+resulttrue
+true truetrueabc
+x26!
+285
+java.util.concurrent.ExecutionException: java.lang.IllegalStateException: failed <- java.lang.IllegalStateException: failed | java.util.concurrent.CompletionException: java.lang.IllegalStateException: failed <- java.lang.IllegalStateException: failed | null java.util.concurrent.CompletionException: java.lang.IllegalStateException: failed | -1 | true
+nonefalsetruefalsedone3null21donedone
+java.util.concurrent.ExecutionException: java.lang.Exception: manual <- java.lang.Exception: manual | java.util.concurrent.CompletionException: java.lang.Exception: manual <- java.lang.Exception: manual | java.lang.Exception: manual | java.util.concurrent.CompletionException: java.lang.Exception: manual
+first java.util.concurrent.TimeoutException java.util.concurrent.CompletionException: java.util.concurrent.TimeoutException <- java.util.concurrent.TimeoutException
+truejava.util.concurrent.CancellationException
+3null21done|run|then 7
+610 144 4950
+3000 3 86400000000000 2 9223372036854775807 0

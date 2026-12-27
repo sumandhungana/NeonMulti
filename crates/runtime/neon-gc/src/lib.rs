@@ -23,7 +23,7 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use collect::{neon_unused, reserved};
+pub use collect::{maximum, neon_unused, reserved, used};
 pub use heap::start;
 pub use layout::{HeapType, HeapTypeKind};
 pub use roots::{

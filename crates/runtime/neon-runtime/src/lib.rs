@@ -269,6 +269,8 @@ mod tests {
         let _: [extern "C" fn() -> i64; 2] = [java::neon_java_millis, java::neon_java_nanos];
         let _: extern "C" fn(i32) = java::neon_java_exit;
         let _: extern "C" fn(i32) -> i32 = java::neon_java_letter;
+        let _: extern "C" fn() -> i32 = java::neon_java_processors;
+        let _: extern "C" fn(i32) -> i64 = java::neon_java_memory;
         let _: extern "C" fn(i32) -> Reference = java::neon_java_arguments;
         let _: extern "C" fn(i32, i32) = java::neon_java_start;
         let _: extern "C" fn(i32, i32) -> i32 = java::neon_java_has_room;
@@ -353,6 +355,8 @@ mod tests {
                 ("neon_java_nanos", &[], Some(I64)),
                 ("neon_java_exit", &[I32], None),
                 ("neon_java_letter", &[I32], Some(I32)),
+                ("neon_java_processors", &[], Some(I32)),
+                ("neon_java_memory", &[I32], Some(I64)),
                 ("neon_pause_requested", &[], Some(I32)),
                 ("neon_thread_pause", &[], None),
                 ("neon_thread_start", &[Ref, I32], Some(I32)),

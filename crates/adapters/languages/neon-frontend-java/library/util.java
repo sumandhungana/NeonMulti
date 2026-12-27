@@ -1811,6 +1811,96 @@ class $FixedSet<E> extends $FixedCollection<E> implements Set<E> {
     }
 }
 
+class $MapSet<E> extends AbstractSet<E> {
+    private final Map<E, Boolean> map;
+    $MapSet(Map<E, Boolean> map) { this.map = map; }
+    public int size() { return map.size(); }
+    public boolean contains(Object element) { return map.containsKey(element); }
+    public boolean add(E element) { return map.put(element, Boolean.TRUE) == null; }
+    public boolean remove(Object element) { return map.remove(element) != null; }
+    public void clear() { map.clear(); }
+    public Iterator<E> iterator() { return map.keySet().iterator(); }
+}
+
+// Collections that threads share. As in Java, a program has to use them as a lock itself
+// while it iterates over them.
+class $LockedCollection<E> implements Collection<E> {
+    final Collection<E> $source;
+    $LockedCollection(Collection<E> source) { $source = Objects.requireNonNull(source); }
+    public synchronized int size() { return $source.size(); }
+    public synchronized boolean isEmpty() { return $source.isEmpty(); }
+    public synchronized boolean contains(Object element) { return $source.contains(element); }
+    public synchronized boolean add(E element) { return $source.add(element); }
+    public synchronized boolean remove(Object element) { return $source.remove(element); }
+    public synchronized boolean containsAll(Collection<?> other) { return $source.containsAll(other); }
+    public synchronized boolean addAll(Collection<? extends E> other) { return $source.addAll(other); }
+    public synchronized boolean removeAll(Collection<?> other) { return $source.removeAll(other); }
+    public synchronized boolean retainAll(Collection<?> other) { return $source.retainAll(other); }
+    public synchronized boolean removeIf(Predicate<? super E> condition) { return $source.removeIf(condition); }
+    public synchronized void forEach(Consumer<? super E> action) { $source.forEach(action); }
+    public synchronized void clear() { $source.clear(); }
+    public synchronized Object[] toArray() { return $source.toArray(); }
+    public synchronized <T> T[] toArray(T[] array) { return $source.toArray(array); }
+    public Iterator<E> iterator() { return $source.iterator(); }
+    public synchronized String toString() { return $source.toString(); }
+}
+class $LockedSet<E> extends $LockedCollection<E> implements Set<E> {
+    $LockedSet(Set<E> source) { super(source); }
+    public synchronized boolean equals(Object other) { return this == other || $source.equals(other); }
+    public synchronized int hashCode() { return $source.hashCode(); }
+}
+class $LockedList<E> extends $LockedCollection<E> implements List<E> {
+    private final List<E> source;
+    $LockedList(List<E> source) {
+        super(source);
+        this.source = source;
+    }
+    public synchronized E get(int index) { return source.get(index); }
+    public synchronized E set(int index, E element) { return source.set(index, element); }
+    public synchronized void add(int index, E element) { source.add(index, element); }
+    public synchronized E remove(int index) { return source.remove(index); }
+    public synchronized boolean addAll(int index, Collection<? extends E> other) { return source.addAll(index, other); }
+    public synchronized int indexOf(Object element) { return source.indexOf(element); }
+    public synchronized int lastIndexOf(Object element) { return source.lastIndexOf(element); }
+    public ListIterator<E> listIterator() { return source.listIterator(); }
+    public ListIterator<E> listIterator(int index) { return source.listIterator(index); }
+    public synchronized List<E> subList(int start, int end) { return new $LockedList<E>(source.subList(start, end)); }
+    public synchronized void sort(Comparator<? super E> order) { source.sort(order); }
+    public synchronized void replaceAll(UnaryOperator<E> change) { source.replaceAll(change); }
+    public synchronized boolean equals(Object other) { return this == other || source.equals(other); }
+    public synchronized int hashCode() { return source.hashCode(); }
+}
+class $LockedMap<K, V> implements Map<K, V> {
+    private final Map<K, V> source;
+    $LockedMap(Map<K, V> source) { this.source = Objects.requireNonNull(source); }
+    public synchronized int size() { return source.size(); }
+    public synchronized boolean isEmpty() { return source.isEmpty(); }
+    public synchronized boolean containsKey(Object key) { return source.containsKey(key); }
+    public synchronized boolean containsValue(Object value) { return source.containsValue(value); }
+    public synchronized V get(Object key) { return source.get(key); }
+    public synchronized V put(K key, V value) { return source.put(key, value); }
+    public synchronized V remove(Object key) { return source.remove(key); }
+    public synchronized void putAll(Map<? extends K, ? extends V> other) { source.putAll(other); }
+    public synchronized void clear() { source.clear(); }
+    public Set<K> keySet() { return source.keySet(); }
+    public Collection<V> values() { return source.values(); }
+    public Set<Map.Entry<K, V>> entrySet() { return source.entrySet(); }
+    public synchronized V getOrDefault(Object key, V other) { return source.getOrDefault(key, other); }
+    public synchronized void forEach(BiConsumer<? super K, ? super V> action) { source.forEach(action); }
+    public synchronized void replaceAll(BiFunction<? super K, ? super V, ? extends V> change) { source.replaceAll(change); }
+    public synchronized V putIfAbsent(K key, V value) { return source.putIfAbsent(key, value); }
+    public synchronized boolean remove(Object key, Object value) { return source.remove(key, value); }
+    public synchronized boolean replace(K key, V previous, V value) { return source.replace(key, previous, value); }
+    public synchronized V replace(K key, V value) { return source.replace(key, value); }
+    public synchronized V computeIfAbsent(K key, Function<? super K, ? extends V> create) { return source.computeIfAbsent(key, create); }
+    public synchronized V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> change) { return source.computeIfPresent(key, change); }
+    public synchronized V compute(K key, BiFunction<? super K, ? super V, ? extends V> change) { return source.compute(key, change); }
+    public synchronized V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> join) { return source.merge(key, value, join); }
+    public synchronized boolean equals(Object other) { return this == other || source.equals(other); }
+    public synchronized int hashCode() { return source.hashCode(); }
+    public synchronized String toString() { return source.toString(); }
+}
+
 class $FixedIterator<E> implements Iterator<E> {
     private final Iterator<? extends E> iterator;
     $FixedIterator(Iterator<? extends E> iterator) { this.iterator = iterator; }
@@ -2301,6 +2391,14 @@ class Collections {
     }
     static <T> Collection<T> unmodifiableCollection(Collection<? extends T> source) { return new $FixedCollection<T>(source); }
     static <T> List<T> unmodifiableList(List<? extends T> source) { return new $FixedListView<T>(source); }
+    static <T> Set<T> newSetFromMap(Map<T, Boolean> map) {
+        if (!map.isEmpty()) throw new IllegalArgumentException("Map is non-empty");
+        return new $MapSet<T>(map);
+    }
+    static <T> Collection<T> synchronizedCollection(Collection<T> source) { return new $LockedCollection<T>(source); }
+    static <T> List<T> synchronizedList(List<T> source) { return new $LockedList<T>(source); }
+    static <T> Set<T> synchronizedSet(Set<T> source) { return new $LockedSet<T>(source); }
+    static <K, V> Map<K, V> synchronizedMap(Map<K, V> source) { return new $LockedMap<K, V>(source); }
     static <T> Set<T> unmodifiableSet(Set<? extends T> source) { return new $FixedSet<T>(source); }
     static <K, V> Map<K, V> unmodifiableMap(Map<? extends K, ? extends V> source) { return new $FixedMapView<K, V>(source); }
 }

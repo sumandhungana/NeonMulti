@@ -52,6 +52,11 @@ To install and use it, see [getting-started.md](getting-started.md).
   `notifyAll`. They take turns, so they do not make a calculation
   faster; see [ADR 18](adr/0018-threads.md).
 - `import static`, and type variables in `throws`.
+- From `java.util.concurrent`: executors, also for later and repeated tasks, `Future`,
+  `CompletableFuture`, `ForkJoinPool` with `RecursiveTask`; atomic variables; `ReentrantLock`
+  with conditions and `ReentrantReadWriteLock`; `CountDownLatch`, `CyclicBarrier` and
+  `Semaphore`; `ConcurrentHashMap`, blocking queues, `ConcurrentLinkedQueue` and
+  `CopyOnWriteArrayList`. Also `ThreadLocal` and `Collections.synchronizedList` and the like.
 - `Name.class` and `getClass`, for comparisons and names.
 - `System.arraycopy`, `clone` of arrays, `String.join` and `StringJoiner`.
 - Lambda expressions, method references and anonymous classes, which can use the variables
@@ -121,8 +126,7 @@ The program also ends with a message if all threads wait for each other.
   few rare escapes as not supported when the program runs. A group that matches nothing
   within a repetition, as in `(\b)*`, can be reported differently than in Java.
 - `Character.isLetter` counts a few more characters outside of ASCII than Java does.
-- Views such as `subMap` and `headSet`, `mapMulti`, and the concurrent collections are
-  missing.
+- Views such as `subMap` and `headSet`, and `mapMulti` are missing.
 - `parallel` streams run like others. A collection that changes while a stream reads it is
   noticed at the next element, which can be earlier than in Java.
 - Streams have the type of an abstract class instead of an interface, and
@@ -155,7 +159,9 @@ The program also ends with a message if all threads wait for each other.
   which Java permits.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
 - Endless recursion crashes instead of throwing `StackOverflowError`.
-- `java.util.concurrent` is missing.
+- Of `java.util.concurrent`, `Phaser`, `Exchanger`, `StampedLock`, `ConcurrentSkipListMap`,
+  `LinkedBlockingDeque`, `Flow` and the more unusual methods are missing. A thread that waits
+  for a `ReentrantReadWriteLock` to write can wait for as long as others keep reading.
 - Of `Class`, there are only the methods for names and kinds, and `getClass` does not work for
   arrays.
 - A thread only lets others run in loops, and when it waits. Programs should not rely on

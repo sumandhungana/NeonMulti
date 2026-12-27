@@ -74,6 +74,18 @@ pub fn reserved() -> usize {
     collector().heap.reserved()
 }
 
+/// How many of these bytes objects take, including those that can be freed.
+#[must_use]
+pub fn used() -> usize {
+    collector().heap.used()
+}
+
+/// How many bytes there can be for managed objects.
+#[must_use]
+pub fn maximum() -> usize {
+    collector().heap.maximum()
+}
+
 impl Collector {
     /// Asks the heap for memory, collecting garbage if that is due or there is none.
     fn with_room<T>(

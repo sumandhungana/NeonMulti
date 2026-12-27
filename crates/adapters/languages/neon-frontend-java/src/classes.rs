@@ -539,6 +539,9 @@ impl<'a> Classes<'a> {
             ast::ClassForm::Anonymous { .. } => Some(OBJECT_CLASS),
         };
         if let (Some(name), true) = (&source.superclass, source.is_anonymous()) {
+            if name.arguments.as_ref().is_some_and(Vec::is_empty) {
+                return name.position.unsupported("anonymous classes with `<>`");
+            }
             let class = find(name)?;
             if self.list[class.0].source.is_interface {
                 let variables = self.visible_variables(index, false, &[]);
@@ -1591,6 +1594,18 @@ impl<'a> Classes<'a> {
             | "Collector.Characteristics"
             | "Collectors" => "java.util.stream.",
             "AutoCloseable" => "java.lang.",
+            name if name.starts_with("Atomic") || name == "LongAdder" => {
+                "java.util.concurrent.atomic."
+            }
+            "Lock"
+            | "Condition"
+            | "ReadWriteLock"
+            | "ReentrantLock"
+            | "ReentrantReadWriteLock"
+            | "ReentrantReadWriteLock.ReadLock"
+            | "ReentrantReadWriteLock.WriteLock" => "java.util.concurrent.locks.",
+            "Callable" => "java.util.concurrent.",
+            _ if Some(class) >= self.in_library("Executor") => "java.util.concurrent.",
             _ if Some(class) >= self.in_library("Iterator") => "java.util.",
             _ => "java.lang.",
         };
@@ -1935,7 +1950,14 @@ impl<'a> Classes<'a> {
     fn find_in_package(&self, path: &[String]) -> Option<(ClassIndex, usize)> {
         let names: Vec<&str> = path.iter().map(String::as_str).collect();
         let count = match names[..] {
-            ["java", "util", "function" | "regex" | "stream", _, ..] => 3,
+            ["java", "util", "concurrent", "atomic" | "locks", _, ..] => 4,
+            [
+                "java",
+                "util",
+                "function" | "regex" | "stream" | "concurrent",
+                _,
+                ..,
+            ] => 3,
             ["java", "lang" | "util" | "io", _, ..] => 2,
             _ => return None,
         };

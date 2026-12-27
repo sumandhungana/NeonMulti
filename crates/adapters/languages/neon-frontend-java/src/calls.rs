@@ -439,7 +439,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let formal = chosen.formal(index);
             let (ty, value) = match &source.kind {
                 ExpressionKind::Lambda(_) | ExpressionKind::MethodReference(_) => {
-                    let Some(mut function) = self.function_type(formal) else {
+                    // For a type variable, the type that is expected of the call decides.
+                    let target = match (&formal, &chosen.inferred) {
+                        (JavaType::Variable(_), Some(inferred)) => inferred.known(formal),
+                        _ => formal,
+                    };
+                    let Some(mut function) = self.function_type(target) else {
                         return source.position.semantic("a function cannot be passed here");
                     };
                     let formals = function.parameters.clone();
@@ -476,7 +481,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     }
                     let (result, value) = self.function_object(source, &function)?;
                     if let (Some(formal), Some(result)) = (open_result, result) {
-                        chosen.learn(formal, result, Relation::Above);
+                        chosen.learn(formal, result.settled(), Relation::Above);
                     }
                     (None, value)
                 }
@@ -609,10 +614,27 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 break;
             }
         }
+        // A function that returns something is more specific than one that does not.
+        let returns_more = |from: JavaType, to: JavaType| {
+            let returns = |ty| {
+                let function = self.function_type(ty);
+                function.map(|function| !matches!(function.result, Returned::Nothing))
+            };
+            (returns(from), returns(to)) == (Some(true), Some(false))
+        };
         // The most specific method could pass its arguments on to all others.
         let is_specific = |parameters: &[JavaType]| {
             let mut others = applicable.iter();
-            others.all(|(_, _, other, ..)| widens(parameters, other))
+            others.all(|(_, _, other, ..)| {
+                let mut pairs = parameters.iter().zip(other).enumerate();
+                // There can be one more parameter than arguments.
+                let is_function = |index| matches!(arguments.sources.get(index), Some(Some(_)));
+                widens(parameters, other)
+                    || parameters.len() == other.len()
+                        && pairs.all(|(index, (&from, &to))| {
+                            from.widens_to(to) || is_function(index) && returns_more(from, to)
+                        })
+            })
         };
         // Where types are inferred, methods can come out the same. Then a type variable alone
         // is less specific than any other declared type, such as `T...`.

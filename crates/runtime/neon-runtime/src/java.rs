@@ -391,6 +391,23 @@ pub extern "C" fn neon_java_letter(character: i32) -> i32 {
     })
 }
 
+/// Implements `neon_abi::runtime::JAVA_PROCESSORS`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_processors() -> i32 {
+    i32::try_from(neon_platform::processors()).unwrap_or(i32::MAX)
+}
+
+/// Implements `neon_abi::runtime::JAVA_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_memory(kind: i32) -> i64 {
+    let bytes = match kind {
+        0 => neon_gc::reserved(),
+        1 => neon_gc::used(),
+        _ => neon_gc::maximum(),
+    };
+    i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
 /// Applies a function to text, leaving halves of characters as they are.
 fn map_text(units: &[u16], map: fn(&str) -> String) -> Reference {
     let mut result = Vec::new();

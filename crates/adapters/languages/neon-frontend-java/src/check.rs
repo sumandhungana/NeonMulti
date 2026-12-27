@@ -40,7 +40,8 @@ const LIBRARY: &str = concat!(
     include_str!("../library/thread.java"),
     include_str!("../library/util.java"),
     include_str!("../library/text.java"),
-    include_str!("../library/stream.java")
+    include_str!("../library/stream.java"),
+    include_str!("../library/concurrent.java")
 );
 
 /// Shown as the source file of library code.
