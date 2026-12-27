@@ -1,0 +1,177 @@
+// Threads. The runtime decides whose turn it is. What belongs to a thread in Java and is not
+// known to the runtime are the calls for stack traces. Each method here that gives up the
+// turn puts them back afterwards.
+
+class Thread implements Runnable {
+    static final int MIN_PRIORITY = 1, NORM_PRIORITY = 5, MAX_PRIORITY = 10;
+
+    enum State { NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, TERMINATED }
+    interface UncaughtExceptionHandler { void uncaughtException(Thread thread, Throwable exception); }
+
+    // The object for the first thread, once a program asks for it.
+    private static Thread $first;
+    private static int $named;
+    private static long $created;
+    private static UncaughtExceptionHandler $handlerForAll;
+
+    private final Runnable $action;
+    private final long $identifier;
+    private String $name;
+    // The number of the thread in the runtime, or 0 before it starts.
+    private int $number;
+    private int $priority = NORM_PRIORITY;
+    private boolean $isDaemon;
+    private UncaughtExceptionHandler $handler;
+
+    public Thread() { this(null, "Thread-" + $named++); }
+    public Thread(Runnable action) { this(action, "Thread-" + $named++); }
+    public Thread(String name) { this(null, name); }
+    public Thread(Runnable action, String name) {
+        $action = action;
+        $name = Objects.requireNonNull(name, "'name' cannot be null");
+        $identifier = ++$created;
+        // New threads are like the one that creates them.
+        if ($first != null || thread_current() != null) {
+            Thread creator = currentThread();
+            $isDaemon = creator.$isDaemon;
+            $priority = creator.$priority;
+        }
+    }
+    // The first thread.
+    private Thread(int number) {
+        $action = null;
+        $name = "main";
+        $identifier = 1;
+        $number = number;
+    }
+
+    private static native int thread_start(Thread thread, int isDaemon);
+    private static native Thread thread_current();
+    private static native void thread_pause();
+    private static native int thread_sleep(long nanoseconds);
+    private static native int thread_join(int number, long nanoseconds);
+    private static native void thread_interrupt(int number);
+    private static native int thread_interrupted(int number, int isForgotten);
+    private static native int thread_state(int number);
+    private static native void thread_finish();
+
+    // What a new thread does. The compiler gives it to the runtime.
+    static void $main() {
+        // Each call takes at least 16 bytes of the native stack.
+        $Trace.frames = new long[1 << 17];
+        $Trace.depth = 0;
+        Thread thread = currentThread();
+        try {
+            thread.run();
+        } catch (Throwable e) {
+            thread.$fail(e);
+        }
+    }
+    // Lets other threads run. The compiler adds calls of this to loops.
+    static void $pause() {
+        long[] frames = $Trace.frames;
+        int depth = $Trace.depth;
+        thread_pause();
+        $Trace.frames = frames;
+        $Trace.depth = depth;
+    }
+    // What the first thread does at its end, perhaps because of an exception.
+    static void $finish(Throwable exception) {
+        if (exception != null) currentThread().$fail(exception);
+        thread_finish();
+        if (exception != null) System.exit(1);
+    }
+    private void $fail(Throwable exception) {
+        UncaughtExceptionHandler handler = $handler != null ? $handler : $handlerForAll;
+        if (handler == null) {
+            $Trace.print_error("Exception in thread \"" + $name + "\" " + $Trace.text(exception) + $Trace.line_separator());
+            return;
+        }
+        try {
+            handler.uncaughtException(this, exception);
+        } catch (Throwable e) {
+            // Java ignores this as well.
+        }
+    }
+
+    public void run() { if ($action != null) $action.run(); }
+    public void start() {
+        if ($number != 0) throw new IllegalThreadStateException();
+        $number = thread_start(this, $isDaemon ? 1 : 0);
+        if ($number == 0) throw new OutOfMemoryError("unable to create native thread: possibly out of memory or process/resource limits reached");
+    }
+
+    static Thread currentThread() {
+        Thread thread = thread_current();
+        if (thread != null) return thread;
+        if ($first == null) $first = new Thread(1);
+        return $first;
+    }
+    static void yield() { $pause(); }
+    static void onSpinWait() { $pause(); }
+
+    static void sleep(long milliseconds) throws InterruptedException { sleep(milliseconds, 0); }
+    static void sleep(long milliseconds, int nanoseconds) throws InterruptedException {
+        if (milliseconds < 0) throw new IllegalArgumentException("timeout value is negative");
+        if (nanoseconds < 0 || nanoseconds > 999999) throw new IllegalArgumentException("nanosecond timeout value out of range");
+        long[] frames = $Trace.frames;
+        int depth = $Trace.depth;
+        int isInterrupted = thread_sleep($nanoseconds(milliseconds) + nanoseconds);
+        $Trace.frames = frames;
+        $Trace.depth = depth;
+        if (isInterrupted != 0) throw new InterruptedException("sleep interrupted");
+    }
+    private static long $nanoseconds(long milliseconds) { return Math.min(milliseconds, Long.MAX_VALUE / 2000000) * 1000000; }
+
+    public final void join() throws InterruptedException { join(0); }
+    public final void join(long milliseconds) throws InterruptedException {
+        if (milliseconds < 0) throw new IllegalArgumentException("timeout value is negative");
+        if ($number == 0) return;
+        long[] frames = $Trace.frames;
+        int depth = $Trace.depth;
+        int isInterrupted = thread_join($number, milliseconds == 0 ? -1 : $nanoseconds(milliseconds));
+        $Trace.frames = frames;
+        $Trace.depth = depth;
+        if (isInterrupted != 0) throw new InterruptedException();
+    }
+
+    public void interrupt() { thread_interrupt($number); }
+    public boolean isInterrupted() { return thread_interrupted($number, 0) != 0; }
+    static boolean interrupted() { return thread_interrupted(currentThread().$number, 1) != 0; }
+
+    public final boolean isAlive() { return $number != 0 && thread_state($number) != 0; }
+    public State getState() {
+        if ($number == 0) return State.NEW;
+        switch (thread_state($number)) {
+            case 0: return State.TERMINATED;
+            case 1: return State.RUNNABLE;
+            case 2: return State.WAITING;
+            default: return State.TIMED_WAITING;
+        }
+    }
+    public final String getName() { return $name; }
+    public final void setName(String name) { $name = Objects.requireNonNull(name, "name cannot be null"); }
+    public long getId() { return $identifier; }
+    public final int getPriority() { return $priority; }
+    // Turns do not depend on it, which Java permits.
+    public final void setPriority(int priority) {
+        if (priority < MIN_PRIORITY || priority > MAX_PRIORITY) throw new IllegalArgumentException();
+        $priority = priority;
+    }
+    public final boolean isDaemon() { return $isDaemon; }
+    public final void setDaemon(boolean isDaemon) {
+        if (isAlive()) throw new IllegalThreadStateException();
+        $isDaemon = isDaemon;
+    }
+    public UncaughtExceptionHandler getUncaughtExceptionHandler() { return $handler; }
+    public void setUncaughtExceptionHandler(UncaughtExceptionHandler handler) { $handler = handler; }
+    static UncaughtExceptionHandler getDefaultUncaughtExceptionHandler() { return $handlerForAll; }
+    static void setDefaultUncaughtExceptionHandler(UncaughtExceptionHandler handler) { $handlerForAll = handler; }
+    public String toString() { return "Thread[#" + $identifier + "," + $name + "," + $priority + ",main]"; }
+}
+
+class IllegalThreadStateException extends IllegalArgumentException {
+    public IllegalThreadStateException() { }
+    public IllegalThreadStateException(String message) { super(message); }
+}
+

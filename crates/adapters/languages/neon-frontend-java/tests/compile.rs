@@ -856,7 +856,7 @@ fn compiles_calls_to_a_choice_only_where_there_is_one() {
 #[test]
 fn reports_unsupported_features_instead_of_guessing() {
     for (statements, about) in [
-        ("Thread s = null;", "the class `Thread`"),
+        ("Process s = null;", "the class `Process`"),
         ("b = \"\" instanceof T(int x);", "record patterns"),
         (
             "int[] a = {}; System.out.println(a);",
@@ -868,7 +868,7 @@ fn reports_unsupported_features_instead_of_guessing() {
         ),
         ("\"a\".codePoints();", "the method `String.codePoints`"),
         ("i = $String.units(\"\");", "the method `$String.units`"),
-        ("new Thread();", "the class `Thread`"),
+        ("new Process();", "the class `Process`"),
         (
             "java.util.concurrent.Future<String> s = null;",
             "the class `java.util.concurrent.Future`",
@@ -906,7 +906,7 @@ fn reports_unsupported_features_instead_of_guessing() {
     }
     for (source, about) in [
         ("class T extends U {}", "the class `U`"),
-        ("class T { static Thread x; }", "the class `Thread`"),
+        ("class T { static Process x; }", "the class `Process`"),
         (
             "class T { void f() throws java.sql.SQLException {} }",
             "the class `java.sql.SQLException`",
@@ -924,8 +924,8 @@ fn reports_unsupported_features_instead_of_guessing() {
             "name the enum of a constant",
         ),
         (
-            "class T { static void f(Thread s) {} }",
-            "the class `Thread`",
+            "class T { static void f(Process s) {} }",
+            "the class `Process`",
         ),
         (
             "class T { boolean f(Object o) { return o == 1; } }",
@@ -1845,6 +1845,61 @@ fn rejects_invalid_inner_classes() {
         ),
     ] {
         assert_rejected(compile_file(source), kind, about);
+    }
+}
+
+#[test]
+fn accepts_threads() {
+    assert_accepted(&[
+        "class T { void f() throws InterruptedException { Thread t = new Thread(() -> System.out.println(\"x\")); t.start(); t.join(100); Thread.sleep(1); } }",
+        "class T extends Thread { T() { super(\"n\"); } public void run() { super.run(); } static void f() { new T().start(); Thread.yield(); } }",
+        "class T implements Runnable { public void run() { } void f() { new Thread(this, \"n\").start(); Thread.State s = new Thread(this).getState(); } }",
+    ]);
+    // Loops only let other threads run if there can be any.
+    let pauses = |source| {
+        let text = compile_file(source).unwrap().to_string();
+        (
+            text.contains("neon_pause_requested"),
+            text.contains("@\"<thread>\""),
+        )
+    };
+    let source =
+        "class T { static void f() { while (true) { } } static void g(Thread t) { t.isAlive(); } }";
+    assert_eq!(pauses(source), (false, false));
+    let source =
+        "class T { static void f() { while (true) { } } static void g(Thread t) { t.start(); } }";
+    assert_eq!(pauses(source), (true, true));
+}
+
+#[test]
+fn rejects_invalid_uses_of_threads() {
+    for (source, about) in [
+        (
+            "class T { void f() { Thread.sleep(1); } }",
+            "the exception `InterruptedException` must be caught",
+        ),
+        (
+            "class T { void f() { new Thread(() -> { Thread.sleep(1); }); } }",
+            "the exception `InterruptedException` must be caught",
+        ),
+        (
+            "class T { void f(Thread t) { t.join(); } }",
+            "the exception `InterruptedException` must be caught",
+        ),
+        (
+            "class T extends Thread { public int run() { return 1; } }",
+            "the result types do not match",
+        ),
+        (
+            "class T extends Thread { void run() { } }",
+            "that one is public",
+        ),
+        (
+            "class T { void f() { int n = 0; new Thread(() -> n++); } }",
+            "cannot assign the final variable `n`",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
     }
 }
 

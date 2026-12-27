@@ -77,3 +77,7 @@ pub const fn size_class(size: u64) -> Option<(usize, u64)> {
     }
     None
 }
+
+/// The symbol of an `int32_t` that is not zero if another thread wants to have its turn.
+/// Compiled code reads it instead of calling `runtime::PAUSE_REQUESTED`.
+pub const PAUSE_FLAG: &str = "neon_pause_flag";

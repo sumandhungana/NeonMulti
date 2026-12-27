@@ -1,0 +1,42 @@
+//! Threads that take turns, as decided in ADR 18.
+//!
+//! Every thread is one of the operating system, but only the one whose turn it is runs compiled
+//! code or touches managed objects. It gives up its turn when it waits, and in [`pause`], which
+//! compiled code calls from its loops once [`neon_pause_flag`] is set. The references that
+//! a thread needs are kept for the garbage collector meanwhile.
+//!
+//! What belongs to a thread in one language, such as the calls for a stack trace, is up to the
+//! code that calls the functions here.
+
+#![allow(
+    unsafe_code,
+    reason = "shares a variable with compiled code and calls it"
+)]
+
+mod turns;
+
+use std::ptr::NonNull;
+use std::sync::atomic::AtomicI32;
+
+pub use turns::{
+    State, ThreadId, current, decide_turns, finish, interrupt, is_interrupted, join, outside,
+    pause, sleep, start, state,
+};
+
+/// Whether another thread wants to have its turn. Compiled code reads this in its loops, and
+/// accesses it by this name.
+#[allow(non_upper_case_globals, reason = "the name is part of the ABI")]
+#[unsafe(no_mangle)]
+pub static neon_pause_flag: AtomicI32 = AtomicI32::new(0);
+
+/// A managed object that represents a thread.
+pub type Object = NonNull<u8>;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_match_the_abi() {
+        assert_eq!(stringify!(neon_pause_flag), neon_abi::layout::PAUSE_FLAG);
+        let _ = &super::neon_pause_flag;
+    }
+}

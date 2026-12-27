@@ -16,6 +16,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 neon-gc.workspace = true
 neon-platform.workspace = true
+neon-scheduler.workspace = true
 
 [dev-dependencies]
 neon-abi.workspace = true

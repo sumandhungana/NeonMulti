@@ -86,13 +86,21 @@ pub fn lower(program: &Program) -> Result<Module, LowerError> {
         effects: Effects::of(program),
         exception: None,
     };
-    for function in &program.functions {
+    for (index, function) in program.functions.iter().enumerate() {
         let parameters: Vec<Type> = function.locals[..function.parameter_count]
             .iter()
             .map(|local| shared.ty(local.ty))
             .collect();
         let signature = Signature::new(parameters, function.result.map(|ty| shared.ty(ty)));
-        let function = neon_nir::Function::new(&*function.name, signature);
+        // The code generator finds it by this name.
+        let threads = program.threads;
+        let is_entry = threads.is_some_and(|threads| threads.entry == FunctionIndex(index));
+        let name = if is_entry {
+            runtime::THREAD_ENTRY
+        } else {
+            &*function.name
+        };
+        let function = neon_nir::Function::new(name, signature);
         let function = shared.module.add_function(function);
         shared.functions.push(function);
     }
@@ -742,7 +750,7 @@ impl<'a, 's> FunctionLowering<'a, 's> {
 
         if self.block.is_some() {
             self.statements(&statement.update)?;
-            self.push_instruction(InstructionKind::Safepoint, None);
+            self.pause();
             match &statement.condition {
                 Some(condition) if statement.is_condition_last => {
                     let condition = self.value(condition)?;
@@ -754,6 +762,40 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         }
         self.enter(&targets.break_to);
         Ok(())
+    }
+
+    /// Lets another thread have its turn if one wants to.
+    fn pause(&mut self) {
+        self.push_instruction(InstructionKind::Safepoint, None);
+        let Some(threads) = self.shared.program.threads else {
+            return;
+        };
+        let signature = Signature::new([], Some(Type::I32));
+        let callee = self.shared.runtime(&runtime::PAUSE_REQUESTED, signature);
+        let arguments = Vec::new();
+        let is_requested = InstructionKind::RuntimeCall { callee, arguments };
+        let lhs = self.push(is_requested, Type::I32);
+        let rhs = self.constant(Constant::I32(0));
+        let predicate = IntPredicate::Ne;
+        let comparison = InstructionKind::ICmp {
+            predicate,
+            lhs,
+            rhs,
+        };
+        let condition = self.push(comparison, Type::Bool);
+        let pause = self.function.add_block("pause");
+        let next = self.function.add_block("next");
+        self.terminate(TerminatorKind::Branch {
+            condition,
+            then_target: JumpTarget::new(pause, []),
+            else_target: JumpTarget::new(next, []),
+        });
+        self.block = Some(pause);
+        let callee = self.shared.functions[threads.pause.0];
+        let arguments = Vec::new();
+        self.push_instruction(InstructionKind::Call { callee, arguments }, None);
+        self.terminate(TerminatorKind::Jump(JumpTarget::new(next, [])));
+        self.block = Some(next);
     }
 
     fn switch_statement(&mut self, statement: &'a Switch) -> Result<(), LowerError> {

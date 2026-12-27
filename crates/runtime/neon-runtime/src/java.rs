@@ -348,7 +348,7 @@ pub unsafe extern "C" fn neon_java_lower(text: Reference) -> Reference {
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_java_read_line() -> Reference {
     print_error("");
-    match neon_platform::read_line() {
+    match neon_scheduler::outside(neon_platform::read_line) {
         Ok(line) if !line.is_empty() => string(&String::from_utf8_lossy(&line)),
         _ => None,
     }

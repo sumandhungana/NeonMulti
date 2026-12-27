@@ -103,6 +103,7 @@ fn collector_tables(output: &mut String, module: &Module) {
         layout::ROOTS,
         layout::ROOT_CAPACITY
     );
+    line!(output, "@{} = external global i32", layout::PAUSE_FLAG);
     line!(
         output,
         "@{} = external global [{} x [2 x {REFERENCE}]]",
@@ -111,7 +112,7 @@ fn collector_tables(output: &mut String, module: &Module) {
     );
     line!(
         output,
-        "declare void @{}(ptr, i64, ptr, i64)",
+        "declare void @{}(ptr, i64, ptr, i64, ptr)",
         runtime::START.symbol
     );
     line!(
@@ -553,9 +554,15 @@ impl<'a> FunctionEmitter<'a> {
     fn prologue(&self) -> String {
         let mut code = String::new();
         if self.function.name == "main" && !self.module.heap_types().is_empty() {
+            let mut functions = self.module.functions().iter();
+            let is_entry = |function: &&Function| {
+                function.name == runtime::THREAD_ENTRY && function.kind() == FunctionKind::Defined
+            };
+            let entry = functions.find(is_entry);
+            let entry = entry.map_or_else(|| "null".to_owned(), symbol);
             line!(
                 code,
-                "  call void @{}(ptr @heap.types, i64 {}, ptr @heap.globals, i64 {})",
+                "  call void @{}(ptr @heap.types, i64 {}, ptr @heap.globals, i64 {}, ptr {entry})",
                 runtime::START.symbol,
                 self.module.heap_types().len(),
                 reference_globals(self.module).len()
@@ -953,6 +960,16 @@ impl<'a> FunctionEmitter<'a> {
         let Some(callee) = self.module.function(callee) else {
             return;
         };
+        if callee.name == runtime::PAUSE_REQUESTED.symbol {
+            // Loops do this each time, so it has to be fast. Another thread changes the
+            // variable, which LLVM must not overlook.
+            let flag = layout::PAUSE_FLAG;
+            line!(
+                self.code,
+                "  {name} = load atomic i32, ptr @{flag} monotonic, align 4"
+            );
+            return;
+        }
         let result = callee.signature().result.map_or("void", llvm_type);
         let arguments: Vec<String> = arguments.iter().map(|&value| self.typed(value)).collect();
         let assignment = if name.is_empty() {

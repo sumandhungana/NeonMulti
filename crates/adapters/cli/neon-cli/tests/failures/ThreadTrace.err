@@ -1,0 +1,12 @@
+Exception in thread "Thread-0" java.lang.IllegalStateException: in one
+	at ThreadTrace$Task.run(ThreadTrace.java:7)
+Caused by: java.lang.ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 1
+	at ThreadTrace.inner(ThreadTrace.java:3)
+	... 1 more
+Exception in thread "second" java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0
+	at ThreadTrace.inner(ThreadTrace.java:3)
+	at ThreadTrace.lambda$main$0(ThreadTrace.java:14)
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 2 out of bounds for length 2
+	at ThreadTrace.inner(ThreadTrace.java:3)
+	at ThreadTrace.main(ThreadTrace.java:22)
+still runs

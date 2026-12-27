@@ -94,10 +94,20 @@ state of a thread was either in a thread-local variable or passed to each functi
 
 | Step | Adds | Finished when |
 |---|---|---|
-| T1 | `Thread` with `start`, `join`, `sleep`, `interrupt` and daemons; taking turns; a collector for several threads | Existing programs pass when compiled as if they had threads, also with a collection and a change of turns at every safepoint |
+| T1 (done) | `Thread` with `start`, `join`, `sleep`, `interrupt` and daemons; taking turns; a collector for several threads | Existing programs pass when compiled as if they had threads, also with a collection and a change of turns at every safepoint |
 | T2 | `synchronized`, `wait` and `notify`, `volatile`, classes that several threads initialize | Programs with known results pass with many orders of turns |
 | T3 | From `java.util.concurrent`: executors, futures, atomic variables, locks, `ConcurrentHashMap` | The same |
 | T4 | Threads at the same time (B), after an ADR of its own | A calculation gets faster with more threads |
+
+### Notes on T1
+
+- The runtime copies the references of a thread elsewhere while others have their turn, so
+  all share one stack for them. Nothing in compiled code changed for that.
+- Loops read a variable that is set when another thread has waited for 5 milliseconds.
+- For tests, `NEON_TURNS=<number>` lets that number decide all changes of turns. Time then
+  passes in small steps as well, so that everything can be repeated.
+- All programs of the tests also run next to another thread, with a collection at each
+  allocation.
 
 ## Answers of the project owner
 

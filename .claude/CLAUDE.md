@@ -40,7 +40,8 @@ The first objective is to implement:
 6. Native macOS ARM64 executable generation. (works on Windows x64; untested on
    macOS)
 7. A working `neon build hello.nir` command. (done)
-8. Java, in the steps planned in `docs/java.md`. (J1 to J7c done)
+8. Java, in the steps planned in `docs/java.md`. (J1 to J7c done; threads follow
+   `docs/adr/0018-threads.md`, T1 done)
 
 Update this list when an item is finished.
 

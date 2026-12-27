@@ -29,6 +29,7 @@ neon-linker = { path = "crates/adapters/backend/neon-linker" }
 neon-memory = { path = "crates/runtime/neon-memory" }
 neon-nir = { path = "crates/core/neon-nir" }
 neon-platform = { path = "crates/runtime/neon-platform" }
+neon-scheduler = { path = "crates/runtime/neon-scheduler" }
 neon-runtime = { path = "crates/runtime/neon-runtime" }
 
 [workspace.lints.rust]
@@ -44,6 +45,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.neon-memory]
+opt-level = 3
+
+[profile.dev.package.neon-scheduler]
 opt-level = 3
 
 [profile.dev.package.neon-platform]

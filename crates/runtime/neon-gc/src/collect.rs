@@ -92,7 +92,7 @@ impl Collector {
 
     fn collect(&mut self) -> Result<(), Error> {
         self.heap.clear_marks();
-        for reference in roots::roots().chain(heap::globals()) {
+        for reference in roots::roots().into_iter().chain(heap::globals()) {
             // SAFETY: compiled code keeps nothing but references there, and all objects that
             // these lead to have been marked by earlier collections, so that they still exist.
             unsafe { mark(reference, &mut self.pending) };

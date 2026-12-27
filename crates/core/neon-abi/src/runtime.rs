@@ -224,10 +224,68 @@ pub const JAVA_EXIT: RuntimeFunction = procedure("neon_java_exit", &[I32]);
 /// Returns 1 if a Unicode character is a letter, plus 2 for upper case or 4 for lower case.
 pub const JAVA_LETTER: RuntimeFunction = java("neon_java_letter", &[I32], I32);
 
+/// The name of the function that threads call. It takes and returns nothing. Compiled code passes
+/// its address to [`START`] if it has one.
+pub const THREAD_ENTRY: &str = "<thread>";
+
+/// Returns whether another thread wants to have its turn (not 0). Then the current one should
+/// call [`THREAD_PAUSE`] soon.
+pub const PAUSE_REQUESTED: RuntimeFunction = java("neon_pause_requested", &[], I32);
+
+const fn waiting(
+    symbol: &'static str,
+    parameters: &'static [AbiType],
+    result: Option<AbiType>,
+) -> RuntimeFunction {
+    RuntimeFunction {
+        symbol,
+        parameters,
+        result,
+        // Other threads run in the meantime.
+        may_collect: true,
+    }
+}
+
+/// Lets other threads have their turn.
+pub const THREAD_PAUSE: RuntimeFunction = waiting("neon_thread_pause", &[], None);
+
+/// Starts a thread (the object that represents it, 1 if the program does not wait for it or
+/// else 0), which calls [`THREAD_ENTRY`]. Returns its number, or 0 if there cannot be more. The
+/// number of the first thread is 1.
+pub const THREAD_START: RuntimeFunction = java("neon_thread_start", &[Ref, I32], I32);
+
+/// Returns the object that represents the current thread, or null for the first one.
+pub const THREAD_CURRENT: RuntimeFunction = RuntimeFunction {
+    symbol: "neon_thread_current",
+    parameters: &[],
+    result: Some(Ref),
+    may_collect: false,
+};
+
+/// Waits for some nanoseconds. Returns 1 if the thread was interrupted, or else 0.
+pub const THREAD_SLEEP: RuntimeFunction = waiting("neon_thread_sleep", &[I64], Some(I32));
+
+/// Waits for the end of a thread (its number, the limit in nanoseconds or -1). Returns like
+/// [`THREAD_SLEEP`].
+pub const THREAD_JOIN: RuntimeFunction = waiting("neon_thread_join", &[I32, I64], Some(I32));
+
+/// Interrupts a thread, given its number.
+pub const THREAD_INTERRUPT: RuntimeFunction = procedure("neon_thread_interrupt", &[I32]);
+
+/// Returns 1 if a thread was interrupted, or else 0 (its number, 1 to forget it or else 0).
+pub const THREAD_INTERRUPTED: RuntimeFunction = java("neon_thread_interrupted", &[I32, I32], I32);
+
+/// Returns what a thread does, given its number: 0 if it ended, 1 if it runs or could, 2 if it
+/// waits, or 3 if it waits with a limit.
+pub const THREAD_STATE: RuntimeFunction = java("neon_thread_state", &[I32], I32);
+
+/// Waits at the end of the first thread until all others end that the program waits for.
+pub const THREAD_FINISH: RuntimeFunction = waiting("neon_thread_finish", &[], None);
+
 /// Prepares the garbage collector: types and their number, addresses of the global variables
-/// that hold references and their number. Compiled code with heap types calls this first. Like
+/// that hold references and their number, and the address of [`THREAD_ENTRY`] or null. Compiled code with heap types calls this first. Like
 /// the functions below, only code generators call it, so it is not part of [`ALL`].
-pub const START: RuntimeFunction = procedure("neon_start", &[Ptr, I64, Ptr, I64]);
+pub const START: RuntimeFunction = procedure("neon_start", &[Ptr, I64, Ptr, I64, Ptr]);
 
 /// Ends the program because the stack of references is full. Does not return.
 pub const OVERFLOW: RuntimeFunction = procedure("neon_overflow", &[]);
@@ -295,6 +353,16 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_NANOS,
     JAVA_EXIT,
     JAVA_LETTER,
+    PAUSE_REQUESTED,
+    THREAD_PAUSE,
+    THREAD_START,
+    THREAD_CURRENT,
+    THREAD_SLEEP,
+    THREAD_JOIN,
+    THREAD_INTERRUPT,
+    THREAD_INTERRUPTED,
+    THREAD_STATE,
+    THREAD_FINISH,
 ];
 
 /// Finds a runtime function by symbol name.

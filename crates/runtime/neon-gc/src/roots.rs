@@ -1,7 +1,9 @@
-//! The stack of references that compiled code keeps.
+//! The stack of references that compiled code keeps. All threads take turns in using it.
 
+use std::collections::BTreeMap;
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::layout::ROOT_CAPACITY;
 
@@ -21,14 +23,63 @@ pub static neon_roots: [Slot; ROOT_CAPACITY] =
 pub static neon_root_top: AtomicPtr<Slot> =
     AtomicPtr::new((&raw const neon_roots).cast_mut().cast());
 
-/// The references in use.
-pub(crate) fn roots() -> impl Iterator<Item = *mut u8> {
+/// The references of threads that do not run at the moment, by their numbers.
+static SUSPENDED: Mutex<BTreeMap<u32, Vec<usize>>> = Mutex::new(BTreeMap::new());
+
+fn suspended() -> MutexGuard<'static, BTreeMap<u32, Vec<usize>>> {
+    SUSPENDED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The references of the thread that runs.
+fn current() -> impl Iterator<Item = *mut u8> {
     let start = neon_roots.as_ptr().addr();
     let used = (neon_root_top.load(Ordering::Relaxed).addr() - start) / size_of::<Slot>();
     neon_roots
         .iter()
         .take(used)
         .map(|slot| slot.load(Ordering::Relaxed))
+}
+
+/// The references in use by all threads.
+pub(crate) fn roots() -> Vec<*mut u8> {
+    let mut roots: Vec<*mut u8> = current().collect();
+    for references in suspended().values() {
+        let references = references.iter();
+        roots.extend(
+            references.map(|&address| std::ptr::with_exposed_provenance_mut::<u8>(address)),
+        );
+    }
+    roots
+}
+
+/// Keeps the references of the current thread elsewhere, so that another one can use the stack.
+/// The thread must not run until [`resume`] is called for it.
+pub fn suspend(thread: u32) {
+    let references = current().map(|reference| reference.expose_provenance());
+    suspended().insert(thread, references.collect());
+    forget_roots();
+}
+
+/// Prepares a new thread, which keeps an object alive while it exists.
+pub fn suspend_new(thread: u32, object: NonNull<u8>) {
+    suspended().insert(thread, vec![object.as_ptr().expose_provenance()]);
+}
+
+/// Puts the references of a thread back to where they were. The stack must be empty.
+pub fn resume(thread: u32) {
+    let references = suspended().remove(&thread).unwrap_or_default();
+    for (slot, &address) in neon_roots.iter().zip(&references) {
+        let reference = std::ptr::with_exposed_provenance_mut(address);
+        slot.store(reference, Ordering::Relaxed);
+    }
+    let start = (&raw const neon_roots).cast_mut().cast::<Slot>();
+    neon_root_top.store(start.wrapping_add(references.len()), Ordering::Relaxed);
+}
+
+/// Removes all references of the current thread, at its end.
+pub fn forget_roots() {
+    let start = (&raw const neon_roots).cast_mut().cast();
+    neon_root_top.store(start, Ordering::Relaxed);
 }
 
 /// Keeps an object alive until it is dropped, for code of the runtime that creates several.

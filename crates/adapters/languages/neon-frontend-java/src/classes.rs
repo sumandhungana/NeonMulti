@@ -2060,6 +2060,7 @@ fn check_names(record: &ast::Record, constructor: &ast::Constructor) -> Result<(
 fn native(name: &str) -> Option<&'static RuntimeFunction> {
     runtime::find(&format!("neon_math_{name}"))
         .or_else(|| runtime::find(&format!("neon_java_{name}")))
+        .or_else(|| runtime::find(&format!("neon_{name}")).filter(|_| name.starts_with("thread_")))
 }
 
 /// Whether an expression consists only of what constant expressions may contain.

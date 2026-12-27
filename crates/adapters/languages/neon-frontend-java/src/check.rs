@@ -37,6 +37,7 @@ const LARGE_LENGTH: i32 = 1 << 20;
 /// The part of the Java library that NeonMulti provides.
 const LIBRARY: &str = concat!(
     include_str!("../library/lang.java"),
+    include_str!("../library/thread.java"),
     include_str!("../library/util.java"),
     include_str!("../library/text.java"),
     include_str!("../library/stream.java")
@@ -66,8 +67,12 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
 
 /// Compiles all functions that are requested, and describes the program.
 fn assemble(classes: &Classes<'_>, name: &str, path: &str) -> Result<hir::Program> {
-    let (functions, start_function, has_library_code) = compile_all(classes, path)?;
-    let mut functions = functions;
+    let Compiled {
+        mut functions,
+        start: start_function,
+        has_library_code,
+        threads,
+    } = compile_all(classes, path)?;
 
     let mut source_files = vec![path.to_owned()];
     if has_library_code {
@@ -91,17 +96,24 @@ fn assemble(classes: &Classes<'_>, name: &str, path: &str) -> Result<hir::Progra
         entry,
         exception_type: Some(classes.throwable().heap_type()),
         call_stack: Some(hir::CallStack { frames, depth }),
+        threads,
     })
 }
 
-/// Compiles everything that is requested. Also returns the function that starts the program,
-/// and whether there is code of the library.
-fn compile_all(
-    classes: &Classes<'_>,
-    path: &str,
-) -> Result<(Vec<hir::Function>, Option<hir::Function>, bool)> {
+struct Compiled {
+    functions: Vec<hir::Function>,
+    /// The function that starts the program.
+    start: Option<hir::Function>,
+    has_library_code: bool,
+    threads: Option<hir::Threads>,
+}
+
+/// Compiles everything that is requested.
+fn compile_all(classes: &Classes<'_>, path: &str) -> Result<Compiled> {
     let mut functions: Vec<Option<hir::Function>> = Vec::new();
+    let mut main = None;
     let mut start_function = None;
+    let mut threads = None;
     // The code of these depends on all other functions and classes.
     let mut last = Vec::new();
     let mut has_library_code = false;
@@ -118,9 +130,13 @@ fn compile_all(
                 Code::Lambda(_) => None,
                 Code::Method(_) | Code::Constructor(_) if classes.is_in_method(class) => None,
                 Code::Method(method) => {
+                    // Only programs that can start a thread have to share their time.
+                    if Some(class) == classes.in_library("Thread") && method.name == "start" {
+                        threads = Some(thread_functions(classes, class));
+                    }
                     let is_program = !info.is_library && info.outer.is_none();
-                    if is_program && method.is_main() && start_function.is_none() {
-                        start_function = Some(start(classes, class, FunctionIndex(index)));
+                    if is_program && method.is_main() && main.is_none() {
+                        main = Some((class, FunctionIndex(index)));
                     }
                     checker.method_name = &method.name;
                     Some(checker.method(method)?)
@@ -140,6 +156,9 @@ fn compile_all(
             };
             functions.push(function);
             continue;
+        }
+        if let (Some((class, main)), None) = (main, &start_function) {
+            start_function = Some(start(classes, class, main, threads.is_some()));
         }
         for &(index, class, code) in &last {
             let checker = MethodChecker::new(classes, class);
@@ -180,7 +199,25 @@ fn compile_all(
             );
         compiled.push(function);
     }
-    Ok((compiled, start_function, has_library_code))
+    Ok(Compiled {
+        functions: compiled,
+        start: start_function,
+        has_library_code,
+        threads,
+    })
+}
+
+/// The functions of the library that each program with threads needs.
+fn thread_functions(classes: &Classes<'_>, class: ClassIndex) -> hir::Threads {
+    let checker = MethodChecker::new(classes, class);
+    let function = |name| match checker.library_call("Thread", name, &[], Vec::new()).kind {
+        hir::ExpressionKind::Call(function, _) => function,
+        _ => unreachable!("methods with a body are functions"),
+    };
+    hir::Threads {
+        entry: function("$main"),
+        pause: function("$pause"),
+    }
 }
 
 /// The variables of the library that keep track of calls.
@@ -291,12 +328,24 @@ const MAXIMUM_CALLS: i64 = 1 << 18;
 
 /// The function that initializes the class with `main`, passes the program's arguments to
 /// it, and reports exceptions that nothing caught.
-fn start(classes: &Classes<'_>, class: ClassIndex, main: FunctionIndex) -> hir::Function {
+fn start(
+    classes: &Classes<'_>,
+    class: ClassIndex,
+    main: FunctionIndex,
+    has_threads: bool,
+) -> hir::Function {
     let mut checker = MethodChecker::new(classes, class);
     let throwable = classes.throwable();
     let exception = checker.new_local("exception", throwable, true);
     let value = expression(throwable.nir(), hir::ExpressionKind::Local(exception));
-    let report = checker.library_call("$Throw", "uncaught", &[throwable], vec![value]);
+    let finish = |value| checker.library_call("Thread", "$finish", &[throwable], vec![value]);
+    let (report, last) = if has_threads {
+        let nothing = constant(throwable.zero());
+        (finish(value), Some(finish(nothing)))
+    } else {
+        let report = checker.library_call("$Throw", "uncaught", &[throwable], vec![value]);
+        (report, None)
+    };
 
     let frames = JavaType::Array(LONG, 1);
     let length = Box::new(constant(Constant::I64(MAXIMUM_CALLS)));
@@ -335,7 +384,10 @@ fn start(classes: &Classes<'_>, class: ClassIndex, main: FunctionIndex) -> hir::
                 exception,
                 handler: vec![hir::Statement::Expression(report)],
             })),
-        ],
+        ]
+        .into_iter()
+        .chain(last.map(hir::Statement::Expression))
+        .collect(),
     }
 }
 

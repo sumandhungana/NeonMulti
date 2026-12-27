@@ -990,7 +990,16 @@ class PrintStream {
 
 class $Input {
     // The next line with the characters that end it, or null at the end of the input.
-    static native String read_line();
+    private static native String read_line();
+    static String next() {
+        // Other threads can run while this one waits.
+        long[] frames = $Trace.frames;
+        int depth = $Trace.depth;
+        String line = read_line();
+        $Trace.frames = frames;
+        $Trace.depth = depth;
+        return line;
+    }
 }
 
 // Only for `System.in`.
@@ -1001,7 +1010,7 @@ class InputStream implements Closeable {
         String rest = line.substring(position);
         line = "";
         position = 0;
-        return rest.isEmpty() ? $Input.read_line() : rest;
+        return rest.isEmpty() ? $Input.next() : rest;
     }
     public void close() { }
 }

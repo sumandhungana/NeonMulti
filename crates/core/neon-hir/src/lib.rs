@@ -42,6 +42,8 @@ pub struct Program {
     pub exception_type: Option<HeapTypeId>,
     /// Where to keep track of calls, if the program wants to know.
     pub call_stack: Option<CallStack>,
+    /// How the program uses threads, if it can start any.
+    pub threads: Option<Threads>,
 }
 
 /// Variables that describe the calls being executed, for functions that are
@@ -55,6 +57,16 @@ pub struct CallStack {
     pub frames: GlobalIndex,
     /// An `i32`, the number of elements in use.
     pub depth: GlobalIndex,
+}
+
+/// Functions for programs with threads. They take and return nothing, and must not end with an
+/// exception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Threads {
+    /// What each new thread runs.
+    pub entry: FunctionIndex,
+    /// Lets other threads have their turn. Loops call it when one wants to.
+    pub pause: FunctionIndex,
 }
 
 /// The position of a function in [`Program::functions`].

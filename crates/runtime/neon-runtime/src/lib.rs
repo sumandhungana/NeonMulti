@@ -14,6 +14,7 @@
 pub mod array;
 pub mod java;
 pub mod math;
+pub mod thread;
 
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
@@ -99,26 +100,35 @@ const CHECK: &str = "NEON_GC_CHECK";
 /// Collects garbage at every so many, even if there is enough memory.
 const INTERVAL: &str = "NEON_GC_INTERVAL";
 
+/// Lets this number decide when threads take turns, always in the same way.
+const TURNS: &str = "NEON_TURNS";
+
 /// Implements `neon_abi::runtime::START`.
 ///
 /// # Safety
 ///
 /// `types` must point to that many descriptions of heap types, and `globals` to that many
-/// addresses of variables with references. Neither may ever change.
+/// addresses of variables with references. Neither may ever change. `thread_entry` must be a
+/// function of compiled code.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neon_start(
     types: *const HeapType,
     type_count: i64,
     globals: *const *const AtomicPtr<u8>,
     global_count: i64,
+    thread_entry: Option<extern "C" fn()>,
 ) {
     let count = |count: i64| usize::try_from(count).unwrap_or(0);
+    thread::set_entry(thread_entry);
     // SAFETY: guaranteed by the caller. Compiled code calls this first.
     unsafe { neon_gc::start(types, count(type_count), globals, count(global_count)) };
     let number = |name| std::env::var(name).ok()?.parse::<u64>().ok();
     if let Some(megabytes) = number(MAXIMUM) {
         let bytes = megabytes.saturating_mul(1 << 20);
         neon_gc::set_maximum(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
+    if let Some(seed) = number(TURNS) {
+        neon_scheduler::decide_turns(seed);
     }
     if let Some(interval) = number(CHECK) {
         neon_gc::check::turn_on(interval);
@@ -224,8 +234,22 @@ mod tests {
         let _: [extern "C" fn(f64, f64) -> f64; 2] = [math::neon_math_atan2, java::neon_java_pow];
 
         let _: extern "C" fn(i64, i64, i64) -> Reference = array::neon_allocate_array;
-        let _: unsafe extern "C" fn(*const HeapType, i64, *const *const AtomicPtr<u8>, i64) =
-            neon_start;
+        let _: unsafe extern "C" fn(
+            *const HeapType,
+            i64,
+            *const *const AtomicPtr<u8>,
+            i64,
+            Option<extern "C" fn()>,
+        ) = neon_start;
+        let _: [extern "C" fn(); 2] = [thread::neon_thread_pause, thread::neon_thread_finish];
+        let _: unsafe extern "C" fn(Reference, i32) -> i32 = thread::neon_thread_start;
+        let _: extern "C" fn() -> Reference = thread::neon_thread_current;
+        let _: extern "C" fn(i64) -> i32 = thread::neon_thread_sleep;
+        let _: extern "C" fn(i32, i64) -> i32 = thread::neon_thread_join;
+        let _: extern "C" fn(i32) = thread::neon_thread_interrupt;
+        let _: extern "C" fn(i32, i32) -> i32 = thread::neon_thread_interrupted;
+        let _: extern "C" fn(i32) -> i32 = thread::neon_thread_state;
+        let _: extern "C" fn() -> i32 = thread::neon_pause_requested;
         let _: extern "C" fn() = neon_overflow;
         let _: [unsafe extern "C" fn(Reference); 3] = [
             java::neon_java_print_string,
@@ -321,6 +345,16 @@ mod tests {
                 ("neon_java_nanos", &[], Some(I64)),
                 ("neon_java_exit", &[I32], None),
                 ("neon_java_letter", &[I32], Some(I32)),
+                ("neon_pause_requested", &[], Some(I32)),
+                ("neon_thread_pause", &[], None),
+                ("neon_thread_start", &[Ref, I32], Some(I32)),
+                ("neon_thread_current", &[], Some(Ref)),
+                ("neon_thread_sleep", &[I64], Some(I32)),
+                ("neon_thread_join", &[I32, I64], Some(I32)),
+                ("neon_thread_interrupt", &[I32], None),
+                ("neon_thread_interrupted", &[I32, I32], Some(I32)),
+                ("neon_thread_state", &[I32], Some(I32)),
+                ("neon_thread_finish", &[], None),
             ]
         );
     }

@@ -355,7 +355,7 @@ fn tells_the_collector_where_references_are() {
     );
     assert_eq!(
         line("call void @neon_start").unwrap().trim(),
-        "call void @neon_start(ptr @heap.types, i64 3, ptr @heap.globals, i64 1)"
+        "call void @neon_start(ptr @heap.types, i64 3, ptr @heap.globals, i64 1, ptr null)"
     );
 }
 
@@ -422,4 +422,18 @@ fn functions_that_collect_without_an_exception_need_all() {
     assert!(is_kept(&format!(
         "{callee}%n = new_object $N\n%x = get_field %n, next\nset_global !failure, %x\nreturn\n}}\n"
     )));
+}
+
+#[test]
+fn passes_on_what_threads_run_and_checks_whose_turn_it_is() {
+    let source = "module m\ntype $N = object {}\n\
+                  runtime function @neon_pause_requested() -> i32\n\
+                  function @\"<thread>\"() -> void {\nentry:\nreturn\n}\n\
+                  function @main() -> i32 {\nentry:\n\
+                  %p = runtime_call @neon_pause_requested()\nreturn %p\n}\n";
+    let text = definitions(source);
+    let entry = "i64 0, ptr @\"neon.<thread>\")";
+    assert!(text.contains(entry), "{text}");
+    let check = "%v0 = load atomic i32, ptr @neon_pause_flag monotonic, align 4";
+    assert!(text.contains(check), "{text}");
 }

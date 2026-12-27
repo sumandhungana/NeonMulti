@@ -62,7 +62,7 @@ impl Objects {
         let mut reached = HashSet::new();
         let mut pending = Vec::new();
         for (kind, references) in [
-            ("the stack", roots::roots().collect::<Vec<_>>()),
+            ("the stack", roots::roots()),
             ("a global variable", heap::globals().collect()),
         ] {
             for reference in references {

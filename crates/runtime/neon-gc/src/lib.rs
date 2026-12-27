@@ -26,7 +26,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use collect::{neon_unused, reserved};
 pub use heap::start;
 pub use layout::{HeapType, HeapTypeKind};
-pub use roots::{Root, neon_root_top, neon_roots, protect};
+pub use roots::{
+    Root, forget_roots, neon_root_top, neon_roots, protect, resume, suspend, suspend_new,
+};
 
 /// Why an object cannot be created.
 #[derive(Debug, Clone, PartialEq, Eq)]

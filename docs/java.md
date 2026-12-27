@@ -47,6 +47,9 @@ To install and use it, see [getting-started.md](getting-started.md).
   `Collectors` except the concurrent ones. They only do
   what is needed, in the same order as in Java, and those of numbers create no objects for
   them.
+- Threads: `Thread` with `start`, `join`, `sleep`, `interrupt`, daemons, states and handlers for
+  exceptions that nothing catches. They take turns, so they do not make a calculation
+  faster; see [ADR 18](adr/0018-threads.md).
 - `import static`, and type variables in `throws`.
 - `System.arraycopy`, `clone` of arrays, `String.join` and `StringJoiner`.
 - Lambda expressions, method references and anonymous classes, which can use the variables
@@ -137,6 +140,11 @@ Everything else is reported as "not supported yet" with its position.
   which Java permits.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
 - Endless recursion crashes instead of throwing `StackOverflowError`.
+- `synchronized`, `volatile`, `wait`, `notify` and `java.util.concurrent` are missing. If two
+  threads use a class for the first time at once, the second one does not wait until it is
+  initialized.
+- A thread only lets others run in loops, and when it waits. Programs should not rely on
+  that, since it will change: they need everything that Java requires for shared data.
 - Final variables cannot be assigned in loops, so a few valid programs are rejected.
 - The existence of imported classes is not checked, except with `import static`.
 
@@ -159,7 +167,8 @@ Everything else is reported as "not supported yet" with its position.
 | J7b (done) | Inner classes without `static`, local classes, initializer blocks | J6c |
 | J7c (done) | Streams, `import static` | J6 |
 
-The garbage collector has its own steps in [ADR 17](adr/0017-garbage-collection.md).
+The garbage collector has its own steps in [ADR 17](adr/0017-garbage-collection.md), and
+threads have theirs in [ADR 18](adr/0018-threads.md).
 
 ## Testing
 

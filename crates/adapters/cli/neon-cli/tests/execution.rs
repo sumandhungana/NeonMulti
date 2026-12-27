@@ -123,6 +123,96 @@ fn programs_can_handle_that_there_is_no_memory() {
     }
 }
 
+/// Lets threads take turns in many different orders, all of which can be repeated.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn threads_can_run_in_any_order() {
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/Threads.java");
+    let expected = fs::read(program.with_extension("out")).expect("output exists");
+    let executable = Path::new(env!("CARGO_TARGET_TMPDIR")).join("Threads.exe");
+    let path = |path: &Path| path.to_str().expect("path is Unicode").to_owned();
+    let output = neon(&["build", &path(&program), "-o", &path(&executable)]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    thread::scope(|scope| {
+        for seed in 1..=40 {
+            let (executable, expected) = (&executable, &expected);
+            scope.spawn(move || {
+                let interval = if seed % 4 == 0 { "101" } else { "0" };
+                let output = run(Command::new(executable)
+                    .env("NEON_TURNS", seed.to_string())
+                    .env("NEON_GC_INTERVAL", interval));
+                assert_eq!(text(&output.stdout), text(expected), "seed {seed}");
+            });
+        }
+    });
+}
+
+/// Runs all programs next to another thread, which creates objects all the time. Turns can change
+/// in every loop, and every allocation collects garbage.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_do_the_same_next_to_another_thread() {
+    const OTHER: &str = r#"
+class $Name {
+    static int count;
+    public static void main(String[] args) throws Throwable {
+        Thread other = new Thread(() -> {
+            Object kept = null;
+            while (true) {
+                for (int i = 0; i < 10; i++) kept = new Object[] {kept, "text" + count++};
+                kept = null;
+                try { Thread.sleep(count / 10 % 60); } catch (InterruptedException e) { return; }
+            }
+        }, "other");
+        other.setDaemon(true);
+        other.start();
+        $Program.original(args);
+    }
+}
+"#;
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("threads");
+    fs::create_dir_all(&folder).expect("folder can be created");
+    let check = |program: &Path| {
+        let name = program.file_stem().expect("programs have names");
+        let name = name.to_str().expect("name is Unicode");
+        let source = fs::read_to_string(program).expect("program is readable");
+        let main = "static void main(";
+        assert_eq!(source.matches(main).count(), 1, "{name}");
+        // The first class with this method starts, which is the one at the end.
+        let source = source.replace(main, "static void original(");
+        let other = OTHER.replace("$Name", "NextTo").replace("$Program", name);
+        let copy = folder.join(format!("{name}.java"));
+        fs::write(&copy, source + &other).expect("copy can be written");
+        let is_large = name == "Maps" || name == "Objects";
+        let expected = fs::read(program.with_extension("out")).expect("output exists");
+        for (seed, interval) in [("1", "1"), ("2", "997")] {
+            let interval = if is_large { "997" } else { interval };
+            let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
+                .args(["run", copy.to_str().expect("path is Unicode")])
+                .env("NEON_TURNS", seed)
+                .env("NEON_GC_INTERVAL", interval)
+                .stdin(Stdio::null()));
+            let errors = text(&output.stderr);
+            assert!(output.status.success(), "{name}: {errors}");
+            assert_eq!(text(&output.stdout), text(&expected), "{name}");
+        }
+    };
+    let programs: Vec<PathBuf> = fs::read_dir(programs)
+        .expect("programs exist")
+        .map(|entry| entry.expect("entry is readable").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "java")
+        })
+        .collect();
+    thread::scope(|scope| {
+        for program in &programs {
+            scope.spawn(|| check(program));
+        }
+    });
+}
+
 /// Runs all programs with a setting of the garbage collector for each allocation.
 fn run_all_with(setting: &str) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -280,12 +370,12 @@ fn misused_enums_end_java_programs_like_exceptions() {
 }
 
 /// The `.err` file next to each program is what `java` printed to standard error for its
-/// compiled classes.
+/// compiled classes, without the lines for `Thread.run`, since neon leaves out the library.
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn stack_traces_are_those_of_java() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/failures");
-    for name in ["Trace", "Init", "LambdaTrace", "NestTrace"] {
+    for name in ["Trace", "Init", "LambdaTrace", "NestTrace", "ThreadTrace"] {
         let program = directory.join(format!("{name}.java"));
         let expected = fs::read(program.with_extension("err")).expect("output exists");
         let output = neon(&["run", program.to_str().expect("path is Unicode")]);
@@ -362,12 +452,12 @@ fn exit_codes_are_passed_on() {
 
 #[test]
 fn errors_name_the_file_and_position() {
-    let output = run_java("Broken", "\n  Thread field;");
+    let output = run_java("Broken", "\n  Process field;");
     assert_eq!(output.status.code(), Some(1));
     let errors = text(&output.stderr);
     assert!(errors.starts_with("error: "), "{errors}");
     assert!(
-        errors.ends_with("Broken.java:2:3: not supported yet: the class `Thread`\n"),
+        errors.ends_with("Broken.java:2:3: not supported yet: the class `Process`\n"),
         "{errors}"
     );
 }
