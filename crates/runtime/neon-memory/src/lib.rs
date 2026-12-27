@@ -16,6 +16,7 @@ mod large;
 
 use std::alloc::{Layout, alloc_zeroed};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use block::{BLOCK_SIZE, Block};
 use large::Large;
@@ -85,12 +86,51 @@ pub enum Unavailable {
     OutOfMemory,
 }
 
+/// Unused memory for objects of one size, filled with zeros. Compiled code creates objects there
+/// without calling the runtime; `neon_abi::layout::UNUSED` describes how.
+#[derive(Debug)]
+#[repr(C)]
+pub struct Unused {
+    /// The address of the next object.
+    next: AtomicUsize,
+    /// The address where the memory ends.
+    end: AtomicUsize,
+}
+
+/// Unused memory for objects of all sizes that there are blocks for.
+pub type UnusedMemory = [Unused; CLASS_COUNT];
+
+/// No memory at all, which is what a [`Heap`] starts with.
+#[must_use]
+pub const fn no_memory() -> UnusedMemory {
+    [const {
+        Unused {
+            next: AtomicUsize::new(0),
+            end: AtomicUsize::new(0),
+        }
+    }; CLASS_COUNT]
+}
+
+/// Creates an object like [`Heap::allocate`], if that is possible without the heap.
+#[must_use]
+pub fn allocate_in(unused: &UnusedMemory, size: usize, tag: u32) -> Option<NonNull<u8>> {
+    let class = usize::from(*CLASSES.get(size.div_ceil(ALIGNMENT))?);
+    let unused = &unused[class];
+    let address = unused.next.load(Ordering::Relaxed);
+    if address == unused.end.load(Ordering::Relaxed) {
+        return None;
+    }
+    let next = address + CLASS_SIZES[class];
+    unused.next.store(next, Ordering::Relaxed);
+    let object = NonNull::new(std::ptr::with_exposed_provenance_mut::<u8>(address))?;
+    // SAFETY: the memory is aligned and large enough, and nothing else uses it.
+    unsafe { object.cast::<u64>().write(tag.into()) };
+    Some(object)
+}
+
 /// The blocks for objects of one size.
 #[derive(Clone, Copy)]
 struct Class {
-    /// The addresses of unused memory in the current block, filled with zeros.
-    next: usize,
-    end: usize,
     /// The block that objects are placed in, and where in it to look for more unused memory.
     current: Option<(NonNull<Block>, usize)>,
     /// The first of the other blocks that may have unused memory.
@@ -99,8 +139,6 @@ struct Class {
 
 impl Class {
     const NEW: Self = Self {
-        next: 0,
-        end: 0,
         current: None,
         available: None,
     };
@@ -108,6 +146,10 @@ impl Class {
 
 /// Memory for managed objects.
 pub struct Heap {
+    /// The part of the current blocks that was prepared for new objects.
+    prepared: &'static UnusedMemory,
+    /// Whether to only prepare memory for one object at a time.
+    is_single: bool,
     classes: [Class; CLASS_COUNT],
     /// All blocks that have objects.
     blocks: Vec<NonNull<Block>>,
@@ -117,12 +159,16 @@ pub struct Heap {
     unused: usize,
     unused_end: usize,
     large: Vec<NonNull<Large>>,
+    /// A large object that was requested, but not created yet.
+    requested: Option<NonNull<Large>>,
     /// How many bytes were made available for objects since the last collection.
     allocated: usize,
     /// How many can be until [`Unavailable::LimitReached`].
     limit: usize,
     /// How many bytes came from the system.
     reserved: usize,
+    /// How many may.
+    maximum: usize,
     /// How many the objects took that were left after the last collection.
     remaining: usize,
 }
@@ -131,26 +177,41 @@ pub struct Heap {
 unsafe impl Send for Heap {}
 
 impl Heap {
-    /// Creates a heap that asks for a collection after `limit` bytes.
+    /// Creates a heap that asks for a collection after `limit` bytes. It provides memory for
+    /// new objects in `prepared`, which no other heap may use.
     #[must_use]
-    pub const fn new(limit: usize) -> Self {
+    pub const fn new(limit: usize, prepared: &'static UnusedMemory) -> Self {
         Self {
+            prepared,
+            is_single: false,
             classes: [Class::NEW; CLASS_COUNT],
             blocks: Vec::new(),
             empty: Vec::new(),
             unused: 0,
             unused_end: 0,
             large: Vec::new(),
+            requested: None,
             allocated: 0,
             limit,
             reserved: 0,
+            maximum: usize::MAX,
             remaining: 0,
         }
+    }
+
+    /// Makes sure that every object needs a call of [`Heap::allocate`], for tests.
+    pub const fn prepare_single_objects(&mut self) {
+        self.is_single = true;
     }
 
     /// Changes after how many bytes the heap asks for a collection.
     pub const fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
+    }
+
+    /// Changes how many bytes the heap can get from the system.
+    pub const fn set_maximum(&mut self, maximum: usize) {
+        self.maximum = maximum;
     }
 
     /// How many bytes the heap got from the system and did not return.
@@ -176,33 +237,59 @@ impl Heap {
         if size > LARGEST_SMALL {
             return self.allocate_large(size, tag);
         }
-        let class = usize::from(CLASSES[size.div_ceil(ALIGNMENT)]);
-        let size = CLASS_SIZES[class];
-        while self.classes[class].next == self.classes[class].end {
-            self.find_unused(class)?;
-        }
-        let address = self.classes[class].next;
-        self.classes[class].next += size;
-        let object = std::ptr::with_exposed_provenance_mut::<u8>(address);
-        // SAFETY: the memory is unused, aligned and large enough, and not at address zero.
-        unsafe {
-            object.cast::<u64>().write(tag.into());
-            Ok(NonNull::new_unchecked(object))
+        loop {
+            if let Some(object) = allocate_in(self.prepared, size, tag) {
+                return Ok(object);
+            }
+            self.find_unused(usize::from(CLASSES[size.div_ceil(ALIGNMENT)]))?;
         }
     }
 
     fn allocate_large(&mut self, size: usize, tag: u32) -> Result<NonNull<u8>, Unavailable> {
-        if self.allocated >= self.limit {
-            return Err(Unavailable::LimitReached);
-        }
-        let large = Large::new(size).ok_or(Unavailable::OutOfMemory)?;
+        self.request(size)?;
+        let large = self.requested.take().ok_or(Unavailable::OutOfMemory)?;
         self.large.push(large);
         self.allocated = self.allocated.saturating_add(size);
-        self.reserved += size;
         let object = Large::object(large);
         // SAFETY: the object is new and has room for its header.
         unsafe { object.cast::<u64>().write(u64::from(tag) | LARGE) };
         Ok(object)
+    }
+
+    /// Makes sure that there is memory for an object of `size` bytes, if that is the next one.
+    ///
+    /// # Errors
+    ///
+    /// See [`Heap::allocate`].
+    pub fn request(&mut self, size: usize) -> Result<(), Unavailable> {
+        if size <= LARGEST_SMALL {
+            return Ok(());
+        }
+        // SAFETY: the heap owns the object, and it is still valid.
+        let is_same = |large: NonNull<Large>| unsafe { large.as_ref().size == size };
+        if self.requested.is_some_and(is_same) {
+            return Ok(());
+        }
+        self.free_requested();
+        if self.allocated >= self.limit {
+            return Err(Unavailable::LimitReached);
+        }
+        if size > self.maximum.saturating_sub(self.reserved) {
+            return Err(Unavailable::OutOfMemory);
+        }
+        self.requested = Some(Large::new(size).ok_or(Unavailable::OutOfMemory)?);
+        self.reserved += size;
+        Ok(())
+    }
+
+    fn free_requested(&mut self) {
+        if let Some(large) = self.requested.take() {
+            // SAFETY: the heap owns the object, and never gave it to anyone.
+            unsafe {
+                self.reserved -= large.as_ref().size;
+                Large::free(large);
+            }
+        }
     }
 
     /// Finds unused memory for a class, or at least gets closer to it.
@@ -215,8 +302,15 @@ impl Heap {
                 state.current = None;
                 return Ok(());
             };
+            let mut range = range;
+            if self.is_single {
+                range.end = range.start + CLASS_SIZES[class];
+            }
             let start = block.as_ptr().expose_provenance();
-            (state.next, state.end) = (start + range.start, start + range.end);
+            let prepared = &self.prepared[class];
+            let next = start + range.start;
+            prepared.next.store(next, Ordering::Relaxed);
+            prepared.end.store(start + range.end, Ordering::Relaxed);
             state.current = Some((block, range.end));
             self.allocated = self.allocated.saturating_add(range.len());
             return Ok(());
@@ -244,6 +338,9 @@ impl Heap {
 
     fn new_block(&mut self) -> Result<NonNull<Block>, Unavailable> {
         if self.unused == self.unused_end {
+            if CHUNK_SIZE > self.maximum.saturating_sub(self.reserved) {
+                return Err(Unavailable::OutOfMemory);
+            }
             let layout = Layout::from_size_align(CHUNK_SIZE, BLOCK_SIZE);
             let layout = layout.map_err(|_| Unavailable::OutOfMemory)?;
             // SAFETY: the size is not zero.
@@ -296,7 +393,12 @@ impl Heap {
     /// They must not be used any more.
     pub unsafe fn free_unmarked(&mut self) {
         let mut remaining = 0;
+        self.free_requested();
         self.classes.fill(Class::NEW);
+        for prepared in self.prepared {
+            prepared.next.store(0, Ordering::Relaxed);
+            prepared.end.store(0, Ordering::Relaxed);
+        }
         let (classes, empty) = (&mut self.classes, &mut self.empty);
         // The first blocks are used first, so that the last ones become empty.
         for &block in self.blocks.iter().rev() {

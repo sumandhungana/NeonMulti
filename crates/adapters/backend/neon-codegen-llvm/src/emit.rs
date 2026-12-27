@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use crate::roots::{RootPlan, functions_that_collect};
+use crate::roots::{Collections, RootPlan};
 use neon_abi::{AbiType, layout, runtime};
 use neon_nir::{
     BinaryOp, BlockId, Constant, ConvertOp, DataId, FieldIndex, FloatPredicate, Function,
@@ -23,6 +23,9 @@ macro_rules! line {
 /// Managed references have an address space of their own. That does not affect the
 /// machine code, but keeps them apart from other addresses.
 const REFERENCE: &str = "ptr addrspace(1)";
+
+/// Tells LLVM that a branch is hardly ever taken.
+const UNLIKELY: &str = "!0";
 
 const INTRINSICS: &str = "\
 declare void @llvm.trap()
@@ -75,11 +78,15 @@ pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
             declaration(&mut output, function)?;
         }
     }
+    line!(
+        output,
+        "{UNLIKELY} = !{{!\"branch_weights\", i32 1, i32 2000}}"
+    );
     collector_tables(&mut output, module);
-    let collects = functions_that_collect(module);
+    let collections = Collections::new(module);
     for function in module.functions() {
         if function.kind() == FunctionKind::Defined {
-            let roots = RootPlan::new(function, &collects);
+            let roots = RootPlan::new(function, &collections);
             FunctionEmitter::new(module, function, roots)?.emit(&mut output)?;
         }
     }
@@ -95,6 +102,12 @@ fn collector_tables(output: &mut String, module: &Module) {
         "@{} = external global [{} x ptr]",
         layout::ROOTS,
         layout::ROOT_CAPACITY
+    );
+    line!(
+        output,
+        "@{} = external global [{} x [2 x {REFERENCE}]]",
+        layout::UNUSED,
+        layout::SIZE_CLASSES
     );
     line!(
         output,
@@ -180,6 +193,24 @@ fn structure(module: &Module, heap_type: usize) -> String {
         parts.extend(fields.iter().map(|field| llvm_type(field.ty)));
     }
     format!("{{ {} }}", parts.join(", "))
+}
+
+/// The size of an object with its header, laid out like [`structure`].
+fn object_size(module: &Module, heap_type: HeapTypeId) -> u64 {
+    let mut size = layout::HEADER;
+    if let Some(HeapTypeKind::Object(fields)) = module.heap_type(heap_type).map(|ty| &ty.kind) {
+        for field in fields {
+            let field = match field.ty {
+                Type::Bool | Type::I8 => 1,
+                Type::I16 => 2,
+                Type::I32 | Type::F32 => 4,
+                Type::I64 | Type::F64 | Type::Ptr | Type::Ref(_) => 8,
+            };
+            // Every type is aligned to its size.
+            size = size.next_multiple_of(field) + field;
+        }
+    }
+    size.next_multiple_of(layout::HEADER)
 }
 
 fn declaration(output: &mut String, function: &Function) -> Result<(), CodegenError> {
@@ -453,7 +484,10 @@ impl<'a> FunctionEmitter<'a> {
         let function = self.function;
         for (index, block) in function.blocks().iter().enumerate() {
             self.label = format!("bb{index}");
-            for instruction in &block.instructions {
+            for (position, instruction) in block.instructions.iter().enumerate() {
+                for slot in self.roots.outdated(index, position) {
+                    line!(self.code, "  store {REFERENCE} null, ptr %root{slot}");
+                }
                 self.instruction(&instruction.kind, instruction.result);
                 if let Some(result) = instruction.result {
                     let store = self.keep(result);
@@ -547,7 +581,7 @@ impl<'a> FunctionEmitter<'a> {
         );
         line!(
             code,
-            "  br i1 %roots.full, label %overflow, label %enter\n\
+            "  br i1 %roots.full, label %overflow, label %enter, !prof {UNLIKELY}\n\
              overflow:\n  call void @{}()\n  unreachable\nenter:",
             runtime::OVERFLOW.symbol
         );
@@ -751,17 +785,7 @@ impl<'a> FunctionEmitter<'a> {
                 let value = self.typed(value);
                 line!(self.code, "  store {value}, {REFERENCE} {address}");
             }
-            InstructionKind::NewObject(heap_type) => {
-                let structure = structure(self.module, heap_type.as_u32() as usize);
-                // The size is the distance between two such structures.
-                line!(
-                    self.code,
-                    "  {name} = call {REFERENCE} @{}(i64 ptrtoint \
-                     (ptr getelementptr ({structure}, ptr null, i64 1) to i64), i64 {})",
-                    runtime::ALLOCATE_OBJECT.symbol,
-                    heap_type.as_u32()
-                );
-            }
+            InstructionKind::NewObject(heap_type) => self.new_object(&name, heap_type),
             InstructionKind::GetField { object, field } => {
                 let ty = result.map_or("i8", |result| self.type_of(result));
                 let address = self.field(object, field);
@@ -777,6 +801,56 @@ impl<'a> FunctionEmitter<'a> {
                 line!(self.code, "  store {value}, {REFERENCE} {address}");
             }
         }
+    }
+
+    /// Creates an object where the runtime prepared memory, or else calls it.
+    fn new_object(&mut self, name: &str, heap_type: HeapTypeId) {
+        let size = object_size(self.module, heap_type);
+        let header = heap_type.as_u32();
+        let allocate = runtime::ALLOCATE_OBJECT.symbol;
+        let Some((class, class_size)) = layout::size_class(size) else {
+            line!(
+                self.code,
+                "  {name} = call {REFERENCE} @{allocate}(i64 {size}, i64 {header})"
+            );
+            return;
+        };
+        let unused = |part: usize| {
+            let offset = class * 16 + part * 8;
+            format!(
+                "getelementptr inbounds (i8, ptr @{}, i64 {offset})",
+                layout::UNUSED
+            )
+        };
+        let next = self.compute(&format!("load {REFERENCE}, ptr {}", unused(0)));
+        let end = self.compute(&format!("load {REFERENCE}, ptr {}", unused(1)));
+        let is_full = self.compute(&format!("icmp eq {REFERENCE} {next}, {end}"));
+        self.next_temporary += 1;
+        let number = self.next_temporary;
+        line!(
+            self.code,
+            "  br i1 {is_full}, label %call{number}, label %place{number}, !prof {UNLIKELY}\n\
+             place{number}:"
+        );
+        let following = self.compute(&format!(
+            "getelementptr inbounds i8, {REFERENCE} {next}, i64 {class_size}"
+        ));
+        line!(
+            self.code,
+            "  store {REFERENCE} {following}, ptr {}",
+            unused(0)
+        );
+        line!(self.code, "  store i64 {header}, {REFERENCE} {next}");
+        line!(self.code, "  br label %new{number}\ncall{number}:");
+        let called = self.compute(&format!(
+            "call {REFERENCE} @{allocate}(i64 {size}, i64 {header})"
+        ));
+        self.label = format!("new{number}");
+        line!(self.code, "  br label %{0}\n{0}:", self.label);
+        line!(
+            self.code,
+            "  {name} = phi {REFERENCE} [ {next}, %place{number} ], [ {called}, %call{number} ]"
+        );
     }
 
     /// Tests whether an object is of a type or one of its subtypes. The result for a

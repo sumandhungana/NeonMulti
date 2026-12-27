@@ -48,6 +48,14 @@ pub extern "C" fn neon_allocate_array(length: i64, element_size: i64, header: i6
     Some(array)
 }
 
+/// Returns whether there is memory for an array, and keeps it until the next object is created.
+pub(crate) fn has_room(length: i32, element_size: i32) -> bool {
+    let number = |number| usize::try_from(number).ok();
+    let size = number(length).zip(number(element_size));
+    let size = size.and_then(|(length, size)| length.checked_mul(size)?.checked_add(ELEMENTS));
+    size.is_some_and(neon_gc::has_room)
+}
+
 /// Creates an array of references that are null, with the header of another array.
 ///
 /// # Safety

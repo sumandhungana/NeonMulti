@@ -119,7 +119,7 @@ existing test programs have to print the same in it.
 |---|---|---|
 | G1 (done) | Tables of references, and the separate stack | A check that overwrites everything it cannot reach passes for every test program |
 | G2 (done) | Marking and freeing | All programs pass in the mode that always collects; a program that allocates 100 GB in total stays small |
-| G3 | Speed and limits | The programs above are measured again; running out of memory can be caught |
+| G3 (done) | Speed and limits | The programs above are measured again; running out of memory can be caught |
 
 ### Results of G1
 
@@ -142,6 +142,32 @@ values for G1 differ from those above by what the computer did at the time:
 | Text with `StringBuilder` | 116 | 137 (+18%) | 166 (+43%) |
 | `HashMap` and sorting | 312 | 413 (+32%) | 470 (+50%) |
 | Walking a tree, without allocating | 1046 | 1498 (+43%) | 1479 (+41%) |
+
+### Results of G3
+
+All states timed alternately in one session (best of 6 runs, in milliseconds):
+
+| Program | Before | G2 | G3 | Java 21 |
+|---|---|---|---|---|
+| Creating trees | 502 | 702 | 264 (-48%) | 180 |
+| Text with `StringBuilder` | 114 | 157 | 130 (+14%) | 92 |
+| Streams of numbers | 558 | 671 | 566 (+1%) | 169 |
+| `HashMap` and sorting | 308 | 454 | 334 (+8%) | 170 |
+| Walking a tree, without allocating | 998 | 1416 | 956 (-5%) | 832 |
+
+- Most functions only collect garbage when they create an exception. The backend proves this
+  for each function, using the variable for exceptions that code checks after calls anyway.
+  Such calls only need the references that the code for exceptions uses.
+- Compiled code creates small objects itself, in memory that the runtime prepared.
+- References that are not needed any more are removed from the stack before the next call
+  that can collect. Without that, a large structure could stay until its function returned.
+- Creating an array that there is no memory for throws an `OutOfMemoryError`. That covers
+  arrays from about a million elements on. Other objects still end the program, since a check
+  after each allocation would make programs larger and slower for a rare case.
+- `NEON_MAX_HEAP_MB` limits the memory for objects. There is no limit without it.
+
+Still open: memory for small objects is not returned to the system, endless recursion still
+crashes, and the compiler takes about 6% longer for a program with many streams.
 
 ## Answers of the project owner
 

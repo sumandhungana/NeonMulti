@@ -31,6 +31,9 @@ use crate::values::{
 use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
 
+/// From this length on, an array is only created if there is memory for it.
+const LARGE_LENGTH: i32 = 1 << 20;
+
 /// The part of the Java library that NeonMulti provides.
 const LIBRARY: &str = concat!(
     include_str!("../library/lang.java"),
@@ -992,16 +995,41 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let length = self.int(length, "an array length")?;
             held.push(self.hold(JavaType::Int, length, &mut statements));
         }
+        let mut array = ty;
         for length in &held {
-            let zero = constant(Constant::I32(0));
-            let is_negative = compare(IntPredicate::Slt, length.clone(), zero);
-            statements.push(self.fail_if(is_negative, "negativeSize", vec![length.clone()]));
+            statements.push(self.check_length(array, length));
+            array = array.element().unwrap_or(array);
         }
         let array = self.allocate(ty, &held);
         Ok((ty, sequence(statements, array)))
     }
 
     /// Creates an array whose length is an `int`.
+    /// Throws an exception if an array cannot have a length, or there is no memory for it. The
+    /// latter is only noticed for large arrays.
+    fn check_length(&self, array: JavaType, length: &hir::Expression) -> hir::Statement {
+        let size = match array.element().map(JavaType::nir) {
+            Some(Type::Bool | Type::I8) => 1,
+            Some(Type::I16) => 2,
+            Some(Type::I32 | Type::F32) => 4,
+            _ => 8,
+        };
+        // Negative numbers are large as well, compared without a sign.
+        let is_unusual = compare(
+            IntPredicate::Uge,
+            length.clone(),
+            constant(Constant::I32(LARGE_LENGTH)),
+        );
+        let arguments = vec![length.clone(), constant(Constant::I32(size))];
+        let types = [JavaType::Int, JavaType::Int];
+        let check = self.library_call("$Throw", "checkLength", &types, arguments);
+        hir::Statement::If {
+            condition: is_unusual,
+            then_body: vec![hir::Statement::Expression(check)],
+            else_body: Vec::new(),
+        }
+    }
+
     pub(crate) fn array_of_length(
         &mut self,
         ty: JavaType,
@@ -1011,12 +1039,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         check_array(ty, position)?;
         let mut statements = Vec::new();
         let length = self.hold(JavaType::Int, length, &mut statements);
-        let is_negative = compare(
-            IntPredicate::Slt,
-            length.clone(),
-            constant(Constant::I32(0)),
-        );
-        statements.push(self.fail_if(is_negative, "negativeSize", vec![length.clone()]));
+        statements.push(self.check_length(ty, &length));
         let array = self.allocate(ty, &[length]);
         Ok(sequence(statements, array))
     }

@@ -1,0 +1,8 @@
+length 5 works 5
+length 2000000 works 2000000
+length 100000000 java.lang.OutOfMemoryError: Java heap space
+length 2147483647 java.lang.OutOfMemoryError: Requested array size exceeds VM limit
+length -3 java.lang.NegativeArraySizeException: -3
+Java heap space
+true true 4194304
+90000000

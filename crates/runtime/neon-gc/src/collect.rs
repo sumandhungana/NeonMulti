@@ -3,13 +3,18 @@
 use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use neon_memory::{Heap, Unavailable};
+use neon_memory::{Heap, Unavailable, UnusedMemory};
 
 use crate::layout::HEADER_CONSTANT;
 use crate::{Error, heap, roots};
 
 /// Programs that need less than this never collect garbage.
 const SMALLEST_LIMIT: usize = 32 << 20;
+
+/// Memory where compiled code creates objects itself. It accesses this by its name.
+#[allow(non_upper_case_globals, reason = "the name is part of the ABI")]
+#[unsafe(no_mangle)]
+pub static neon_unused: UnusedMemory = neon_memory::no_memory();
 
 struct Collector {
     heap: Heap,
@@ -22,7 +27,7 @@ struct Collector {
 unsafe impl Send for Collector {}
 
 static COLLECTOR: Mutex<Collector> = Mutex::new(Collector {
-    heap: Heap::new(SMALLEST_LIMIT),
+    heap: Heap::new(SMALLEST_LIMIT, &neon_unused),
     pending: Vec::new(),
 });
 
@@ -32,16 +37,20 @@ fn collector() -> MutexGuard<'static, Collector> {
 
 /// Creates an object, collecting garbage first if that is due or there is no memory.
 pub(crate) fn allocate(size: usize, tag: u32) -> Result<NonNull<u8>, Error> {
-    let collector = &mut *collector();
-    if let Ok(object) = collector.heap.allocate(size, tag) {
+    if let Some(object) = neon_memory::allocate_in(&neon_unused, size, tag) {
         return Ok(object);
     }
-    collector.collect()?;
-    let object = collector.heap.allocate(size, tag);
-    object.map_err(|problem| match problem {
-        // There is always room for some objects after a collection.
-        Unavailable::LimitReached | Unavailable::OutOfMemory => Error::OutOfMemory,
-    })
+    collector().with_room(|heap| heap.allocate(size, tag))
+}
+
+/// Finds out whether there is memory for an object, and keeps it until the next one is created.
+pub(crate) fn has_room(size: usize) -> bool {
+    collector().with_room(|heap| heap.request(size)).is_ok()
+}
+
+/// Changes how many bytes the heap can have.
+pub(crate) fn set_maximum(bytes: usize) {
+    collector().heap.set_maximum(bytes);
 }
 
 /// Collects garbage now.
@@ -54,6 +63,11 @@ pub(crate) fn never_collect() {
     collector().heap.set_limit(usize::MAX);
 }
 
+/// Makes sure that compiled code calls the runtime for every object.
+pub(crate) fn see_every_object() {
+    collector().heap.prepare_single_objects();
+}
+
 /// How many bytes the system provides for managed objects.
 #[must_use]
 pub fn reserved() -> usize {
@@ -61,6 +75,21 @@ pub fn reserved() -> usize {
 }
 
 impl Collector {
+    /// Asks the heap for memory, collecting garbage if that is due or there is none.
+    fn with_room<T>(
+        &mut self,
+        ask: impl Fn(&mut Heap) -> Result<T, Unavailable>,
+    ) -> Result<T, Error> {
+        if let Ok(result) = ask(&mut self.heap) {
+            return Ok(result);
+        }
+        self.collect()?;
+        ask(&mut self.heap).map_err(|problem| match problem {
+            // There is always room for some objects after a collection.
+            Unavailable::LimitReached | Unavailable::OutOfMemory => Error::OutOfMemory,
+        })
+    }
+
     fn collect(&mut self) -> Result<(), Error> {
         self.heap.clear_marks();
         for reference in roots::roots().chain(heap::globals()) {

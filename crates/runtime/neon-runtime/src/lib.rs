@@ -87,6 +87,9 @@ unsafe fn bytes<'a>(address: *const u8, length: i64) -> &'a [u8] {
     }
 }
 
+/// An environment variable that limits the memory for managed objects, in megabytes.
+const MAXIMUM: &str = "NEON_MAX_HEAP_MB";
+
 // Environment variables for tests of the garbage collector. Their value is a number of
 // allocations.
 
@@ -112,7 +115,11 @@ pub unsafe extern "C" fn neon_start(
     let count = |count: i64| usize::try_from(count).unwrap_or(0);
     // SAFETY: guaranteed by the caller. Compiled code calls this first.
     unsafe { neon_gc::start(types, count(type_count), globals, count(global_count)) };
-    let number = |name| std::env::var(name).ok()?.parse().ok();
+    let number = |name| std::env::var(name).ok()?.parse::<u64>().ok();
+    if let Some(megabytes) = number(MAXIMUM) {
+        let bytes = megabytes.saturating_mul(1 << 20);
+        neon_gc::set_maximum(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
     if let Some(interval) = number(CHECK) {
         neon_gc::check::turn_on(interval);
     } else if let Some(interval) = number(INTERVAL) {
@@ -232,6 +239,7 @@ mod tests {
         let _: extern "C" fn(i32) -> i32 = java::neon_java_letter;
         let _: extern "C" fn(i32) -> Reference = java::neon_java_arguments;
         let _: extern "C" fn(i32, i32) = java::neon_java_start;
+        let _: extern "C" fn(i32, i32) -> i32 = java::neon_java_has_room;
         let _: extern "C" fn(Reference) -> i32 = java::neon_java_identity;
         let _: unsafe extern "C" fn(Reference, Reference) -> Reference = java::neon_java_join;
         let _: [unsafe extern "C" fn(Reference, i32, i32) -> Reference; 2] =
@@ -294,6 +302,7 @@ mod tests {
                 ("neon_java_arguments", &[I32], Some(Ref)),
                 ("neon_java_join", &[Ref, Ref], Some(Ref)),
                 ("neon_java_new_like", &[Ref, I32], Some(Ref)),
+                ("neon_java_has_room", &[I32, I32], Some(I32)),
                 ("neon_java_slice", &[Ref, I32, I32], Some(Ref)),
                 ("neon_java_from_chars", &[Ref], Some(Ref)),
                 ("neon_java_from_part", &[Ref, I32, I32], Some(Ref)),

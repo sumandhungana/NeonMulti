@@ -14,16 +14,9 @@ pub struct RuntimeFunction {
     pub parameters: &'static [AbiType],
     /// The result type, or `None` if the function returns nothing.
     pub result: Option<AbiType>,
-}
-
-impl RuntimeFunction {
-    /// Whether the function can collect garbage. That is the case for all that return a
-    /// reference, since they may create the object. They keep their arguments alive only if
-    /// the caller does.
-    #[must_use]
-    pub const fn may_collect(&self) -> bool {
-        matches!(self.result, Some(Ref))
-    }
+    /// Whether the function can collect garbage. It keeps its arguments alive only if the
+    /// caller does.
+    pub may_collect: bool,
 }
 
 const fn procedure(symbol: &'static str, parameters: &'static [AbiType]) -> RuntimeFunction {
@@ -31,6 +24,7 @@ const fn procedure(symbol: &'static str, parameters: &'static [AbiType]) -> Runt
         symbol,
         parameters,
         result: None,
+        may_collect: false,
     }
 }
 
@@ -67,6 +61,7 @@ const fn math(symbol: &'static str, parameters: &'static [AbiType]) -> RuntimeFu
         symbol,
         parameters,
         result: Some(F64),
+        may_collect: false,
     }
 }
 
@@ -127,6 +122,8 @@ const fn java(
         symbol,
         parameters,
         result: Some(result),
+        // The function may create the object that it returns.
+        may_collect: matches!(result, Ref),
     }
 }
 
@@ -161,6 +158,15 @@ pub const JAVA_JOIN: RuntimeFunction = java("neon_java_join", &[Ref, Ref], Ref);
 /// Creates an array of references that are null (array, length), with the type of a given
 /// array of references. The length must not be negative.
 pub const JAVA_NEW_LIKE: RuntimeFunction = java("neon_java_new_like", &[Ref, I32], Ref);
+
+/// Returns 1 if there is memory for an array (length, element size in bytes), or else 0. The
+/// memory is kept until the next object is created. The numbers must not be negative.
+pub const JAVA_HAS_ROOM: RuntimeFunction = RuntimeFunction {
+    symbol: "neon_java_has_room",
+    parameters: &[I32, I32],
+    result: Some(I32),
+    may_collect: true,
+};
 
 /// Copies part of a string (offset, length), which must be within it.
 pub const JAVA_SLICE: RuntimeFunction = java("neon_java_slice", &[Ref, I32, I32], Ref);
@@ -270,6 +276,7 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_ARGUMENTS,
     JAVA_JOIN,
     JAVA_NEW_LIKE,
+    JAVA_HAS_ROOM,
     JAVA_SLICE,
     JAVA_FROM_CHARS,
     JAVA_FROM_PART,

@@ -3,7 +3,9 @@
 use std::fmt::{Display, LowerExp};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::array::{Reference, elements, from_parts, from_slice, new_like, set_reference};
+use crate::array::{
+    Reference, elements, from_parts, from_slice, has_room, new_like, set_reference,
+};
 use crate::{fail, print, print_error, print_utf16};
 use neon_platform::LINE_SEPARATOR;
 
@@ -157,6 +159,12 @@ pub unsafe extern "C" fn neon_java_join(left: Reference, right: Reference) -> Re
 pub unsafe extern "C" fn neon_java_new_like(array: Reference, length: i32) -> Reference {
     // SAFETY: guaranteed by the caller.
     unsafe { new_like(array, length) }
+}
+
+/// Implements `neon_abi::runtime::JAVA_HAS_ROOM`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_has_room(length: i32, element_size: i32) -> i32 {
+    has_room(length, element_size).into()
 }
 
 /// Implements `neon_abi::runtime::JAVA_SLICE`.

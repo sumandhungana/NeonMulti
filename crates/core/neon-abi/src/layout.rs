@@ -46,3 +46,34 @@ pub const ROOTS: &str = "neon_roots";
 /// function that keeps references first fills elements from there on, then moves this up, and
 /// moves it back before it returns.
 pub const ROOT_TOP: &str = "neon_root_top";
+
+/// The symbol of an array with unused memory for small objects, one element for each
+/// [size class](size_class). An element consists of the addresses where the memory starts and
+/// ends, which are equal if there is none. Its size is a multiple of that of the class, and it
+/// is filled with zeros. Compiled code can place an object at the start and move that up, or
+/// call `runtime::ALLOCATE_OBJECT`.
+pub const UNUSED: &str = "neon_unused";
+
+/// The number of size classes.
+pub const SIZE_CLASSES: usize = 40;
+
+/// Returns the size class for objects of a size, including the header, and the size that they
+/// take. Large objects have none.
+#[must_use]
+pub const fn size_class(size: u64) -> Option<(usize, u64)> {
+    let mut class = 0;
+    let mut class_size = 0_u64;
+    while class < SIZE_CLASSES {
+        // Multiples of 8 up to 128, then four steps for each power of two.
+        class_size += if class_size < 128 {
+            8
+        } else {
+            (1 << class_size.ilog2()) / 4
+        };
+        if size <= class_size {
+            return Some((class, class_size));
+        }
+        class += 1;
+    }
+    None
+}

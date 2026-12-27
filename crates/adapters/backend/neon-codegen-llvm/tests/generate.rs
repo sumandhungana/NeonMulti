@@ -160,10 +160,8 @@ fn accesses_fields_after_the_header() {
     let text = definitions(source);
     let structure = "{ i64, i1, double, ptr addrspace(1) }";
     for expected in [
-        format!(
-            "%v2 = call ptr addrspace(1) @neon_allocate_object(i64 ptrtoint \
-             (ptr getelementptr ({structure}, ptr null, i64 1) to i64), i64 0)"
-        ),
+        // The size of the structure, including what aligns `b`.
+        "call ptr addrspace(1) @neon_allocate_object(i64 32, i64 0)".to_owned(),
         format!("getelementptr inbounds {structure}, ptr addrspace(1) %v2, i32 0, i32 2"),
         format!("getelementptr inbounds {structure}, ptr addrspace(1) %v0, i32 0, i32 3"),
         "icmp eq ptr addrspace(1) %v0, null".to_owned(),
@@ -212,7 +210,7 @@ entry:
   %roots = load ptr, ptr @neon_root_top
   %roots.end = getelementptr inbounds i8, ptr %roots, i64 8
   %roots.full = icmp ugt ptr %roots.end, getelementptr inbounds (i8, ptr @neon_roots, i64 16777088)
-  br i1 %roots.full, label %overflow, label %enter
+  br i1 %roots.full, label %overflow, label %enter, !prof !0
 overflow:
   call void @neon_overflow()
   unreachable
@@ -222,12 +220,25 @@ enter:
   store ptr %roots.end, ptr @neon_root_top
   br label %bb0
 bb0:
-  %v2 = call ptr addrspace(1) @neon_allocate_object(i64 ptrtoint (ptr getelementptr ({ i64, ptr addrspace(1) }, ptr null, i64 1) to i64), i64 0)
-  %t1 = icmp eq ptr addrspace(1) %v2, null
-  br i1 %t1, label %trap, label %ok2
-ok2:
-  %t3 = getelementptr inbounds { i64, ptr addrspace(1) }, ptr addrspace(1) %v2, i32 0, i32 1
-  store ptr addrspace(1) %v0, ptr addrspace(1) %t3
+  %t1 = load ptr addrspace(1), ptr getelementptr inbounds (i8, ptr @neon_unused, i64 16)
+  %t2 = load ptr addrspace(1), ptr getelementptr inbounds (i8, ptr @neon_unused, i64 24)
+  %t3 = icmp eq ptr addrspace(1) %t1, %t2
+  br i1 %t3, label %call4, label %place4, !prof !0
+place4:
+  %t5 = getelementptr inbounds i8, ptr addrspace(1) %t1, i64 16
+  store ptr addrspace(1) %t5, ptr getelementptr inbounds (i8, ptr @neon_unused, i64 16)
+  store i64 0, ptr addrspace(1) %t1
+  br label %new4
+call4:
+  %t6 = call ptr addrspace(1) @neon_allocate_object(i64 16, i64 0)
+  br label %new4
+new4:
+  %v2 = phi ptr addrspace(1) [ %t1, %place4 ], [ %t6, %call4 ]
+  %t7 = icmp eq ptr addrspace(1) %v2, null
+  br i1 %t7, label %trap, label %ok8
+ok8:
+  %t9 = getelementptr inbounds { i64, ptr addrspace(1) }, ptr addrspace(1) %v2, i32 0, i32 1
+  store ptr addrspace(1) %v0, ptr addrspace(1) %t9
   store ptr %roots, ptr @neon_root_top
   ret ptr addrspace(1) %v2
 trap:
@@ -264,6 +275,8 @@ fn references_share_slots_unless_they_are_needed_at_the_same_time() {
             "store ptr addrspace(1) null, ptr %root0",
             "store ptr %roots.end, ptr @neon_root_top",
             "store ptr addrspace(1) %v0, ptr %root0",
+            // `a` is not needed any more, so the next call must be able to free it.
+            "store ptr addrspace(1) null, ptr %root0",
             "store ptr addrspace(1) %v2, ptr %root0",
             "store ptr %roots, ptr @neon_root_top",
         ]
@@ -344,4 +357,69 @@ fn tells_the_collector_where_references_are() {
         line("call void @neon_start").unwrap().trim(),
         "call void @neon_start(ptr @heap.types, i64 3, ptr @heap.globals, i64 1)"
     );
+}
+
+/// A function that only creates an object when it ends with an exception, and one that calls it.
+const FAILS: &str = "module m\ntype $N = object { next: ref $N }\n\
+    global !failure = const.ref $N null\n\
+    function @fail(%no: bool) -> void {\nentry:\nbranch %no, end, throw\nthrow:\n\
+    %e = new_object $N\nset_global !failure, %e\njump end\nend:\nreturn\n}\n";
+
+#[test]
+fn functions_that_collect_with_an_exception_need_less() {
+    // `a` is only needed if there is no exception, `b` only if there is one.
+    let source = format!(
+        "{FAILS}function @f(%no: bool, %a: ref $N, %b: ref $N) -> ref $N {{\nentry:\n\
+         call @fail(%no)\n%e = get_global !failure\n%z = const.ref $N null\n\
+         %is = icmp.ne %e, %z\nbranch %is, caught, next\n\
+         caught:\nreturn %b\nnext:\nreturn %a\n}}\n"
+    );
+    let expected = [
+        "store ptr addrspace(1) %v2, ptr %root0",
+        "store ptr %roots.end, ptr @neon_root_top",
+        "store ptr %roots, ptr @neon_root_top",
+        "store ptr %roots, ptr @neon_root_top",
+    ];
+    assert_eq!(root_lines(&source), expected);
+    // The same is true for functions that pass on the exception.
+    let source = source.replace("@f(", "@g(").replace(
+        "function @g(",
+        "function @pass(%no: bool) -> void {\nentry:\ncall @fail(%no)\nreturn\n}\nfunction @g(",
+    );
+    let source = source.replace(
+        "%b: ref $N) -> ref $N {\nentry:\ncall @fail",
+        "%b: ref $N) -> ref $N {\nentry:\ncall @pass",
+    );
+    assert_eq!(root_lines(&source), expected);
+}
+
+#[test]
+fn functions_that_collect_without_an_exception_need_all() {
+    let caller = "function @f(%no: bool, %a: ref $N) -> ref $N {\nentry:\n\
+                  call @callee(%no)\n%e = get_global !failure\n%z = const.ref $N null\n\
+                  %is = icmp.ne %e, %z\nbranch %is, caught, next\n\
+                  caught:\nreturn %z\nnext:\nreturn %a\n}\n";
+    let is_kept = |callee: &str| {
+        let source = format!("{FAILS}{callee}{caller}");
+        root_lines(&source).contains(&"store ptr addrspace(1) %v1, ptr %root0".to_owned())
+    };
+    let callee = "function @callee(%no: bool) -> void {\nentry:\n";
+    assert!(!is_kept(&format!("{callee}call @fail(%no)\nreturn\n}}\n")));
+    // It handles the exception.
+    assert!(is_kept(&format!(
+        "{callee}call @fail(%no)\n%z = const.ref $N null\nset_global !failure, %z\nreturn\n}}\n"
+    )));
+    // Another function could do that.
+    assert!(is_kept(&format!(
+        "function @other() -> void {{\nentry:\n%z = const.ref $N null\nset_global !failure, %z\n\
+         return\n}}\n{callee}call @fail(%no)\ncall @other()\nreturn\n}}\n"
+    )));
+    // It creates an object in any case.
+    assert!(is_kept(&format!(
+        "{callee}%n = new_object $N\ncall @fail(%no)\nreturn\n}}\n"
+    )));
+    // The exception may be null.
+    assert!(is_kept(&format!(
+        "{callee}%n = new_object $N\n%x = get_field %n, next\nset_global !failure, %x\nreturn\n}}\n"
+    )));
 }

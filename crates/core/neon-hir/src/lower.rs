@@ -275,7 +275,9 @@ struct LoopTargets {
 /// How a traced function records its calls.
 #[derive(Clone, Copy)]
 struct Frame {
-    frames: ValueId,
+    /// The array for all calls. It is read again each time, since keeping a reference during
+    /// calls costs more.
+    frames: GlobalIndex,
     /// The position of this function's element, as an `i32` and an `i64`.
     depth: ValueId,
     index: ValueId,
@@ -354,11 +356,7 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         if !self.source.is_traced || !is_needed {
             return;
         }
-        let [frames, depth] = [stack.frames, stack.depth].map(|global| {
-            let ty = self.shared.program.globals[global.0].initial.ty();
-            let global = self.shared.global(global);
-            self.push(InstructionKind::GetGlobal(global), ty)
-        });
+        let depth = self.global_value(stack.depth);
         let index = InstructionKind::Convert {
             op: ConvertOp::SExt,
             ty: Type::I64,
@@ -375,10 +373,16 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         let global = self.shared.global(stack.depth);
         self.push_instruction(InstructionKind::SetGlobal { global, value }, None);
         self.frame = Some(Frame {
-            frames,
+            frames: stack.frames,
             depth,
             index,
         });
+    }
+
+    fn global_value(&mut self, global: GlobalIndex) -> ValueId {
+        let ty = self.shared.program.globals[global.0].initial.ty();
+        let global = self.shared.global(global);
+        self.push(InstructionKind::GetGlobal(global), ty)
     }
 
     /// Returns from the function.
@@ -1089,7 +1093,7 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         let function = i64::try_from(self.index.0).unwrap_or(0);
         let value = self.constant(Constant::I64(function << 32 | i64::from(line)));
         let kind = InstructionKind::ArraySet {
-            array: frame.frames,
+            array: self.global_value(frame.frames),
             index: frame.index,
             value,
         };

@@ -23,7 +23,7 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use collect::reserved;
+pub use collect::{neon_unused, reserved};
 pub use heap::start;
 pub use layout::{HeapType, HeapTypeKind};
 pub use roots::{Root, neon_root_top, neon_roots, protect};
@@ -56,7 +56,20 @@ static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Collects garbage at every so many allocations, even if there is enough memory. This is for
 /// tests.
 pub fn collect_at_every(allocations: u64) {
+    collect::see_every_object();
     INTERVAL.store(allocations, Ordering::Relaxed);
+}
+
+/// Limits how many bytes managed objects can take in total.
+pub fn set_maximum(bytes: usize) {
+    collect::set_maximum(bytes);
+}
+
+/// Returns whether there is memory for an object of `size` bytes. It is kept until the next
+/// object is created. Like [`allocate`], this can collect garbage.
+#[must_use]
+pub fn has_room(size: usize) -> bool {
+    collect::has_room(size)
 }
 
 /// Creates a managed object of `size` bytes, including the header, that is filled with zeros

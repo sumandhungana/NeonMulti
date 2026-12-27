@@ -58,6 +58,11 @@ mod tests {
         // The macro only accepts the names of the variables.
         assert_eq!(stringify!(neon_roots), layout::ROOTS);
         assert_eq!(stringify!(neon_root_top), layout::ROOT_TOP);
-        let _ = (&crate::neon_roots, &crate::neon_root_top);
+        assert_eq!(stringify!(neon_unused), layout::UNUSED);
+        let _ = (
+            &crate::neon_roots,
+            &crate::neon_root_top,
+            &crate::neon_unused,
+        );
     }
 }

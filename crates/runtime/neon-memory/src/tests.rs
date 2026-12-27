@@ -1,5 +1,9 @@
 use super::*;
 
+fn heap(limit: usize) -> Heap {
+    Heap::new(limit, Box::leak(Box::new(no_memory())))
+}
+
 fn bytes<'a>(object: NonNull<u8>, size: usize) -> &'a mut [u8] {
     // SAFETY: only used for objects that exist, after their header.
     unsafe { std::slice::from_raw_parts_mut(object.as_ptr().add(HEADER), size - HEADER) }
@@ -37,7 +41,7 @@ fn classes_cover_all_small_sizes() {
 
 #[test]
 fn objects_are_zeroed_aligned_and_separate() {
-    let mut heap = Heap::new(usize::MAX);
+    let mut heap = heap(usize::MAX);
     let sizes = [
         8,
         9,
@@ -74,7 +78,7 @@ fn objects_are_zeroed_aligned_and_separate() {
 
 #[test]
 fn marked_objects_stay_and_others_make_room() {
-    let mut heap = Heap::new(usize::MAX);
+    let mut heap = heap(usize::MAX);
     let mut kept: Vec<(NonNull<u8>, usize, u32)> = Vec::new();
     // A simple generator of numbers that look random.
     let mut state = 12345_u64;
@@ -116,7 +120,7 @@ fn marked_objects_stay_and_others_make_room() {
 
 #[test]
 fn empty_blocks_are_used_for_other_sizes() {
-    let mut heap = Heap::new(usize::MAX);
+    let mut heap = heap(usize::MAX);
     for size in [16, 64, 640, 6400] {
         for _ in 0..CHUNK_SIZE / size * 3 / 4 {
             heap.allocate(size, 0).unwrap();
@@ -128,7 +132,7 @@ fn empty_blocks_are_used_for_other_sizes() {
 
 #[test]
 fn asks_for_a_collection_at_the_limit() {
-    let mut heap = Heap::new(1 << 20);
+    let mut heap = heap(1 << 20);
     for size in [100, 100_000] {
         let mut count = 0;
         let problem = loop {
@@ -147,8 +151,71 @@ fn asks_for_a_collection_at_the_limit() {
 
 #[test]
 fn impossible_sizes_are_refused() {
-    let mut heap = Heap::new(usize::MAX);
+    let mut heap = heap(usize::MAX);
     for size in [usize::MAX, usize::MAX / 2] {
         assert_eq!(heap.allocate(size, 0), Err(Unavailable::OutOfMemory));
     }
+}
+
+#[test]
+fn compiled_code_can_create_objects_itself() {
+    // This is what it relies on.
+    for size in 8..=LARGEST_SMALL + 8 {
+        let class = CLASSES.get(size.div_ceil(ALIGNMENT)).copied();
+        let expected = class.map(|class| {
+            let class = usize::from(class);
+            (class, CLASS_SIZES[class] as u64)
+        });
+        assert_eq!(
+            neon_abi::layout::size_class(size as u64),
+            expected,
+            "{size}"
+        );
+    }
+    assert_eq!(neon_abi::layout::SIZE_CLASSES, CLASS_COUNT);
+    assert_eq!(size_of::<Unused>(), 16);
+    assert_eq!(std::mem::offset_of!(Unused, end), 8);
+
+    let mut heap = heap(usize::MAX);
+    assert_eq!(allocate_in(heap.prepared, 24, 1), None);
+    let first = heap.allocate(24, 1).unwrap();
+    let second = allocate_in(heap.prepared, 24, 2).unwrap();
+    assert_eq!(second.as_ptr().addr() - first.as_ptr().addr(), 24);
+    assert_eq!(tag(second), 2);
+
+    collect(&mut heap, &[first]);
+    assert_eq!(allocate_in(heap.prepared, 24, 1), None);
+    heap.prepare_single_objects();
+    assert_eq!(heap.allocate(24, 3).unwrap(), second);
+    assert_eq!(allocate_in(heap.prepared, 24, 1), None);
+}
+
+#[test]
+fn stays_within_the_maximum() {
+    let mut heap = heap(usize::MAX);
+    heap.set_maximum(CHUNK_SIZE + 100_000);
+    assert!(heap.allocate(24, 0).is_ok());
+    assert_eq!(heap.allocate(100_001, 0), Err(Unavailable::OutOfMemory));
+    // Requested memory counts, but the object can still be created.
+    assert_eq!(heap.request(60_000), Ok(()));
+    assert_eq!(heap.reserved(), CHUNK_SIZE + 60_000);
+    assert_eq!(heap.request(60_000), Ok(()));
+    let first = heap.allocate(60_000, 5).unwrap();
+    assert_eq!(tag(first), 5);
+    assert_eq!(heap.reserved(), CHUNK_SIZE + 60_000);
+    assert_eq!(heap.request(60_000), Err(Unavailable::OutOfMemory));
+    // It is given back if another object is created instead, or none.
+    assert_eq!(heap.request(40_000), Ok(()));
+    assert!(heap.allocate(39_000, 0).is_ok());
+    assert_eq!(heap.reserved(), CHUNK_SIZE + 99_000);
+    collect(&mut heap, &[]);
+    assert_eq!(heap.request(90_000), Ok(()));
+    collect(&mut heap, &[]);
+    assert_eq!(heap.reserved(), CHUNK_SIZE);
+
+    let count = std::iter::from_fn(|| heap.allocate(4096, 0).ok()).count();
+    assert!(
+        (CHUNK_SIZE / 4096 * 9 / 10..CHUNK_SIZE / 4096).contains(&count),
+        "{count}"
+    );
 }

@@ -82,6 +82,31 @@ fn programs_do_the_same_when_memory_is_always_reused() {
     run_all_with("NEON_GC_INTERVAL");
 }
 
+/// The program creates objects until there is no memory left, so it must only run with a limit.
+/// `java` printed the output with `-Xmx200m`.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_can_handle_that_there_is_no_memory() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let program = tests.join("limited/OutOfMemory.java");
+    let expected = fs::read(program.with_extension("out")).expect("output exists");
+    for interval in ["0", "1"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_neon"))
+            .args(["run", program.to_str().expect("path is Unicode")])
+            .env("NEON_MAX_HEAP_MB", "200")
+            .env("NEON_GC_INTERVAL", interval)
+            .output()
+            .expect("neon starts");
+        assert_eq!(text(&output.stdout), text(&expected));
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            text(&output.stderr),
+            "Exception in thread \"main\" java.lang.OutOfMemoryError: at the end\n\
+             \tat OutOfMemory.main(OutOfMemory.java:25)\n"
+        );
+    }
+}
+
 /// Runs all programs with a setting of the garbage collector for each allocation.
 fn run_all_with(setting: &str) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

@@ -387,6 +387,7 @@ class $Type {
     static native void check_store(Object array, Object value);
     // Creates an array of the same type as another one.
     static native Object[] new_like(Object[] array, int length);
+    static native int has_room(int length, int elementSize);
 }
 
 // The superclass of all enums. The compiler assigns the fields before it calls the
@@ -593,6 +594,12 @@ class $Throw {
         throw new ArrayStoreException($Type.type_name(value));
     }
     static void negativeSize(int size) { throw new NegativeArraySizeException("" + size); }
+    // Only called for lengths that are negative or very large.
+    static void checkLength(int length, int elementSize) {
+        if (length < 0) negativeSize(length);
+        if (length >= Integer.MAX_VALUE - 1) throw new OutOfMemoryError("Requested array size exceeds VM limit");
+        if ($Type.has_room(length, elementSize) == 0) throw new OutOfMemoryError("Java heap space");
+    }
     static void classCast(Object object, String name) {
         throw new ClassCastException("class " + $Type.type_name(object)
                 + " cannot be cast to class " + name);

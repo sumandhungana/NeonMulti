@@ -91,8 +91,10 @@ Everything else is reported as "not supported yet" with its position.
 
 ## Known differences
 
-- Running out of memory ends the program, and cannot be caught. A garbage collector frees
-  what is not needed any more; see [ADR 17](adr/0017-garbage-collection.md).
+- An `OutOfMemoryError` can only be caught for arrays with more than about a million
+  elements. Otherwise the program ends with `out of memory`. There is no limit unless the
+  environment variable `NEON_MAX_HEAP_MB` sets one, while Java has one by default. See
+  [ADR 17](adr/0017-garbage-collection.md) for the garbage collector.
 - A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
   not name the modules of the classes.
 - Formatting always follows the conventions of the English language. Dates (`%t`) and
