@@ -11,15 +11,33 @@
 
 use std::fs;
 use std::io::Write;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 
+/// Runs a command, but no more of them at once than there are processors. Each one starts
+/// `clang`, and a hundred of these can exhaust the system.
+fn run(command: &mut Command) -> Output {
+    static RUNNING: Mutex<usize> = Mutex::new(0);
+    static FINISHED: Condvar = Condvar::new();
+    let limit = thread::available_parallelism().map_or(1, NonZero::get);
+    let lock = || RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let mut running = FINISHED
+        .wait_while(lock(), |running| *running >= limit)
+        .unwrap_or_else(PoisonError::into_inner);
+    *running += 1;
+    drop(running);
+    let output = command.output();
+    *lock() -= 1;
+    FINISHED.notify_one();
+    output.expect("neon starts")
+}
+
 fn neon(arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_neon"))
-        .args(arguments)
-        .output()
-        .expect("neon starts")
+    run(Command::new(env!("CARGO_BIN_EXE_neon")).args(arguments))
 }
 
 /// Runs source code that is not worth a file of its own.
@@ -91,12 +109,10 @@ fn programs_can_handle_that_there_is_no_memory() {
     let program = tests.join("limited/OutOfMemory.java");
     let expected = fs::read(program.with_extension("out")).expect("output exists");
     for interval in ["0", "1"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_neon"))
+        let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
             .args(["run", program.to_str().expect("path is Unicode")])
             .env("NEON_MAX_HEAP_MB", "200")
-            .env("NEON_GC_INTERVAL", interval)
-            .output()
-            .expect("neon starts");
+            .env("NEON_GC_INTERVAL", interval));
         assert_eq!(text(&output.stdout), text(&expected));
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
@@ -124,12 +140,10 @@ fn run_all_with(setting: &str) {
         let name = program.file_stem().expect("programs have names");
         // These keep many objects, all of which are visited each time.
         let is_large = name == "Maps" || name == "Objects";
-        let output = Command::new(env!("CARGO_BIN_EXE_neon"))
+        let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
             .args(["run", program.to_str().expect("path is Unicode")])
             .env(setting, if is_large { "997" } else { "1" })
-            .stdin(Stdio::null())
-            .output()
-            .expect("neon starts");
+            .stdin(Stdio::null()));
         for (extension, actual) in [("out", &output.stdout), ("err", &output.stderr)] {
             if let Ok(expected) = fs::read(program.with_extension(extension)) {
                 assert_eq!(text(actual), text(&expected), "{}", program.display());
