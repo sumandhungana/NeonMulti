@@ -32,7 +32,10 @@ use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
 
 /// The part of the Java library that NeonMulti provides.
-const LIBRARY: &str = include_str!("../library/lang.java");
+const LIBRARY: &str = concat!(
+    include_str!("../library/lang.java"),
+    include_str!("../library/util.java")
+);
 
 /// Shown as the source file of library code.
 const LIBRARY_PATH: &str = "<neon>/java/lang.java";
@@ -52,7 +55,13 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
             MethodChecker::new(&classes, index).static_values()?;
         }
     }
-    let (functions, start_function, has_library_code) = compile_all(&classes, path)?;
+    let name = program.classes.first().map_or("empty", |class| &class.name);
+    assemble(&classes, name, path)
+}
+
+/// Compiles all functions that are requested, and describes the program.
+fn assemble(classes: &Classes<'_>, name: &str, path: &str) -> Result<hir::Program> {
+    let (functions, start_function, has_library_code) = compile_all(classes, path)?;
     let mut functions = functions;
 
     let mut source_files = vec![path.to_owned()];
@@ -67,12 +76,9 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
         entry.push(FunctionIndex(functions.len()));
         functions.push(function);
     }
-    let [frames, depth] = call_stack(&classes);
+    let [frames, depth] = call_stack(classes);
     Ok(hir::Program {
-        name: program
-            .classes
-            .first()
-            .map_or_else(|| "empty".to_owned(), |class| class.name.clone()),
+        name: name.to_owned(),
         source_files,
         heap_types: classes.heap_types(),
         globals: classes.globals.clone(),
@@ -1374,5 +1380,25 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         } else {
             convert(value, from, to)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_whole_library_compiles() {
+        let program = parser::parse(lexer::tokenize("class T {}").unwrap()).unwrap();
+        let library = parser::parse_library(lexer::tokenize(LIBRARY).unwrap()).unwrap();
+        let classes = Classes::new(&program, &library).unwrap_or_else(|error| panic!("{error}"));
+        classes.request_library();
+        let program = assemble(&classes, "T", "T.java").unwrap_or_else(|error| {
+            let line = LIBRARY.lines().nth(error.line as usize - 1);
+            panic!("{error}: {}", line.unwrap_or_default());
+        });
+        assert!(program.functions.len() > 1000);
+        let module = hir::lower(&program).unwrap();
+        neon_nir::verify_module(&module).unwrap_or_else(|errors| panic!("{errors}"));
     }
 }

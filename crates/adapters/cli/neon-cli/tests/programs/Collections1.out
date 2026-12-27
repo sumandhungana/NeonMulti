@@ -1,0 +1,26 @@
+[b, c, x, y, a, d, null, a] 847truefalseyybtruefalse[c, x, z, d, a]true123753089falsea43,d32,new11,x0,c0-1,[a4, c0, d3, new1, x][x, d3, c0, a4, new1]X;C0;A4;NEW1;[sub, A4, end][X, sub, A4, end, NEW1]3[X, NEW1]true
+java.lang.IndexOutOfBoundsException: Index 9 out of bounds for length 2java.lang.IndexOutOfBoundsException: Index -1 out of bounds for length 2java.lang.IndexOutOfBoundsException: Index: 7, Size: 2java.lang.IllegalArgumentException: fromIndex(2) > toIndex(1)java.util.ConcurrentModificationExceptionjava.lang.IllegalStateExceptionjava.lang.IndexOutOfBoundsException: Index 20 out of bounds for length 3
+[]java.util.NoSuchElementExceptiontrue
+[b, c, x, y, a, d, null, a] 847truefalseyybtruefalse[c, x, z, d, a]true123753089falsea43,d32,new11,x0,c0-1,[a4, c0, d3, new1, x][x, d3, c0, a4, new1]X;C0;A4;NEW1;[sub, A4, end][X, sub, A4, end, NEW1]3[X, NEW1]true
+java.lang.IndexOutOfBoundsException: Index: 9, Size: 2java.lang.IndexOutOfBoundsException: Index: -1, Size: 2java.lang.IndexOutOfBoundsException: Index: 7, Size: 2java.lang.IllegalArgumentException: fromIndex(2) > toIndex(1)java.util.ConcurrentModificationExceptionjava.lang.IllegalStateExceptionjava.lang.IndexOutOfBoundsException: Index: 20, Size: 3
+[]java.util.NoSuchElementExceptiontrue
+[b, c, x, y, a, d, null, a] 847truefalseyybtruefalse[c, x, z, d, a]true123753089falsea43,d32,new11,x0,c0-1,[a4, c0, d3, new1, x][x, d3, c0, a4, new1]X;C0;A4;NEW1;[sub, A4, end][X, sub, A4, end, NEW1]3[X, NEW1]true
+java.lang.ArrayIndexOutOfBoundsException: Array index out of range: 9java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length 10java.lang.ArrayIndexOutOfBoundsException: 7 > 2java.lang.IllegalArgumentException: fromIndex(2) > toIndex(1)java.util.ConcurrentModificationExceptionjava.lang.IllegalStateExceptionjava.lang.ArrayIndexOutOfBoundsException: Array index out of range: 20
+[]java.util.NoSuchElementExceptiontrue
+[0, 1, 2, 3, 4] 04041232[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]19,18,17,16,14,13,11,8,7,6,[6, 7, 8, 11, 13, 16, 17, 18, 19]false115nullnulljava.util.NoSuchElementExceptionjava.util.NoSuchElementExceptionjava.util.NoSuchElementException
+[0, 1, 2, 3, 4] 04041232[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]19,18,17,16,14,13,11,8,7,6,[6, 7, 8, 11, 13, 16, 17, 18, 19]false115nullnulljava.util.NoSuchElementExceptionjava.util.NoSuchElementExceptionjava.util.NoSuchElementException
+java.lang.NullPointerException[0, 2, 4, 1, 3, 0][0, 1, 0, 2, 3, 4]0
+6Person[name=bob, age=2]truetrue[Person[name=bob, age=2], Person[name=eve, age=2], Person[name=fay, age=2], Person[name=dora, age=5], Person[name=al, age=6]]bob eve fay dora al java.util.NoSuchElementException
+[2, 8] [][4, 3, 2, 0, 1, 0]
+[{(truejava.util.EmptyStackExceptionjava.util.EmptyStackException
+[5, 1, 1, 5, 2, 6] 612201
+[1, 1, 2, 5, 5, 6]4-4[5, 5, 6, 2, 1, 1, 7, 8][ab, ab, ab][][null]true
+[77, 5, 6, 2, 1, 1, 7, 8][1, 2, 30]java.lang.UnsupportedOperationExceptionjava.lang.UnsupportedOperationExceptionjava.lang.UnsupportedOperationExceptionjava.lang.NullPointerExceptionjava.lang.NullPointerExceptionjava.lang.UnsupportedOperationExceptionjava.lang.IndexOutOfBoundsException: Index: 5 Size: 2
+1010java.util.NoSuchElementException: endjava.lang.UnsupportedOperationException: remove
+[-1, 3, 3, 5, 9][5, 3, 9, -1, 3][-2.0, -0.0, 0.0, 1.5, NaN]ehllo[C, a, b]3false2779805097283-2135631713
+[[1, 2], [3]]truefalsetrue[C, a, b, null, null][5, 0, 0, -1, 3][3, 3, 5, 9, 0, 0][3, 2, 1]true3
+2q85[-1, -1, 3, 3, 5]p-q1+2java.lang.ArrayIndexOutOfBoundsException: arraycopy: last destination index 7 out of bounds for int[5]
+n00n50n100n150n200n250n300n350n21n71n121n171n221n271n321n371n42n92n142n192n242n292n342n392n13n63n113n163n213n263n313n363n34n84n134n184n234n284n334n384
+Optional[v]Optional.empty1-1falsegenjava.util.NoSuchElementException: No value presenttruev1
+v
+nothing

@@ -201,6 +201,10 @@ impl JavaType {
                 *from == Self::Null || from.is_subtype(*to)
             }
             (Self::Loose(from), to) => *from == Self::Null || from.is_subtype(to),
+            (Self::Wildcard(..), Self::Loose(_)) => true,
+            (from, Self::Loose(to)) => {
+                *to == Self::Null || from.is_subtype(*to) || to.is_subtype(from)
+            }
             (Self::Wildcard(from, false), Self::Wildcard(to, false)) => from.is_subtype(*to),
             (Self::Wildcard(from, true), Self::Wildcard(to, true)) => to.is_subtype(*from),
             (Self::Wildcard(..), Self::Wildcard(to, false)) => *to == OBJECT,

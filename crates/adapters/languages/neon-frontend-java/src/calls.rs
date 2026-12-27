@@ -294,6 +294,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let receiver = match ty {
             JavaType::String => Receiver::Text(value),
             JavaType::Class(_) => Receiver::Object(value),
+            JavaType::Array(..) if name == "clone" => {
+                let class = self
+                    .classes
+                    .in_library("Arrays")
+                    .expect("the library has the classes that the compiler uses");
+                let class = self.classes.raw_type(class);
+                let call = ("$clone", &[][..], Given::Values(vec![ty], vec![value]));
+                return self.invoke(position, class, Receiver::None, call, expected);
+            }
             JavaType::Array(..) => {
                 return position.unsupported(format!("the method `{name}` of {ty}"));
             }
@@ -667,7 +676,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             Receiver::None => {}
             Receiver::This(this) | Receiver::Super(this) => object = Some(this),
             Receiver::Object(value) => {
-                let value = self.hold(classes.raw_type(index), value, &mut before);
+                let ty = classes.raw_type(index);
+                let value = self.hold(ty, as_type(value, ty), &mut before);
                 checked = Some(value.clone());
                 object = Some(value);
             }
@@ -823,7 +833,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         mut arguments: Vec<hir::Expression>,
     ) -> hir::Expression {
         let info = self.classes.method(method);
-        let mut choices = self.implementations(class, method);
+        let mut choices = self.implementations(self.classes.instances(class), method);
         if self.string_method(class, info).is_none()
             // Lambda expressions can implement interfaces, and not all are known yet.
             && !self.classes.list[class.0].source.is_interface
@@ -845,15 +855,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
     }
 
-    /// Lists the methods that a call can lead to, each with the classes of the objects
-    /// for which it does.
+    /// Lists the methods that a call on objects of several classes can lead to, each with the
+    /// classes for which it does.
     fn implementations(
         &self,
-        class: ClassIndex,
+        instances: Vec<ClassIndex>,
         method: (ClassIndex, usize),
     ) -> Vec<((ClassIndex, usize), Vec<ClassIndex>)> {
         let mut choices: Vec<((ClassIndex, usize), Vec<ClassIndex>)> = Vec::new();
-        for instance in self.classes.instances(class) {
+        for instance in instances {
             let Some(found) = self.classes.implementation(instance, method) else {
                 continue;
             };
@@ -890,7 +900,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 hir::Statement::Return(None),
             ],
         };
-        let mut choices = self.implementations(self.class, method);
+        let instances = self.classes.created_instances(self.class);
+        let mut choices = self.implementations(instances, method);
         if self.class == OBJECT_CLASS {
             // Arrays are objects, too. They use the methods of `Object`, which come first here
             // and last below.
@@ -951,8 +962,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         hir::Function {
             name: format!(
-                "{}.{}#{} virtual",
-                self.classes.list[self.class.0].name, info.name, method.1
+                "{}.{}#{}.{} virtual",
+                self.classes.list[self.class.0].name, info.name, method.0.0, method.1
             ),
             parameter_count,
             locals: self.hir_locals,
@@ -1054,7 +1065,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let kind = hir::ExpressionKind::TypeOf(Box::new(object));
         let index = self.hold(JavaType::Int, expression(Type::I32, kind), &mut body);
         let text = |text: &str| Some(string(&text.encode_utf16().collect::<Vec<_>>()));
-        let classes = self.classes.instances(OBJECT_CLASS).into_iter();
+        let classes = self.classes.created_instances(OBJECT_CLASS).into_iter();
         let classes = classes.map(|class| self.classes.class_type(class));
         for ty in classes
             .chain([JavaType::String])
@@ -1362,6 +1373,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if info.source.is_abstract {
             return position.semantic(format!("cannot create objects of {ty}, which is abstract"));
         }
+        self.classes.note_created(class);
         let mut statements: Vec<_> = self.initialization(class).into_iter().collect();
         let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
         let object = self.hold(ty, object, &mut statements);
@@ -1385,6 +1397,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .and_then(|body| classes.find_nested(self.class, body))
             .unwrap_or(self.class);
         let ty = classes.class_type(class);
+        self.classes.note_created(class);
         let mut statements: Vec<_> = self.initialization(class).into_iter().collect();
         let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
         let object = self.hold(ty, object, &mut statements);

@@ -3,7 +3,7 @@
 use std::fmt::{Display, LowerExp};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::array::{Reference, elements, from_parts, from_slice};
+use crate::array::{Reference, elements, from_parts, from_slice, new_like};
 use crate::{fail, print, print_error, print_utf16};
 use neon_platform::LINE_SEPARATOR;
 
@@ -140,6 +140,17 @@ pub unsafe extern "C" fn neon_java_join(left: Reference, right: Reference) -> Re
         );
     }
     from_parts(header(&STRING), [left, right])
+}
+
+/// Implements `neon_abi::runtime::JAVA_NEW_LIKE`.
+///
+/// # Safety
+///
+/// `array` must be an array of references.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_new_like(array: Reference, length: i32) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    unsafe { new_like(array, length) }
 }
 
 /// Implements `neon_abi::runtime::JAVA_SLICE`.

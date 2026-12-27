@@ -1009,6 +1009,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if let Some(superclass) = info.superclass {
             statements.extend(self.initialization(superclass));
         }
+        classes.note_created(class);
         let ty = classes.raw_type(class);
         let values = self.captured_values(&outers, &captured, position)?;
         let object = self.closure_object(ty, first_field, values, &mut statements);

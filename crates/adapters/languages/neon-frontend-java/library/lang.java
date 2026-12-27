@@ -352,6 +352,8 @@ class $Type {
     static native int identity(Object object);
     static native String type_name(Object object);
     static native void check_store(Object array, Object value);
+    // Creates an array of the same type as another one.
+    static native Object[] new_like(Object[] array, int length);
 }
 
 // The superclass of all enums. The compiler assigns the fields before it calls the
@@ -486,6 +488,18 @@ class String {
     static String valueOf(double a) { return "" + a; }
     static String valueOf(String a) { return $String.of(a); }
     static String valueOf(Object a) { return "" + a; }
+    static String join(String separator, String... parts) { return join(separator, Arrays.asList(parts)); }
+    static String join(String separator, Iterable<? extends String> parts) {
+        Objects.requireNonNull(separator);
+        StringBuilder text = new StringBuilder();
+        boolean isFirst = true;
+        for (String part : parts) {
+            if (!isFirst) text.append(separator);
+            isFirst = false;
+            text.append(part);
+        }
+        return text.toString();
+    }
     static String valueOf(char[] a) {
         int length = a.length;
         return $Text.from_chars(a);
@@ -1212,6 +1226,86 @@ final class StringBuilder {
     int lastIndexOf(String text) { return toString().lastIndexOf(text); }
     int compareTo(StringBuilder other) { return toString().compareTo(other.toString()); }
     public String toString() { return $Text.from_part(units, 0, count); }
+}
+
+interface Iterable<T> {
+    Iterator<T> iterator();
+    default void forEach(Consumer<? super T> action) {
+        Objects.requireNonNull(action);
+        for (T e : this) action.accept(e);
+    }
+}
+
+// `System.out` is known to the compiler.
+class System {
+    static int identityHashCode(Object a) { return a == null ? 0 : $Type.identity(a); }
+    static String lineSeparator() { return $Trace.line_separator(); }
+    static void arraycopy(Object source, int from, Object target, int to, int length) {
+        if (source == null || target == null) throw new NullPointerException();
+        if (source instanceof int[] a && target instanceof int[] b) {
+            check("int", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof long[] a && target instanceof long[] b) {
+            check("long", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof double[] a && target instanceof double[] b) {
+            check("double", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof char[] a && target instanceof char[] b) {
+            check("char", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof byte[] a && target instanceof byte[] b) {
+            check("byte", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof short[] a && target instanceof short[] b) {
+            check("short", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof float[] a && target instanceof float[] b) {
+            check("float", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof boolean[] a && target instanceof boolean[] b) {
+            check("boolean", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        if (source instanceof Object[] a && target instanceof Object[] b) {
+            check("object array", from, a.length, to, b.length, length);
+            if (a != b || from >= to) for (int i = 0; i < length; i++) b[to + i] = a[from + i];
+            else for (int i = length - 1; i >= 0; i--) b[to + i] = a[from + i];
+            return;
+        }
+        throw new ArrayStoreException("arraycopy: these are not arrays of the same type");
+    }
+    private static void check(String kind, int from, int a, int to, int b, int length) {
+        String problem = from < 0 ? "source index " + from + " out of bounds for " + kind + "[" + a + "]"
+                : to < 0 ? "destination index " + to + " out of bounds for " + kind + "[" + b + "]"
+                : length < 0 ? "length " + length + " is negative"
+                : from > a - length ? "last source index " + (from + length) + " out of bounds for " + kind + "[" + a + "]"
+                : to > b - length ? "last destination index " + (to + length) + " out of bounds for " + kind + "[" + b + "]" : null;
+        if (problem != null) throw new ArrayIndexOutOfBoundsException("arraycopy: " + problem);
+    }
 }
 
 // Functional interfaces of java.lang, java.util and java.util.function.

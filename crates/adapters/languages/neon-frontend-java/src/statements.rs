@@ -8,11 +8,13 @@ use crate::ast::{
     BinaryOp, Binding, Expression, ExpressionKind, ForEach, Loop, Statement, StatementKind, Switch,
     TypeName, UnaryOp,
 };
-use crate::check::{MethodChecker, Name, Result, Variable};
+use crate::calls::Given;
+use crate::check::{MethodChecker, Name, Receiver, Result, Variable};
 use crate::classes::ClassIndex;
 use crate::error::Position;
 use crate::exceptions::Exit;
 use crate::fold::{constant_value, fold, integer_value};
+use crate::generics::Context;
 use crate::types::{JavaType, OBJECT};
 use crate::values::{
     array_element, assignable, convert, expression, narrows, string, string_value, unary,
@@ -750,10 +752,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Checks a loop over the elements of an array.
     fn for_each(&mut self, statement: &'a ForEach) -> Result<Vec<hir::Statement>> {
         self.check_labels(&statement.labels, statement.body.position)?;
-        let position = statement.collection.position;
         let (collection, value) = self.expression(&statement.collection)?;
         let Some(element) = collection.element() else {
-            return position.semantic(format!("cannot loop over a value of type {collection}"));
+            return self.for_each_of(statement, collection, value);
         };
         let mut checked = Vec::new();
         let array = self.hold(collection, value, &mut checked);
@@ -783,6 +784,69 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             ];
             statements.extend(body);
             statements
+        }));
+        Ok(checked)
+    }
+
+    /// Checks a loop over the elements of an `Iterable`.
+    fn for_each_of(
+        &mut self,
+        statement: &'a ForEach,
+        collection: JavaType,
+        value: hir::Expression,
+    ) -> Result<Vec<hir::Statement>> {
+        let position = statement.collection.position;
+        let iterable = self.classes.in_library("Iterable");
+        let iterable = iterable.and_then(|class| u32::try_from(class.0).ok());
+        let is_object = !matches!(collection, JavaType::Null | JavaType::String);
+        let found = iterable
+            .filter(|_| is_object)
+            .and_then(|class| collection.as_super(class));
+        let Some(found) = found else {
+            return position.semantic(format!("cannot loop over a value of type {collection}"));
+        };
+        let element = match found.arguments.first() {
+            None => OBJECT,
+            Some(JavaType::Wildcard(bound, false) | JavaType::Loose(bound)) => **bound,
+            Some(JavaType::Wildcard(_, true)) => OBJECT,
+            Some(&ty) => ty,
+        };
+        let call = |name| (name, &[][..], Given::Values(Vec::new(), Vec::new()));
+        let receiver = Receiver::Object(value);
+        let ty = JavaType::Class(found);
+        let unknown = Context::Unknown;
+        let (iterator, value) = self.invoke(position, ty, receiver, call("iterator"), unknown)?;
+        let Some(iterator) = iterator else {
+            return position.semantic("the iterator is missing");
+        };
+        let mut checked = Vec::new();
+        let object = self.hold(iterator, value, &mut checked);
+        let receiver = || Receiver::Object(object.clone());
+        let (_, condition) =
+            self.invoke(position, iterator, receiver(), call("hasNext"), unknown)?;
+        let (next, value) = self.invoke(position, iterator, receiver(), call("next"), unknown)?;
+        let from = next.unwrap_or(element);
+
+        let before = self.state.clone();
+        let ty = match &statement.ty {
+            Some(ty) => self.resolve(ty)?,
+            None => element,
+        };
+        let value = self.assignable(value, from, ty, statement.position)?;
+        let variable = self.declare(&statement.name, statement.position, ty, statement.is_final)?;
+        self.assign(variable);
+        let id = self.push_target(&statement.labels, TargetKind::Loop(None));
+        let mut body = vec![hir::Statement::Declare(variable, Some(value))];
+        body.extend(self.body(&statement.body)?);
+        let at_break = self.targets.pop().and_then(|target| target.at_break);
+        // There may be no elements.
+        self.state = merge(before, at_break);
+        checked.push(hir::Statement::Loop(hir::Loop {
+            id,
+            condition: Some(condition),
+            is_condition_last: false,
+            body,
+            update: Vec::new(),
         }));
         Ok(checked)
     }

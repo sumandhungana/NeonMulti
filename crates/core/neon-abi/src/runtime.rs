@@ -148,6 +148,10 @@ pub const JAVA_ARGUMENTS: RuntimeFunction = java("neon_java_arguments", &[I32], 
 /// Joins two strings, neither of which is null, into a new one.
 pub const JAVA_JOIN: RuntimeFunction = java("neon_java_join", &[Ref, Ref], Ref);
 
+/// Creates an array of references that are null (array, length), with the type of a given
+/// array of references. The length must not be negative.
+pub const JAVA_NEW_LIKE: RuntimeFunction = java("neon_java_new_like", &[Ref, I32], Ref);
+
 /// Copies part of a string (offset, length), which must be within it.
 pub const JAVA_SLICE: RuntimeFunction = java("neon_java_slice", &[Ref, I32, I32], Ref);
 
@@ -232,6 +236,7 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_IDENTITY,
     JAVA_ARGUMENTS,
     JAVA_JOIN,
+    JAVA_NEW_LIKE,
     JAVA_SLICE,
     JAVA_FROM_CHARS,
     JAVA_FROM_PART,

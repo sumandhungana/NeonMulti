@@ -29,6 +29,12 @@ To install and use it, see [getting-started.md](getting-started.md).
   `InputMismatchException`, `ConcurrentModificationException` and `EmptyStackException`.
 - Generic classes, interfaces, records and methods, with bounds, wildcards, raw types, `<>`
   and inferred type arguments; `Comparable`.
+- Collections: `List`, `ArrayList`, `LinkedList`, `Stack`, `Queue`, `Deque`, `ArrayDeque`,
+  `PriorityQueue`, `Map`, `HashMap`, `LinkedHashMap`, `TreeMap`, `Set`, `HashSet`,
+  `LinkedHashSet`, `TreeSet`, `Iterator`, `ListIterator`, `Optional`, `Collections`,
+  `Arrays`, `List.of` and the like, and `for` over anything `Iterable`. Hash tables have
+  the same order as in Java.
+- `System.arraycopy`, `clone` of arrays and `String.join`.
 - Lambda expressions, method references and anonymous classes, which can use the variables
   and the object around them; the functional interfaces of `java.util.function`,
   `Runnable`, `Callable`, and `Comparator` with `comparing`, `thenComparing`, `reversed` and
@@ -75,6 +81,13 @@ Everything else is reported as "not supported yet" with its position.
   it eventually; see [ADR 11](adr/0011-allocate-without-freeing.md).
 - A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
   not name the modules of the classes.
+- Streams, `String.format`, `split`, views such as `subMap` and `headSet`, and the
+  concurrent collections are missing.
+- `Map.of` and `Set.of` have the order in which the elements are given. Java's order
+  differs between runs.
+- A `HashMap` with very many colliding keys can have another order than in Java, which
+  then uses trees. `Stack` extends `ArrayList` instead of `Vector`.
+- Programs with many collections take two to four seconds to compile.
 - Inner classes without `static`, local classes, and anonymous classes with `<>` are
   missing.
 - Each evaluation of a lambda expression creates an object, also where Java reuses one.
@@ -116,7 +129,7 @@ Everything else is reported as "not supported yet" with its position.
 | J6a (done) | Numbers and other primitive values as objects | J4 |
 | J6b (done) | Generic classes and methods | J6a |
 | J6c (done) | Lambdas, method references, anonymous classes | J6b |
-| J6d | Core collections, and `for` over them | J5 and J6b |
+| J6d (done) | Core collections, and `for` over them | J5 and J6b |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run
 for long, and can be added at any point after J4.

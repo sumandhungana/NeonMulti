@@ -197,6 +197,7 @@ mod tests {
             java::neon_java_upper,
             java::neon_java_lower,
         ];
+        let _: unsafe extern "C" fn(Reference, i32) -> Reference = java::neon_java_new_like;
         let _: extern "C" fn(i64) -> Reference = java::neon_java_text_i64;
         let _: extern "C" fn(f32) -> Reference = java::neon_java_text_f32;
         let _: extern "C" fn(f64) -> Reference = java::neon_java_text_f64;
@@ -245,6 +246,7 @@ mod tests {
                 ("neon_java_identity", &[Ref], Some(I32)),
                 ("neon_java_arguments", &[I32], Some(Ref)),
                 ("neon_java_join", &[Ref, Ref], Some(Ref)),
+                ("neon_java_new_like", &[Ref, I32], Some(Ref)),
                 ("neon_java_slice", &[Ref, I32, I32], Some(Ref)),
                 ("neon_java_from_chars", &[Ref], Some(Ref)),
                 ("neon_java_from_part", &[Ref, I32, I32], Some(Ref)),

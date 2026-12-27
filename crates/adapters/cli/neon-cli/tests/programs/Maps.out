@@ -1,0 +1,38 @@
+{over=1, watches=1, quick=2, lazy=1, another=1, jumps=1, while=1, brown=1, fox=2, the=3, and=1, cat=1, from=1, afar=1, dog=1} 153null7truetrue704724045
+3null1null1null5nullfalsetrue34nullnull1nullfalse
+over1 zebra1 watches1 quick2 ant4 lazy1 another1 jumps1 cow8 while1 brown1 the11 and1 cat1 from1 afar1 
+[over, watches, ant, lazy, another, cow, the, and, from, afar][2, 2, 8, 2, 2, 16, 22, 2, 2, 2][over=2, watches=2, ant=8, lazy=2, another=2, cow=16, the=22, and=2, from=2, afar=2]truetrue
+java.util.ConcurrentModificationExceptionjava.util.ConcurrentModificationExceptionjava.lang.IllegalStateException
+{}true
+{the=3, quick=2, brown=1, fox=2, jumps=1, over=1, lazy=1, dog=1, and=1, cat=1, while=1, another=1, watches=1, from=1, afar=1} 153null7truetrue704724045
+3null1null1null5nullfalsetrue34nullnull1nullfalse
+the11 quick2 brown1 jumps1 over1 lazy1 and1 cat1 while1 another1 watches1 from1 afar1 zebra1 cow8 ant4 
+[the, over, lazy, and, another, watches, from, afar, cow, ant][22, 2, 2, 2, 2, 2, 2, 2, 16, 8][the=22, over=2, lazy=2, and=2, another=2, watches=2, from=2, afar=2, cow=16, ant=8]truetrue
+java.util.ConcurrentModificationExceptionjava.util.ConcurrentModificationExceptionjava.lang.IllegalStateException
+{}true
+{afar=1, and=1, another=1, brown=1, cat=1, dog=1, fox=2, from=1, jumps=1, lazy=1, over=1, quick=2, the=3, watches=1, while=1} 153null7truetrue704724045
+3null1null1null5nullfalsetrue34nullnull1nullfalse
+afar1 and1 another1 ant4 brown1 cat1 cow8 from1 jumps1 lazy1 over1 quick2 the11 watches1 while1 zebra1 
+[afar, and, another, ant, cow, from, lazy, over, the, watches][2, 2, 2, 8, 16, 2, 2, 2, 22, 2][afar=2, and=2, another=2, ant=8, cow=16, from=2, lazy=2, over=2, the=22, watches=2]truetrue
+java.util.ConcurrentModificationExceptionjava.util.ConcurrentModificationExceptionjava.lang.IllegalStateException
+{}true
+{the=3, fox=2, dog=1, cat=1, and=1, over=1, lazy=1, from=1, afar=1, while=1, quick=2, jumps=1, brown=1, watches=1, another=1} 153null7truetrue704724045
+3null1null1null5nullfalsetrue34nullnull1nullfalse
+the11 cow8 cat1 ant4 and1 over1 lazy1 from1 afar1 zebra1 while1 quick2 jumps1 brown1 watches1 another1 
+[the, cow, ant, and, over, lazy, from, afar, watches, another][22, 16, 8, 2, 2, 2, 2, 2, 2, 2][the=22, cow=16, ant=8, and=2, over=2, lazy=2, from=2, afar=2, watches=2, another=2]truetrue
+java.util.ConcurrentModificationExceptionjava.util.ConcurrentModificationExceptionjava.lang.IllegalStateException
+{}true
+{1073741824=l, null=null, -5000015=-5, 3=l, 16000048=16, 31000093=31, 21913098=l, 10000030=10, 72.9=72.9, 1000003=1, 22000066=22, 63886=l, true=x, 8.100000000000001=8.100000000000001, 1303=l, 19000057=19, 26=l, -2000006=-2, 37000111=37, text=0, 2.7=2.7, 34000102=34, 447206=l, 13000039=13, Point[x=3, y=4]=point, 0.9000000000000001=0.9000000000000001, [1, 2]=list, 0.1=0.1, 3130442=l, 9126=l, 0.30000000000000004=0.30000000000000004, [s, t]=1.0, 153391689=l, 4000012=4, 25000075=25, 24.300000000000004=24.300000000000004, x=true, 186=l, 7000021=7, 28000084=28}
+[0, 256, 4, 133, 135, 8, 139, 140, 143, 16, 144, 146, 21, 22, 153, 158, 31, 34, 36, 165, 42, 46, 50, 185, 61, 189, 190, 64, 67, 196, 197, 198, 70, 199, 200, 208, 84, 213, 88, 92, 221, 95, 226, 98, 99, 227, 100, 228, 232, 234, 235, 236, 239, 240, 113, 114, 117, 120, 123, 124]60
+[4, 8, 16, 31]false[33, 17, 1, 49, 100]true200falsetrue[33, 17, 1, 49, 65, 100]
+{c0=0, c6=3, c3=6, c1=2, c7=5, c5=1, c2=4, c8=7}7null
+100 1209=v11499101null7=v231=v15420998
+[c0, c1, c2, c3, c5, c6, c7, c8]c0c8c3c3c0
+c8c7c6c5c3c2c1
+{e=1, a=3, f=1}1{a=3, f=1, e=1}
+{RED=[rose, tomato], GREEN=[leaf], BLUE=[sky, sea]}
+{k=1}{k=1}java.lang.UnsupportedOperationExceptionjava.lang.UnsupportedOperationExceptionjava.lang.IllegalArgumentException: duplicate key: ajava.lang.IllegalArgumentException: duplicate element: 1truetruetruee=2{1={2=3}}
+[three=3, two=2, one=1][one=1, three=3, two=2]
+50021 -3735434897092061364
+{a={b=6}}6
+{self=(this Map)}

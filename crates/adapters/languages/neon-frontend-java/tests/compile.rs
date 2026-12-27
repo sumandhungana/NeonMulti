@@ -866,14 +866,14 @@ fn reports_unsupported_features_instead_of_guessing() {
             "int[] a = {}; String s = \"\" + a;",
             "joining int[] to text",
         ),
-        ("int[] a = {}; a.clone();", "the method `clone` of int[]"),
         ("\"a\".split(\",\");", "the method `String.split`"),
         ("i = $String.units(\"\");", "the method `$String.units`"),
         ("new Thread();", "the class `Thread`"),
         (
-            "java.util.List<String> s = null;",
-            "the class `java.util.List`",
+            "java.util.stream.Stream<String> s = null;",
+            "the class `java.util.stream.Stream`",
         ),
+        ("new java.util.ArrayList<T>().stream();", "the method"),
         ("new String(i, l);", "`new String(int, long)`"),
         (
             "final int x; while (b) x = 1;",
@@ -1600,6 +1600,65 @@ fn rejects_invalid_functions() {
         ("class T { void f() { () -> {}; } }", "not a statement"),
     ] {
         assert_rejected(compile_file(source), Syntax, about);
+    }
+}
+
+#[test]
+fn accepts_collections() {
+    assert_accepted(&[
+        "class T { int f(List<Integer> l, Map<String, List<Integer>> m) { int n = 0; for (int i : l) n += i; for (var e : m.entrySet()) for (Integer i : e.getValue()) n += e.getKey().length() * i; for (Object o : (Collection) l) n++; return n; } }",
+        "class T<A> implements Iterable<A> { List<A> l = new ArrayList<>(); public Iterator<A> iterator() { return l.iterator(); } static <X extends Iterable<? extends Number>> double g(X x) { double d = 0; for (Number n : x) d += n.doubleValue(); return d; } double h() { return g(List.of(1, 2.5)); } }",
+        "class T { void f() { Map<Integer, String> m = new TreeMap<>(Comparator.reverseOrder()); m.put(1, \"a\"); List<Map.Entry<Integer, String>> l = new ArrayList<>(m.entrySet()); l.sort(Map.Entry.comparingByValue()); l.sort((a, b) -> b.getKey() - a.getKey()); Collections.sort(new ArrayList<>(m.values())); } }",
+        "class T { int[] f(int[] a) { int[] b = a.clone(); int[][] c = {a, b}; String[] s = new String[] {\"a\"}.clone(); Arrays.sort(s, Comparator.comparing(x -> x.length())); return c.clone()[0]; } }",
+        "class T { Set<String> s = new HashSet<>(Arrays.asList(\"a\", \"b\")); Deque<int[]> d = new ArrayDeque<>(); Queue<Integer> q = new LinkedList<>(); void f() { d.push(new int[] {1, 2}); int x = d.pop()[0]; q.add(x); s.removeIf(String::isEmpty); x = q.poll() + s.size(); } }",
+        "class T { Map<Character, Integer> c = new HashMap<>(); void f(String s) { for (char x : s.toCharArray()) c.put(x, c.getOrDefault(x, 0) + 1); c.forEach((k, v) -> System.out.println(k + v)); int best = Collections.max(c.values()); } }",
+        "class T { Iterator<String> i = new Iterator<String>() { public boolean hasNext() { return false; } public String next() { return null; } }; List<? super Integer> l = new ArrayList<Number>(); void f() { l.add(1); Object o = l.get(0); List<String> e = Collections.emptyList(); Optional<Integer> x = Optional.of(1).map(y -> y + 1); } }",
+        "class T { java.util.List<java.lang.Integer> l = new java.util.ArrayList<>(); int n = java.util.Arrays.asList(1).size(); java.util.function.Function<String, Integer> f = java.lang.Integer::parseInt; }",
+        "class T { static int f(Iterable<String> all) { for (final String s : all) { if (s == null) continue; return s.length(); } return 0; } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_uses_of_collections() {
+    for (source, about) in [
+        (
+            "class T { void f(List<String> l) { for (int s : l) { } } }",
+            "cannot convert String to int",
+        ),
+        (
+            "class T { void f(Map<String, String> m) { for (var e : m) { } } }",
+            "cannot loop over",
+        ),
+        (
+            "class T { void f(String s) { for (char c : s) { } } }",
+            "cannot loop over",
+        ),
+        (
+            "class T { void f() { for (Object o : null) { } } }",
+            "cannot loop over",
+        ),
+        (
+            "class T { void f(List<Integer> l) { int x; for (int i : l) x = i; l.add(x); } }",
+            "might not have been assigned",
+        ),
+        (
+            "class T { List<Object> l = new ArrayList<String>(); }",
+            "cannot convert ArrayList<String> to List<Object>",
+        ),
+        (
+            "class T { int f(List<String> l) { return l.get(0); } }",
+            "cannot convert String to int",
+        ),
+        (
+            "class T implements Iterable<String> { }",
+            "implement the method `iterator`",
+        ),
+        (
+            "class T { Object o = new List<String>(); }",
+            "which is abstract",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
     }
 }
 

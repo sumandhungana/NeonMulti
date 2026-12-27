@@ -15,7 +15,7 @@ use crate::generics::{self, Side};
 use crate::types::{self, ClassType, JavaType, OBJECT, VariableType};
 
 /// The position of a class in [`Classes::list`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ClassIndex(pub(crate) usize);
 
 /// The class `Object`.
@@ -160,6 +160,8 @@ pub(crate) struct Classes<'a> {
     /// The types of the arrays that the program creates.
     pub(crate) arrays: RefCell<Vec<JavaType>>,
     pub(crate) lambdas: RefCell<Vec<LambdaClass>>,
+    /// Whether the code so far creates objects of each class.
+    created: RefCell<Vec<bool>>,
     /// Functions that were compiled along with the code around them.
     kept: RefCell<HashMap<usize, hir::Function>>,
     /// What to compile, in the order of the functions' indices.
@@ -189,6 +191,7 @@ impl<'a> Classes<'a> {
                     .collect(),
             ),
             lambdas: RefCell::new(Vec::new()),
+            created: RefCell::new(Vec::new()),
             kept: RefCell::new(HashMap::new()),
             functions: RefCell::new(Vec::new()),
         };
@@ -262,6 +265,8 @@ impl<'a> Classes<'a> {
             classes.check_declared_types(index)?;
             classes.check_overrides(index)?;
         }
+        *classes.created.borrow_mut() = vec![false; classes.list.len()];
+        classes.note_created(OBJECT_CLASS);
         classes.evaluate_constants();
         classes.request_program();
         classes.allocate_globals();
@@ -1187,6 +1192,9 @@ impl<'a> Classes<'a> {
     /// not abstract implements all abstract methods.
     fn check_overrides(&self, index: ClassIndex) -> Result<(), JavaError> {
         let class = &self.list[index.0];
+        if class.is_library {
+            return Ok(());
+        }
         let ancestors = || {
             class
                 .ancestors
@@ -1207,7 +1215,7 @@ impl<'a> Classes<'a> {
                     && self.signature(index, inherited_source) == signature
                     && !inherited.is_private
                     && !(method.is_private && method.is_static);
-                if !is_same || class.is_library {
+                if !is_same {
                     continue;
                 }
                 is_overriding = true;
@@ -1309,6 +1317,19 @@ impl<'a> Classes<'a> {
         Ok(())
     }
 
+    /// Remembers that the program creates objects of a class.
+    pub(crate) fn note_created(&self, class: ClassIndex) {
+        self.created.borrow_mut()[class.0] = true;
+    }
+
+    /// Lists those of the [instances](Self::instances) of a class that the code so far creates.
+    pub(crate) fn created_instances(&self, class: ClassIndex) -> Vec<ClassIndex> {
+        let created = self.created.borrow();
+        let mut instances = self.instances(class);
+        instances.retain(|instance| created[instance.0]);
+        instances
+    }
+
     /// Lists the classes, including the given one, whose objects a reference to a class
     /// can refer to.
     pub(crate) fn instances(&self, class: ClassIndex) -> Vec<ClassIndex> {
@@ -1350,6 +1371,7 @@ impl<'a> Classes<'a> {
             | "EmptyStackException"
             | "Objects" => "java.util.",
             "IOException" | "FileNotFoundException" | "UncheckedIOException" => "java.io.",
+            _ if Some(class) >= self.in_library("Iterator") => "java.util.",
             _ => "java.lang.",
         };
         format!("{package}{}", info.name.replace('.', "$"))
@@ -1425,6 +1447,22 @@ impl<'a> Classes<'a> {
             let methods = class.methods.iter().filter(|method| !method.is_abstract);
             for method in methods.chain(constructors) {
                 self.callee(index, method);
+            }
+        }
+    }
+
+    /// Requests all code of the library, which otherwise is only compiled when it is used.
+    #[cfg(test)]
+    pub(crate) fn request_library(&self) {
+        for (index, class) in self.list.iter().enumerate() {
+            let has_constructors = !class.source.constructors.is_empty();
+            let constructors = class.constructors.iter().filter(|_| has_constructors);
+            let methods = class.methods.iter().filter(|method| !method.is_abstract);
+            for method in methods.chain(constructors) {
+                self.callee(ClassIndex(index), method);
+            }
+            if !class.source.is_abstract {
+                self.note_created(ClassIndex(index));
             }
         }
     }
@@ -1573,8 +1611,10 @@ impl<'a> Classes<'a> {
         path: &[String],
         from: ClassIndex,
     ) -> Option<(ClassIndex, usize)> {
-        let mut class = self.find(path.first()?, from)?;
-        let mut count = 1;
+        let (mut class, mut count) = match self.find(path.first()?, from) {
+            Some(class) => (class, 1),
+            None => self.find_in_package(path)?,
+        };
         while let Some(name) = path.get(count) {
             if self.find_field(class, name).is_some() {
                 break;
@@ -1586,6 +1626,18 @@ impl<'a> Classes<'a> {
             count += 1;
         }
         Some((class, count))
+    }
+
+    /// Finds a class of the library by its full name.
+    fn find_in_package(&self, path: &[String]) -> Option<(ClassIndex, usize)> {
+        let names: Vec<&str> = path.iter().map(String::as_str).collect();
+        let count = match names[..] {
+            ["java", "util", "function", _, ..] => 3,
+            ["java", "lang" | "util" | "io", _, ..] => 2,
+            _ => return None,
+        };
+        let class = self.in_library(names[count])?;
+        (!names[count].starts_with('$')).then_some((class, count + 1))
     }
 
     /// Finds a field that a class has or inherits, with the class that declares it.

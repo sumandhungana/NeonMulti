@@ -45,6 +45,18 @@ pub extern "C" fn neon_allocate_array(length: i64, element_size: i64, header: i6
     Some(array)
 }
 
+/// Creates an array of references that are null, with the header of another array.
+///
+/// # Safety
+///
+/// `array` must refer to an array.
+pub(crate) unsafe fn new_like(array: Reference, length: i32) -> Reference {
+    // SAFETY: guaranteed by the caller.
+    let header = unsafe { array?.as_ref().header };
+    let size = i64::try_from(size_of::<Reference>()).unwrap_or(i64::MAX);
+    neon_allocate_array(length.max(0).into(), size, header)
+}
+
 /// Creates an array with the given header and elements, which must not contain padding.
 pub(crate) fn from_slice<T: Copy>(header: i64, elements: &[T]) -> Reference {
     from_parts(header, [elements])
