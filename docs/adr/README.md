@@ -22,6 +22,7 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [14](0014-types-and-virtual-calls.md) | Types are numbered, and virtual calls choose between known methods | Accepted |
 | [15](0015-exceptions-by-checking.md) | Exceptions are returned and checked, not unwound | Accepted |
 | [16](0016-generics-by-erasure.md) | Generic code is compiled once, for erased types | Accepted |
+| [17](0017-garbage-collection.md) | Free memory with a precise collector that does not move objects | Accepted |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 

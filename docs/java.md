@@ -159,7 +159,8 @@ Everything else is reported as "not supported yet" with its position.
 | J7c (done) | Streams, `import static` | J6 |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run
-for long, and can be added at any point after J4.
+for long, and can be added at any point after J4. [ADR 17](adr/0017-garbage-collection.md)
+proposes one.
 
 ## Testing
 
