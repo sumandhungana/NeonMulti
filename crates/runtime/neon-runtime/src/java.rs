@@ -354,16 +354,23 @@ pub extern "C" fn neon_java_read_line() -> Reference {
     }
 }
 
+/// The beginning of 2026, when all programs start for which a seed decides about turns.
+const FIRST_DAY: i64 = 1_767_225_600_000;
+
 /// Implements `neon_abi::runtime::JAVA_MILLIS`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_java_millis() -> i64 {
-    neon_platform::milliseconds()
+    neon_scheduler::time().map_or_else(neon_platform::milliseconds, |time| {
+        FIRST_DAY.saturating_add_unsigned(time / 1_000_000)
+    })
 }
 
 /// Implements `neon_abi::runtime::JAVA_NANOS`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_java_nanos() -> i64 {
-    neon_platform::nanoseconds()
+    neon_scheduler::time().map_or_else(neon_platform::nanoseconds, |time| {
+        i64::try_from(time).unwrap_or(i64::MAX)
+    })
 }
 
 /// Implements `neon_abi::runtime::JAVA_EXIT`.

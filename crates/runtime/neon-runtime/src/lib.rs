@@ -250,6 +250,14 @@ mod tests {
         let _: extern "C" fn(i32, i32) -> i32 = thread::neon_thread_interrupted;
         let _: extern "C" fn(i32) -> i32 = thread::neon_thread_state;
         let _: extern "C" fn() -> i32 = thread::neon_pause_requested;
+        let _: extern "C" fn(Reference) = thread::neon_monitor_enter;
+        let _: [extern "C" fn(Reference) -> i32; 2] =
+            [thread::neon_monitor_exit, thread::neon_monitor_held];
+        let _: extern "C" fn(Reference, i64) -> i32 = thread::neon_monitor_wait;
+        let _: extern "C" fn(Reference, i32) -> i32 = thread::neon_monitor_notify;
+        let _: extern "C" fn(i32) = thread::neon_class_begin;
+        let _: extern "C" fn(i32, i32) = thread::neon_class_end;
+        let _: extern "C" fn(i32) -> i32 = thread::neon_class_wait;
         let _: extern "C" fn() = neon_overflow;
         let _: [unsafe extern "C" fn(Reference); 3] = [
             java::neon_java_print_string,
@@ -355,6 +363,14 @@ mod tests {
                 ("neon_thread_interrupted", &[I32, I32], Some(I32)),
                 ("neon_thread_state", &[I32], Some(I32)),
                 ("neon_thread_finish", &[], None),
+                ("neon_monitor_enter", &[Ref], None),
+                ("neon_monitor_exit", &[Ref], Some(I32)),
+                ("neon_monitor_wait", &[Ref, I64], Some(I32)),
+                ("neon_monitor_notify", &[Ref, I32], Some(I32)),
+                ("neon_monitor_held", &[Ref], Some(I32)),
+                ("neon_class_begin", &[I32], None),
+                ("neon_class_end", &[I32, I32], None),
+                ("neon_class_wait", &[I32], Some(I32)),
             ]
         );
     }

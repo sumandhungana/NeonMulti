@@ -95,7 +95,7 @@ state of a thread was either in a thread-local variable or passed to each functi
 | Step | Adds | Finished when |
 |---|---|---|
 | T1 (done) | `Thread` with `start`, `join`, `sleep`, `interrupt` and daemons; taking turns; a collector for several threads | Existing programs pass when compiled as if they had threads, also with a collection and a change of turns at every safepoint |
-| T2 | `synchronized`, `wait` and `notify`, `volatile`, classes that several threads initialize | Programs with known results pass with many orders of turns |
+| T2 (done) | `synchronized`, `wait` and `notify`, `volatile`, classes that several threads initialize | Programs with known results pass with many orders of turns |
 | T3 | From `java.util.concurrent`: executors, futures, atomic variables, locks, `ConcurrentHashMap` | The same |
 | T4 | Threads at the same time (B), after an ADR of its own | A calculation gets faster with more threads |
 
@@ -108,6 +108,15 @@ state of a thread was either in a thread-local variable or passed to each functi
   passes in small steps as well, so that everything can be repeated.
 - All programs of the tests also run next to another thread, with a collection at each
   allocation.
+
+### Notes on T2
+
+- A lock costs about 60 ns if no other thread wants it, compared with 11 ns in Java. One that
+  is given up goes directly to the thread that has waited for the longest time.
+- `volatile` needs nothing, as long as threads take turns: other threads only run during
+  calls that the compiler does not look into.
+- With a seed, programs only see the time that passes for them, and end with a message if all
+  threads wait for each other. This also helps to find mistakes in programs.
 
 ## Answers of the project owner
 

@@ -2,7 +2,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use neon_scheduler::{State, ThreadId};
+use neon_scheduler::{State, ThreadId, Waited};
 
 use crate::array::Reference;
 
@@ -83,6 +83,7 @@ pub extern "C" fn neon_thread_state(thread: i32) -> i32 {
         State::Ended => 0,
         State::Active => 1,
         State::Waiting { has_limit } => 2 + i32::from(has_limit),
+        State::Blocked => 4,
     }
 }
 
@@ -90,4 +91,68 @@ pub extern "C" fn neon_thread_state(thread: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_thread_finish() {
     neon_scheduler::finish();
+}
+
+// A reference to a lock must be to a managed object or null, which does nothing. Only its
+// address matters.
+
+/// Implements `neon_abi::runtime::MONITOR_ENTER`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_monitor_enter(object: Reference) {
+    if let Some(object) = object {
+        neon_scheduler::enter(object.cast());
+    }
+}
+
+/// Implements `neon_abi::runtime::MONITOR_EXIT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_monitor_exit(object: Reference) -> i32 {
+    object
+        .is_some_and(|object| neon_scheduler::exit(object.cast()))
+        .into()
+}
+
+/// Implements `neon_abi::runtime::MONITOR_WAIT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_monitor_wait(object: Reference, nanoseconds: i64) -> i32 {
+    let limit = u64::try_from(nanoseconds).ok();
+    match object.map(|object| neon_scheduler::wait(object.cast(), limit)) {
+        Some(Waited::Done) => 0,
+        Some(Waited::Interrupted) => 1,
+        Some(Waited::NotOwner) | None => 2,
+    }
+}
+
+/// Implements `neon_abi::runtime::MONITOR_NOTIFY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_monitor_notify(object: Reference, is_for_all: i32) -> i32 {
+    object
+        .is_some_and(|object| neon_scheduler::notify(object.cast(), is_for_all != 0))
+        .into()
+}
+
+/// Implements `neon_abi::runtime::MONITOR_HELD`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_monitor_held(object: Reference) -> i32 {
+    object
+        .is_some_and(|object| neon_scheduler::holds(object.cast()))
+        .into()
+}
+
+/// Implements `neon_abi::runtime::CLASS_BEGIN`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_class_begin(class: i32) {
+    neon_scheduler::begin_class(class.cast_unsigned());
+}
+
+/// Implements `neon_abi::runtime::CLASS_END`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_class_end(class: i32, has_failed: i32) {
+    neon_scheduler::end_class(class.cast_unsigned(), has_failed != 0);
+}
+
+/// Implements `neon_abi::runtime::CLASS_WAIT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_class_wait(class: i32) -> i32 {
+    (!neon_scheduler::wait_for_class(class.cast_unsigned())).into()
 }

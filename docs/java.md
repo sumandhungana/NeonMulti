@@ -48,9 +48,11 @@ To install and use it, see [getting-started.md](getting-started.md).
   what is needed, in the same order as in Java, and those of numbers create no objects for
   them.
 - Threads: `Thread` with `start`, `join`, `sleep`, `interrupt`, daemons, states and handlers for
-  exceptions that nothing catches. They take turns, so they do not make a calculation
+  exceptions that nothing catches; `synchronized`, `volatile`, `wait`, `notify` and
+  `notifyAll`. They take turns, so they do not make a calculation
   faster; see [ADR 18](adr/0018-threads.md).
 - `import static`, and type variables in `throws`.
+- `Name.class` and `getClass`, for comparisons and names.
 - `System.arraycopy`, `clone` of arrays, `String.join` and `StringJoiner`.
 - Lambda expressions, method references and anonymous classes, which can use the variables
   and the object around them; the functional interfaces of `java.util.function`,
@@ -91,6 +93,19 @@ To install and use it, see [getting-started.md](getting-started.md).
 - Exceptions that nothing catches end the program with a stack trace and exit code 1.
 
 Everything else is reported as "not supported yet" with its position.
+
+### Finding mistakes with threads
+
+With the environment variable `NEON_TURNS` set to a number, that number decides when threads
+take turns. The same one always leads to the same order, so a mistake that happens once
+happens every time:
+
+```sh
+neon build Main.java
+for seed in 1 2 3 4 5; do NEON_TURNS=$seed ./Main; done
+```
+
+The program also ends with a message if all threads wait for each other.
 
 ## Known differences
 
@@ -140,9 +155,9 @@ Everything else is reported as "not supported yet" with its position.
   which Java permits.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
 - Endless recursion crashes instead of throwing `StackOverflowError`.
-- `synchronized`, `volatile`, `wait`, `notify` and `java.util.concurrent` are missing. If two
-  threads use a class for the first time at once, the second one does not wait until it is
-  initialized.
+- `java.util.concurrent` is missing.
+- Of `Class`, there are only the methods for names and kinds, and `getClass` does not work for
+  arrays.
 - A thread only lets others run in loops, and when it waits. Programs should not rely on
   that, since it will change: they need everything that Java requires for shared data.
 - Final variables cannot be assigned in loops, so a few valid programs are rejected.

@@ -6,8 +6,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use neon_scheduler::{
-    State, ThreadId, current, decide_turns, finish, interrupt, is_interrupted, join, pause, sleep,
-    start, state,
+    State, ThreadId, Waited, begin_class, current, decide_turns, end_class, enter, exit, finish,
+    holds, interrupt, is_interrupted, join, notify, pause, sleep, start, state, wait,
+    wait_for_class,
 };
 
 static EVENTS: Mutex<Vec<(u32, &str)>> = Mutex::new(Vec::new());
@@ -60,6 +61,29 @@ fn threads_take_turns_and_wait_for_each_other() {
     interrupt(ThreadId(1));
     assert!(sleep(1));
     assert!(!sleep(1));
+
+    // Locks count how often a thread entered them.
+    let object = neon_gc::allocate(16, 0).unwrap();
+    assert!(!holds(object) && !exit(object) && !notify(object, true));
+    assert_eq!(wait(object, Some(1)), Waited::NotOwner);
+    enter(object);
+    enter(object);
+    assert!(exit(object) && holds(object));
+    // Nobody sends a message, but the time passes. The lock is held again then.
+    assert_eq!(wait(object, Some(5)), Waited::Done);
+    assert!(holds(object));
+    interrupt(ThreadId(1));
+    assert_eq!(wait(object, None), Waited::Interrupted);
+    assert!(notify(object, false) && exit(object) && !holds(object));
+
+    // The thread that initializes a class does not wait for itself.
+    begin_class(7);
+    assert!(wait_for_class(7));
+    end_class(7, false);
+    assert!(wait_for_class(7));
+    begin_class(8);
+    end_class(8, true);
+    assert!(!wait_for_class(8));
 
     finish();
     assert_eq!(state(ThreadId(1)), State::Ended);

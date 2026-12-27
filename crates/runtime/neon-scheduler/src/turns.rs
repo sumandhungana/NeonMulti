@@ -1,6 +1,7 @@
 //! Decides whose turn it is.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -33,6 +34,8 @@ pub enum State {
         /// Whether it continues by itself at some time.
         has_limit: bool,
     },
+    /// It waits for a lock.
+    Blocked,
     /// It has ended, or there never was one.
     Ended,
 }
@@ -45,6 +48,12 @@ enum Cause {
     Join(ThreadId),
     /// For the end of all threads that the program has to wait for.
     Finish,
+    /// For a lock, which it will hold this many times.
+    Lock(Key, u32),
+    /// For a message about an object.
+    Notification(Key),
+    /// For the end of the initialization of a class.
+    Class(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +70,37 @@ enum Activity {
     Outside,
 }
 
+/// Identifies an object that is used as a lock, by its address. Objects do not move, and those
+/// that a thread waits for or holds are not freed.
+type Key = usize;
+
+/// A fast hash for addresses, which are different enough by themselves.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(byte.into());
+        }
+    }
+
+    fn write_usize(&mut self, number: usize) {
+        let mixed = (self.0 ^ number as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ mixed >> 32;
+    }
+}
+
+struct Lock {
+    owner: ThreadId,
+    /// How many times the owner entered it.
+    count: u32,
+}
+
 struct Thread {
     /// The object that represents the thread. The first element of the thread's stack of
     /// references keeps it alive.
@@ -71,6 +111,8 @@ struct Thread {
     is_interrupted: bool,
     is_daemon: bool,
     has_ended: bool,
+    /// When it began to wait, compared with others.
+    waiting_since: u64,
 }
 
 struct Threads {
@@ -86,6 +128,16 @@ struct Threads {
     time: u64,
     /// How many calls of [`pause`] are left until the next change of turns in that case.
     pauses: u32,
+    /// The locks that a thread holds.
+    locks: HashMap<Key, Lock, BuildHasherDefault<KeyHasher>>,
+    /// How many threads wait for one of them.
+    waiting_for_locks: usize,
+    /// The threads that initialize classes, by the numbers of these.
+    classes: HashMap<u32, ThreadId>,
+    /// The classes whose initialization failed.
+    failed_classes: HashSet<u32>,
+    /// How many times threads began to wait.
+    waits: u64,
 }
 
 static THREADS: Mutex<Option<Threads>> = Mutex::new(None);
@@ -106,6 +158,11 @@ fn lock() -> Guard {
             random: None,
             time: 0,
             pauses: 0,
+            locks: HashMap::default(),
+            waiting_for_locks: 0,
+            classes: HashMap::new(),
+            failed_classes: HashSet::new(),
+            waits: 0,
         }
     });
     threads
@@ -124,6 +181,7 @@ impl Thread {
             is_interrupted: false,
             is_daemon,
             has_ended: false,
+            waiting_since: 0,
         }
     }
 }
@@ -194,6 +252,10 @@ impl Threads {
         if let Some(id) = self.ready.remove(position) {
             self.running = Some(id);
             self.get(id).signal.notify_one();
+        } else if self.random.is_some() {
+            // Tests should end instead of waiting forever.
+            eprintln!("deadlock: all threads wait for each other");
+            std::process::exit(1);
         }
     }
 
@@ -225,6 +287,50 @@ impl Threads {
         }
     }
 
+    /// Chooses one of the threads that wait for something: the one that did for the longest time,
+    /// or any if a seed decides.
+    fn choose(&mut self, is_suitable: impl Fn(Cause) -> bool) -> Option<ThreadId> {
+        let suitable = self
+            .all
+            .iter()
+            .filter_map(|(&id, thread)| match thread.activity {
+                Activity::Blocked { cause, .. } if is_suitable(cause) => {
+                    Some((thread.waiting_since, id))
+                }
+                _ => None,
+            });
+        let mut suitable: Vec<_> = suitable.collect();
+        suitable.sort_unstable();
+        let position = self.random(suitable.len());
+        suitable.get(position).map(|&(_, id)| id)
+    }
+
+    /// Gives a lock up, and to the next thread that waits for it.
+    fn unlock(&mut self, key: Key) {
+        self.locks.remove(&key);
+        if self.waiting_for_locks == 0 {
+            return;
+        }
+        let next = self.choose(|cause| matches!(cause, Cause::Lock(other, _) if other == key));
+        if let Some(owner) = next {
+            if let Activity::Blocked {
+                cause: Cause::Lock(_, count),
+                ..
+            } = self.get(owner).activity
+            {
+                self.locks.insert(key, Lock { owner, count });
+                self.waiting_for_locks -= 1;
+            }
+            self.make_ready(owner);
+        }
+    }
+
+    /// Whether the current thread holds a lock.
+    fn holds(&self, key: Key) -> bool {
+        let owner = self.locks.get(&key).map(|lock| lock.owner);
+        owner == Some(self.me())
+    }
+
     /// Whether the program has to wait for a thread other than the first.
     fn must_wait(&self) -> bool {
         let mut threads = self.all.iter();
@@ -236,6 +342,8 @@ impl Threads {
 fn give_up(mut guard: Guard, activity: Activity) -> Guard {
     let threads = threads(&mut guard);
     let me = threads.me();
+    threads.waits += 1;
+    threads.get(me).waiting_since = threads.waits;
     threads.get(me).activity = activity;
     if let Activity::Ready = activity {
         threads.ready.push_back(me);
@@ -290,6 +398,14 @@ fn wait_for_turn(mut guard: Guard, me: ThreadId) -> Guard {
 pub fn decide_turns(seed: u64) {
     threads(&mut lock()).random = Some(seed);
     neon_pause_flag.store(1, Ordering::Relaxed);
+}
+
+/// The time in nanoseconds if a seed decides about turns. Programs should see no other then.
+#[must_use]
+pub fn time() -> Option<u64> {
+    let mut guard = lock();
+    let threads = threads(&mut guard);
+    threads.random.map(|_| threads.time)
 }
 
 /// Lets another thread have its turn if one is ready.
@@ -347,7 +463,7 @@ fn run_thread(id: ThreadId, run: extern "C" fn()) {
     threads.wake(|threads, cause| match cause {
         Cause::Join(other) => other == id,
         Cause::Finish => !threads.must_wait(),
-        Cause::Sleep => false,
+        _ => false,
     });
     threads.running = None;
     threads.give_turn();
@@ -389,7 +505,7 @@ pub fn interrupt(id: ThreadId) {
     };
     thread.is_interrupted = true;
     if let Activity::Blocked {
-        cause: Cause::Sleep | Cause::Join(_),
+        cause: Cause::Sleep | Cause::Join(_) | Cause::Notification(_),
         ..
     } = thread.activity
     {
@@ -419,6 +535,10 @@ pub fn state(id: ThreadId) -> State {
     }
     match threads.get(id).activity {
         Activity::Running | Activity::Ready | Activity::Outside => State::Active,
+        Activity::Blocked {
+            cause: Cause::Lock(..),
+            ..
+        } => State::Blocked,
         Activity::Blocked { until, .. } => State::Waiting {
             has_limit: until.is_some(),
         },
@@ -469,4 +589,148 @@ pub fn finish() {
         let (cause, until) = (Cause::Finish, None);
         drop(give_up(guard, Activity::Blocked { cause, until }));
     }
+}
+
+fn key(object: Object) -> Key {
+    object.as_ptr().addr()
+}
+
+/// Enters the lock of an object `count` times, waiting until no other thread holds it.
+fn lock_object(mut guard: Guard, key: Key, count: u32) -> Guard {
+    let state = threads(&mut guard);
+    let owner = state.me();
+    match state.locks.get_mut(&key) {
+        None => {
+            state.locks.insert(key, Lock { owner, count });
+        }
+        Some(lock) if lock.owner == owner => lock.count += count,
+        Some(_) => {
+            // The one that gives it up passes it on to this thread.
+            state.waiting_for_locks += 1;
+            let (cause, until) = (Cause::Lock(key, count), None);
+            return give_up(guard, Activity::Blocked { cause, until });
+        }
+    }
+    guard
+}
+
+/// Waits until no other thread holds the lock of an object, and takes it. A thread can do this
+/// several times.
+pub fn enter(object: Object) {
+    drop(lock_object(lock(), key(object), 1));
+}
+
+/// Gives up the lock of an object, if done as often as entering it. Returns `false` if the
+/// current thread does not hold it.
+#[must_use]
+pub fn exit(object: Object) -> bool {
+    let mut guard = lock();
+    let threads = threads(&mut guard);
+    let key = key(object);
+    if !threads.holds(key) {
+        return false;
+    }
+    let is_free = threads.locks.get_mut(&key).is_none_or(|lock| {
+        lock.count -= 1;
+        lock.count == 0
+    });
+    if is_free {
+        threads.unlock(key);
+    }
+    true
+}
+
+/// How a thread stopped waiting for a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// There was a message, or the time is over.
+    Done,
+    /// Another thread interrupted it.
+    Interrupted,
+    /// It did not wait, because it does not hold the lock.
+    NotOwner,
+}
+
+/// Gives up the lock of an object and waits for a message about it, but at most for some
+/// nanoseconds. Then takes the lock again.
+#[must_use]
+pub fn wait(object: Object, nanoseconds: Option<u64>) -> Waited {
+    let mut guard = lock();
+    let state = threads(&mut guard);
+    let (me, key) = (state.me(), key(object));
+    if !state.holds(key) {
+        return Waited::NotOwner;
+    }
+    if std::mem::take(&mut state.get(me).is_interrupted) {
+        return Waited::Interrupted;
+    }
+    let count = state.locks.get(&key).map_or(1, |lock| lock.count);
+    state.unlock(key);
+    let now = state.now();
+    let until = nanoseconds.map(|limit| now.saturating_add(limit));
+    let cause = Cause::Notification(key);
+    let guard = give_up(guard, Activity::Blocked { cause, until });
+    let mut guard = lock_object(guard, key, count);
+    if std::mem::take(&mut threads(&mut guard).get(me).is_interrupted) {
+        Waited::Interrupted
+    } else {
+        Waited::Done
+    }
+}
+
+/// Sends a message about an object to one of the threads that wait for it, or to all. Returns
+/// `false` if the current thread does not hold the lock.
+#[must_use]
+pub fn notify(object: Object, is_for_all: bool) -> bool {
+    let mut guard = lock();
+    let threads = threads(&mut guard);
+    let key = key(object);
+    if !threads.holds(key) {
+        return false;
+    }
+    while let Some(id) = threads.choose(|cause| cause == Cause::Notification(key)) {
+        threads.make_ready(id);
+        if !is_for_all {
+            break;
+        }
+    }
+    true
+}
+
+/// Returns whether the current thread holds the lock of an object.
+#[must_use]
+pub fn holds(object: Object) -> bool {
+    threads(&mut lock()).holds(key(object))
+}
+
+/// Notes that the current thread initializes a class, given its number.
+pub fn begin_class(class: u32) {
+    let mut guard = lock();
+    let threads = threads(&mut guard);
+    let me = threads.me();
+    threads.classes.insert(class, me);
+}
+
+/// Notes that the initialization of a class has ended.
+pub fn end_class(class: u32, has_failed: bool) {
+    let mut guard = lock();
+    let threads = threads(&mut guard);
+    threads.classes.remove(&class);
+    if has_failed {
+        threads.failed_classes.insert(class);
+    }
+    threads.wake(|_, cause| cause == Cause::Class(class));
+}
+
+/// Waits while another thread initializes a class. Returns `false` if that failed.
+#[must_use]
+pub fn wait_for_class(class: u32) -> bool {
+    let mut guard = lock();
+    let state = threads(&mut guard);
+    let me = state.me();
+    if state.classes.get(&class).is_some_and(|&other| other != me) {
+        let (cause, until) = (Cause::Class(class), None);
+        guard = give_up(guard, Activity::Blocked { cause, until });
+    }
+    !threads(&mut guard).failed_classes.contains(&class)
 }

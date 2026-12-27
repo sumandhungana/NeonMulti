@@ -879,7 +879,7 @@ fn reports_unsupported_features_instead_of_guessing() {
             "final int x; while (b) x = 1;",
             "a final variable in a loop",
         ),
-        ("new T().getClass();", "the method `T.getClass`"),
+        ("new int[1].getClass();", "the method `getClass` of int[]"),
         ("int[][][][][][][][][] a;", "this many dimensions"),
         ("d = Math.fma(d, d, d);", "the method `Math.fma`"),
         (
@@ -1900,6 +1900,121 @@ fn rejects_invalid_uses_of_threads() {
         ),
     ] {
         assert_rejected(compile_file(source), Semantic, about);
+    }
+}
+
+#[test]
+fn accepts_locks_and_class_literals() {
+    assert_accepted(&[
+        "class T { volatile int a; transient volatile long b; private static volatile boolean c; synchronized static void f() { } synchronized int g() { return 1; } }",
+        "class T { int f(Object o) { synchronized (o) { return 1; } } int g() { final int x; synchronized (this) { x = 2; } return x; } }",
+        "class T { void f(int[] a, String s) throws InterruptedException { synchronized (a) { synchronized (s) { a[0]++; } } synchronized (T.class) { T.class.wait(1); } notifyAll(); } }",
+        "class T<A> { Class<?> f(A a) { return a.getClass(); } Class<? extends Number> g(Integer i) { Class<Integer> c = Integer.class; return i.getClass(); } boolean equals(T<?> o) { return getClass() == o.getClass(); } }",
+        "class T { final Class<String> a = String.class; Class<int[]> b = int[].class; Class<Integer> c = int.class; Class<?> d = java.util.Map.Entry.class; }",
+        "class T { void f() { try { wait(); } catch (InterruptedException e) { } synchronized (\"a\") { } } synchronized strictfp void g() { } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_locks_and_class_literals() {
+    for (source, kind, about) in [
+        (
+            "class T { final volatile int a = 1; }",
+            Syntax,
+            "a field cannot have these modifiers",
+        ),
+        (
+            "class T { volatile void f() { } }",
+            Syntax,
+            "a method cannot have this modifier",
+        ),
+        (
+            "class T { transient void f() { } }",
+            Syntax,
+            "a method cannot have this modifier",
+        ),
+        (
+            "class T { synchronized int a; }",
+            Syntax,
+            "a field cannot have these modifiers",
+        ),
+        (
+            "class T { synchronized T() { } }",
+            Syntax,
+            "only for fields or methods",
+        ),
+        (
+            "synchronized class T { }",
+            Syntax,
+            "only for fields or methods",
+        ),
+        (
+            "class T { abstract synchronized void f(); }",
+            Syntax,
+            "an abstract method cannot have",
+        ),
+        (
+            "abstract class T { abstract synchronized void f(); }",
+            Syntax,
+            "an abstract method cannot have",
+        ),
+        (
+            "interface T { synchronized void f(); }",
+            Syntax,
+            "a method cannot have this modifier",
+        ),
+        (
+            "class T { void f() { synchronized (1) { } } }",
+            Semantic,
+            "only an object can be used as a lock",
+        ),
+        (
+            "class T { void f() { wait(); } }",
+            Semantic,
+            "the exception `InterruptedException` must be caught",
+        ),
+        (
+            "class T { int f() { synchronized (this) { } } }",
+            Semantic,
+            "does not return a value on every path",
+        ),
+        (
+            "class T { void f() { synchronized (this) return; } }",
+            Syntax,
+            "expected `{`",
+        ),
+        (
+            "class T { public void notify() { } }",
+            Semantic,
+            "that one is final",
+        ),
+        (
+            "class T { public Class<?> getClass() { return null; } }",
+            Semantic,
+            "that one is final",
+        ),
+        (
+            "class T<A> { Class<A> f() { return A.class; } }",
+            Semantic,
+            "the type variable `A` has no class",
+        ),
+        (
+            "class T { void f() { Class<String> c = Integer.class; } }",
+            Semantic,
+            "cannot convert Class<Integer> to Class<String>",
+        ),
+        (
+            "class T { void f() { Class<String> c = \"a\".getClass(); } }",
+            Semantic,
+            "cannot convert Class<?",
+        ),
+        (
+            "class T { void f() { volatile int a = 1; } }",
+            Syntax,
+            "expected an expression",
+        ),
+    ] {
+        assert_rejected(compile_file(source), kind, about);
     }
 }
 

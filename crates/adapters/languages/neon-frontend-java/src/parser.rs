@@ -41,6 +41,9 @@ struct Modifiers {
     is_native: bool,
     is_abstract: bool,
     is_default: bool,
+    is_synchronized: bool,
+    is_volatile: bool,
+    is_transient: bool,
     /// Where `@Override` is, if it is there.
     override_position: Option<Position>,
 }
@@ -279,9 +282,15 @@ impl Parser {
                     self.bump();
                     continue;
                 }
-                TokenKind::Keyword(
-                    word @ ("native" | "synchronized" | "transient" | "volatile"),
-                ) => return position.unsupported(format!("the modifier `{word}`")),
+                TokenKind::Keyword("synchronized") if !self.is_symbol_at(1, "(") => {
+                    &mut modifiers.is_synchronized
+                }
+                // All threads see every change in order anyway.
+                TokenKind::Keyword("volatile") => &mut modifiers.is_volatile,
+                TokenKind::Keyword("transient") => &mut modifiers.is_transient,
+                TokenKind::Keyword("native") => {
+                    return position.unsupported("the modifier `native`");
+                }
                 TokenKind::Symbol("@") => {
                     self.annotation(&mut modifiers)?;
                     continue;
@@ -326,7 +335,11 @@ impl Parser {
     }
 
     fn class(&mut self) -> Result<Class> {
+        let position = self.position();
         let modifiers = self.modifiers()?;
+        if modifiers.is_synchronized || modifiers.is_volatile || modifiers.is_transient {
+            return position.syntax("this modifier is only for fields or methods");
+        }
         self.class_after_modifiers(&modifiers)
     }
 
@@ -622,8 +635,21 @@ impl Parser {
         }
         let position = self.position();
         let start = self.position();
+        let is_for_fields = modifiers.is_volatile || modifiers.is_transient;
         let type_parameters = self.type_parameters()?;
         let is_record = self.is_record();
+        // Everything that is handled here is neither a field nor a method.
+        let is_constructor = matches!(self.peek(), TokenKind::Identifier(name) if *name == class.name)
+            && (self.is_symbol_at(1, "(") || self.is_symbol_at(1, "{"));
+        let is_other = is_record
+            || is_constructor
+            || matches!(
+                self.peek(),
+                TokenKind::Keyword("class" | "interface" | "enum") | TokenKind::Symbol("{")
+            );
+        if is_other && (is_for_fields || modifiers.is_synchronized) {
+            return position.syntax("this modifier is only for fields or methods");
+        }
         match self.peek() {
             TokenKind::Identifier(name)
                 if !type_parameters.is_empty()
@@ -734,6 +760,9 @@ impl Parser {
             if class.record().is_some() && !modifiers.is_static {
                 return position.syntax("fields of a record besides its components must be static");
             }
+            if modifiers.is_synchronized || modifiers.is_volatile && modifiers.is_final {
+                return position.syntax("a field cannot have these modifiers");
+            }
             return self.fields(&modifiers, &ty, position, name, &mut class.fields);
         }
         let (parameters, throws) = self.parameters()?;
@@ -742,8 +771,14 @@ impl Parser {
             let has_body = modifiers.is_default || modifiers.is_static || modifiers.is_private;
             modifiers.is_abstract = !has_body;
         }
+        if is_for_fields || modifiers.is_synchronized && class.is_interface {
+            return position.syntax("a method cannot have this modifier");
+        }
         if modifiers.is_abstract
-            && (modifiers.is_static || modifiers.is_private || modifiers.is_final)
+            && (modifiers.is_static
+                || modifiers.is_private
+                || modifiers.is_final
+                || modifiers.is_synchronized)
         {
             return position.syntax("an abstract method cannot have these modifiers");
         }
@@ -754,7 +789,17 @@ impl Parser {
             self.expect(";")?;
             None
         } else {
-            Some(self.block()?)
+            let mut body = self.block()?;
+            if modifiers.is_synchronized {
+                let kind = if modifiers.is_static {
+                    ExpressionKind::ClassLiteral(None)
+                } else {
+                    ExpressionKind::This
+                };
+                let lock = self.build(position, kind)?;
+                body = vec![self.synchronized(position, lock, body)?];
+            }
+            Some(body)
         };
         class.methods.push(Method {
             name,
@@ -1505,9 +1550,21 @@ impl Parser {
                     arguments,
                 });
             }
-            TokenKind::Keyword(word @ ("synchronized" | "assert")) => {
-                return position.unsupported(format!("`{word}`"));
+            TokenKind::Keyword("synchronized") => {
+                self.bump();
+                self.expect("(")?;
+                let lock = self.expression()?;
+                self.expect(")")?;
+                let is_value = matches!(lock.kind, ExpressionKind::Literal(_))
+                    && !matches!(lock.kind, ExpressionKind::Literal(Literal::Text(_)));
+                if is_value {
+                    return position.semantic("only an object can be used as a lock");
+                }
+                let body = self.block()?;
+                let statement = self.synchronized(position, lock, body)?;
+                return Ok(statement.kind);
             }
+            TokenKind::Keyword("assert") => return position.unsupported("`assert`"),
             _ => {}
         }
         if let Some(statement) = self.loop_statement(Vec::new())? {
@@ -1647,6 +1704,56 @@ impl Parser {
         }
         let kind = StatementKind::Block(statements);
         Ok(Statement { position, kind })
+    }
+
+    /// Creates a statement that executes others while it holds a lock.
+    fn synchronized(
+        &mut self,
+        position: Position,
+        lock: Expression,
+        body: Vec<Statement>,
+    ) -> Result<Statement> {
+        let name = self.new_name();
+        let text = format!(
+            "{{
+                 final Object {name} = null;
+                 java.lang.Thread.$enter({name});
+                 try {{ }} finally {{ java.lang.Thread.$exit({name}); }}
+             }}"
+        );
+        let mut statements = Self::generated(position, &text)?.block()?;
+        if let Some(Statement {
+            kind: StatementKind::Declare { variables, .. },
+            ..
+        }) = statements.first_mut()
+            && let Some(variable) = variables.first_mut()
+        {
+            variable.value = Some(lock);
+        }
+        if let Some(Statement {
+            kind: StatementKind::Try(statement),
+            ..
+        }) = statements.last_mut()
+        {
+            statement.body = body;
+        }
+        let kind = StatementKind::Block(statements);
+        Ok(Statement { position, kind })
+    }
+
+    /// Finds out whether a type and `.class` follow.
+    fn is_class_literal(&self) -> bool {
+        let mut offset = 1;
+        while self.is_symbol_at(offset, ".")
+            && matches!(self.kind_at(offset + 1), TokenKind::Identifier(_))
+        {
+            offset += 2;
+        }
+        while self.is_symbol_at(offset, "[") && self.is_symbol_at(offset + 1, "]") {
+            offset += 2;
+        }
+        self.is_symbol_at(offset, ".")
+            && matches!(self.kind_at(offset + 1), TokenKind::Keyword("class"))
     }
 
     /// Parses the rest of a `try` statement after the keyword.
@@ -1848,6 +1955,7 @@ impl Parser {
             | ExpressionKind::Name(_)
             | ExpressionKind::This
             | ExpressionKind::OuterThis(_)
+            | ExpressionKind::ClassLiteral(_)
             | ExpressionKind::Super => 0,
             ExpressionKind::Call { arguments, .. }
             | ExpressionKind::SuperCall { arguments, .. }
@@ -2321,6 +2429,12 @@ impl Parser {
                 self.is_in_label = outer;
                 self.expect(")")?;
                 Ok(expression)
+            }
+            TokenKind::Identifier(_) | TokenKind::Keyword(_) if self.is_class_literal() => {
+                let ty = self.ty()?;
+                self.expect(".")?;
+                self.bump();
+                self.build(position, ExpressionKind::ClassLiteral(Some(ty)))
             }
             TokenKind::Identifier(_) => {
                 let mut names = self.names()?;

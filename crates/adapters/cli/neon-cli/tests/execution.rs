@@ -123,28 +123,86 @@ fn programs_can_handle_that_there_is_no_memory() {
     }
 }
 
+/// Compiles a program for several runs.
+fn build(program: &Path) -> PathBuf {
+    let name = program.file_stem().expect("programs have names");
+    let executable = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let executable = executable.with_extension("exe");
+    let path = |path: &Path| path.to_str().expect("path is Unicode").to_owned();
+    let output = neon(&["build", &path(program), "-o", &path(&executable)]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    executable
+}
+
 /// Lets threads take turns in many different orders, all of which can be repeated.
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn threads_can_run_in_any_order() {
-    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/Threads.java");
-    let expected = fs::read(program.with_extension("out")).expect("output exists");
-    let executable = Path::new(env!("CARGO_TARGET_TMPDIR")).join("Threads.exe");
-    let path = |path: &Path| path.to_str().expect("path is Unicode").to_owned();
-    let output = neon(&["build", &path(&program), "-o", &path(&executable)]);
-    assert!(output.status.success(), "{}", text(&output.stderr));
-    thread::scope(|scope| {
-        for seed in 1..=40 {
-            let (executable, expected) = (&executable, &expected);
-            scope.spawn(move || {
-                let interval = if seed % 4 == 0 { "101" } else { "0" };
-                let output = run(Command::new(executable)
-                    .env("NEON_TURNS", seed.to_string())
-                    .env("NEON_GC_INTERVAL", interval));
-                assert_eq!(text(&output.stdout), text(expected), "seed {seed}");
-            });
-        }
-    });
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
+    for name in ["Threads", "Locks"] {
+        let program = programs.join(name).with_extension("java");
+        let expected = fs::read(program.with_extension("out")).expect("output exists");
+        let executable = build(&program);
+        thread::scope(|scope| {
+            for seed in 1..=40 {
+                let (executable, expected) = (&executable, &expected);
+                scope.spawn(move || {
+                    let interval = if seed % 4 == 0 { "101" } else { "0" };
+                    let output = run(Command::new(executable)
+                        .env("NEON_TURNS", seed.to_string())
+                        .env("NEON_GC_INTERVAL", interval));
+                    let output = text(&output.stdout);
+                    assert_eq!(output, text(expected), "{name}, seed {seed}");
+                });
+            }
+        });
+    }
+}
+
+/// Finds mistakes in programs with threads, and the same ones each time.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn seeds_repeat_mistakes_with_threads() {
+    let results = |name: &str, source: &str| {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.java"));
+        fs::write(&path, source).expect("source can be written");
+        let executable = build(&path);
+        let results = (1..=8).map(|seed| {
+            let result = || {
+                let output = run(Command::new(&executable).env("NEON_TURNS", seed.to_string()));
+                text(&output.stdout) + &text(&output.stderr)
+            };
+            let first = result();
+            assert_eq!(first, result(), "{name}, seed {seed}");
+            first
+        });
+        results.collect::<Vec<_>>()
+    };
+    // Two threads change a variable without a lock.
+    let race = results(
+        "Race",
+        "class Race { static int n;
+            static void add() { int old = n; for (int i = 0; i < 3; i++) { } n = old + 1; }
+            static void addAll() { for (int i = 0; i < 1000; i++) add(); }
+            public static void main(String[] args) throws InterruptedException {
+                Thread other = new Thread(Race::addAll); other.start(); addAll(); other.join();
+                System.out.print(n); } }",
+    );
+    assert!(race.iter().any(|sum| sum != "2000"), "{race:?}");
+    // They take two locks in different orders.
+    let deadlock = results(
+        "Deadlock",
+        "class Deadlock { static void both(Object a, Object b) {
+                synchronized (a) { Thread.yield(); for (int i = 0; i < 9999; i++) { }
+                    synchronized (b) { } } }
+            public static void main(String[] args) throws InterruptedException {
+                Object a = new Object(), b = new Object();
+                Thread other = new Thread(() -> both(a, b)); other.start(); both(b, a);
+                other.join(); System.out.print(\"done\"); } }",
+    );
+    let found = "deadlock: all threads wait for each other\n";
+    assert!(deadlock.iter().any(|end| end == found), "{deadlock:?}");
+    assert!(deadlock.iter().all(|end| end == found || end == "done"));
 }
 
 /// Runs all programs next to another thread, which creates objects all the time. Turns can change

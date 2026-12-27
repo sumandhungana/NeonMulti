@@ -134,8 +134,9 @@ pub(crate) struct Class<'a> {
 pub(crate) struct Initializer {
     /// The variable that keeps it from running twice.
     pub(crate) started: GlobalIndex,
-    /// The variable for whether it ended with an exception.
-    pub(crate) failed: GlobalIndex,
+    /// The variable for whether uses have to find out more: while it runs, and after it ended
+    /// with an exception.
+    pub(crate) unusual: GlobalIndex,
 }
 
 /// A lambda expression or method reference, which is compiled like a class with one method.
@@ -1783,14 +1784,14 @@ impl<'a> Classes<'a> {
             }
         }
         for index in initializers {
-            let [started, failed] = ["started", "failed"].map(|state| {
+            let [started, unusual] = ["started", "unusual"].map(|state| {
                 self.globals.push(hir::Global {
                     name: format!("{}.<clinit> {state}", self.list[index].name),
                     initial: Constant::Bool(false),
                 });
                 GlobalIndex(self.globals.len() - 1)
             });
-            self.list[index].initializer = Some(Initializer { started, failed });
+            self.list[index].initializer = Some(Initializer { started, unusual });
             // Those of the library are requested when their class is used.
             if !self.list[index].is_library {
                 self.initializer(ClassIndex(index));
@@ -2060,7 +2061,12 @@ fn check_names(record: &ast::Record, constructor: &ast::Constructor) -> Result<(
 fn native(name: &str) -> Option<&'static RuntimeFunction> {
     runtime::find(&format!("neon_math_{name}"))
         .or_else(|| runtime::find(&format!("neon_java_{name}")))
-        .or_else(|| runtime::find(&format!("neon_{name}")).filter(|_| name.starts_with("thread_")))
+        .or_else(|| {
+            runtime::find(&format!("neon_{name}")).filter(|_| {
+                let mut kinds = ["thread_", "monitor_", "class_"].iter();
+                kinds.any(|kind| name.starts_with(kind))
+            })
+        })
 }
 
 /// Whether an expression consists only of what constant expressions may contain.
@@ -2092,6 +2098,7 @@ fn may_be_constant(expression: &ast::Expression) -> bool {
         | ast::ExpressionKind::EnumConstant { .. }
         | ast::ExpressionKind::NewAnonymous { .. }
         | ast::ExpressionKind::OuterThis(_)
+        | ast::ExpressionKind::ClassLiteral(_)
         | ast::ExpressionKind::QualifiedNew { .. }
         | ast::ExpressionKind::Lambda(_)
         | ast::ExpressionKind::MethodReference(_)

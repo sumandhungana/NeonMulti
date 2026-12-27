@@ -786,7 +786,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             None => self.callee(declaring, method, arguments),
         };
         call.location = self.location(position);
-        let result = chosen.result();
+        let mut result = chosen.result();
+        if declaring == OBJECT_CLASS && name == "getClass" {
+            // The class of the object is not known, but what it extends.
+            let bound = JavaType::wildcard(receiver_type.erased(), false);
+            result = Some(self.class_of(bound));
+        }
         if let (Some(declared), Some(result)) = (method.result, result) {
             call = self.refine(call, declared, result);
         }

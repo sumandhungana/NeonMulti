@@ -23,7 +23,7 @@ use crate::fold::{fold, integer_value};
 use crate::generics::{Context, is_within_bounds, pair, parameters};
 use crate::lambdas::{Surrounding, needs_target};
 use crate::statements::{Expected, JumpTarget, State, merge};
-use crate::types::{JavaType, LONG};
+use crate::types::{ClassType, JavaType, LONG, intern_types};
 use crate::values::{
     add_pieces, array_get, array_set, as_type, compare, conditional_type, constant, convert,
     expression, runtime_statement, sequence, string, type_index, unary,
@@ -678,34 +678,44 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if let Some(superclass) = superclass {
             body.insert(0, call_statement(superclass));
         }
-        if let Some(Initializer { started, failed }) = class.initializer {
-            let set = |global| {
-                let kind = hir::ExpressionKind::AssignGlobal(
-                    global,
-                    Box::new(constant(Constant::Bool(true))),
-                );
+        if let Some(Initializer { started, unusual }) = class.initializer {
+            let set = |global, value| {
+                let value = Box::new(constant(Constant::Bool(value)));
+                let kind = hir::ExpressionKind::AssignGlobal(global, value);
                 hir::Statement::Expression(expression(Type::Bool, kind))
+            };
+            let number = i32::try_from(self.class.0).unwrap_or(i32::MAX);
+            let number = constant(Constant::I32(number));
+            let end = |has_failed| {
+                let arguments = vec![number.clone(), constant(Constant::I32(has_failed))];
+                runtime_statement(&runtime::CLASS_END, arguments)
             };
             let throwable = self.classes.throwable();
             let exception = self.new_local("exception", throwable, true);
             let value = expression(throwable.nir(), hir::ExpressionKind::Local(exception));
             let error = self.library_call("$Throw", "initialization", &[throwable], vec![value]);
-            body = vec![hir::Statement::Try(Box::new(hir::Try {
-                body,
-                exception,
-                handler: vec![set(failed), hir::Statement::Throw(error)],
-            }))];
+            body = vec![
+                // Set first, so that code called from here can use the class.
+                set(started, true),
+                set(unusual, true),
+                runtime_statement(&runtime::CLASS_BEGIN, vec![number.clone()]),
+                hir::Statement::Try(Box::new(hir::Try {
+                    body,
+                    exception,
+                    handler: vec![end(1), hir::Statement::Throw(error)],
+                })),
+                set(unusual, false),
+                end(0),
+            ];
             let name = self.classes.runtime_name(self.class);
-            let name = vec![string(&name.encode_utf16().collect::<Vec<_>>())];
-            let types = [JavaType::String];
-            let error = self.library_call("$Throw", "uninitialized", &types, name);
-            // Set first, so that code called from here can use the class.
-            body.insert(0, set(started));
+            let name = string(&name.encode_utf16().collect::<Vec<_>>());
+            let types = [JavaType::Int, JavaType::String];
+            let not_ready = self.library_call("$Throw", "notReady", &types, vec![number, name]);
             body = vec![hir::Statement::If {
                 condition: expression(Type::Bool, hir::ExpressionKind::Global(started)),
                 then_body: vec![hir::Statement::If {
-                    condition: expression(Type::Bool, hir::ExpressionKind::Global(failed)),
-                    then_body: vec![hir::Statement::Expression(error)],
+                    condition: expression(Type::Bool, hir::ExpressionKind::Global(unusual)),
+                    then_body: vec![hir::Statement::Expression(not_ready)],
                     else_body: Vec::new(),
                 }],
                 else_body: body,
@@ -745,6 +755,45 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             types.push(ty.to_string());
         }
         Ok(types.join(", "))
+    }
+
+    /// Checks `Name.class`, or without a name what stands for the class of this code.
+    fn class_literal(&self, name: Option<&ast::TypeName>) -> Result<(JavaType, hir::Expression)> {
+        let ty = match name {
+            Some(name) => {
+                let ty = self.resolve(name)?;
+                if matches!(ty, JavaType::Variable(_)) {
+                    return name
+                        .position
+                        .semantic(format!("the type variable `{ty}` has no class"));
+                }
+                ty
+            }
+            None => self.classes.raw_type(self.class),
+        };
+        let is_interface = matches!(ty, JavaType::Class(class)
+            if self.classes.list[class.index as usize].source.is_interface);
+        let name = self.classes.name_of(ty);
+        let arguments = vec![
+            string(&name.encode_utf16().collect::<Vec<_>>()),
+            constant(Constant::Bool(is_interface)),
+        ];
+        let types = [JavaType::String, JavaType::Boolean];
+        let value = self.library_call("Class", "$of", &types, arguments);
+        let result = self.class_of(ty.boxed().unwrap_or(ty));
+        Ok((result, value))
+    }
+
+    /// The type `Class` with a type argument.
+    pub(crate) fn class_of(&self, argument: JavaType) -> JavaType {
+        let class = self.classes.in_library("Class");
+        match class.map(|class| self.classes.raw_type(class)) {
+            Some(JavaType::Class(class)) => JavaType::Class(ClassType {
+                arguments: intern_types(&[argument]),
+                ..class
+            }),
+            _ => JavaType::Null,
+        }
     }
 
     pub(crate) fn resolve(&self, name: &ast::TypeName) -> Result<JavaType> {
@@ -1223,6 +1272,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 arguments,
             } => self.qualified_new(position, outer, ty, arguments)?,
             ExpressionKind::OuterThis(path) => self.outer_this(path, position)?,
+            ExpressionKind::ClassLiteral(name) => self.class_literal(name.as_ref())?,
             ExpressionKind::Lambda(_) | ExpressionKind::MethodReference(_) => {
                 return position
                     .semantic("a function can only be used where its interface is known");

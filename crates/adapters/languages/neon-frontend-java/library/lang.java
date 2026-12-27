@@ -10,6 +10,14 @@ class Object {
     public String toString() {
         return $Type.type_name(this) + "@" + Integer.toHexString(hashCode());
     }
+    public final Class<?> getClass() { return Class.$of($Type.type_name(this), false); }
+    public final void wait() throws InterruptedException { Thread.$wait(this, -1); }
+    public final void wait(long milliseconds) throws InterruptedException {
+        if (milliseconds < 0) throw new IllegalArgumentException("timeout value is negative");
+        Thread.$wait(this, milliseconds == 0 ? -1 : Thread.$nanoseconds(milliseconds));
+    }
+    public final void notify() { Thread.$notify(this, 0); }
+    public final void notifyAll() { Thread.$notify(this, 1); }
 }
 
 // The classes from here to `Boolean` must stay in this order. The compiler creates their
@@ -381,6 +389,73 @@ class $Cache {
 
 interface Comparable<T> { int compareTo(T other); }
 
+// There is one object for each class that a program asks for.
+final class Class<T> {
+    // Created when needed, since the compiler adds calls that do not initialize this class.
+    private static Class<?>[] $all;
+    private static int $count;
+    private final String name;
+    private final boolean isInterface;
+
+    private Class(String name, boolean isInterface) {
+        this.name = name;
+        this.isInterface = isInterface;
+    }
+    static Class<?> $of(String name, boolean isInterface) {
+        for (int i = 0; i < $count; i++) if ($all[i].name.equals(name)) return $all[i];
+        Class<?> created = new Class<Object>(name, isInterface);
+        if ($all == null) $all = new Class<?>[8];
+        else if ($count == $all.length) $all = Arrays.copyOf($all, $count * 2);
+        $all[$count++] = created;
+        return created;
+    }
+    public String getName() { return name; }
+    public String getTypeName() { return isArray() ? $element() + "[]".repeat($dimensions()) : name; }
+    public String getSimpleName() {
+        String simple = $element();
+        simple = simple.substring(simple.lastIndexOf('.') + 1);
+        // Classes within methods have a number in front of their names, and some nothing else.
+        int start = simple.lastIndexOf('$') + 1;
+        if (start > 0) while (start < simple.length() && Character.isDigit(simple.charAt(start))) start++;
+        return simple.substring(start) + "[]".repeat($dimensions());
+    }
+    public String getPackageName() {
+        String element = $element();
+        int end = element.lastIndexOf('.');
+        return end >= 0 ? element.substring(0, end) : isPrimitive() || isArray() && $dimensions() == name.length() - 1 ? "java.lang" : "";
+    }
+    public boolean isInterface() { return isInterface; }
+    public boolean isArray() { return name.startsWith("["); }
+    public boolean isPrimitive() {
+        switch (name) {
+            case "boolean", "byte", "char", "short", "int", "long", "float", "double", "void": return true;
+            default: return false;
+        }
+    }
+    private int $dimensions() {
+        int count = 0;
+        while (name.charAt(count) == '[') count++;
+        return count;
+    }
+    // The name of the innermost elements of an array, or of the class itself.
+    private String $element() {
+        int count = $dimensions();
+        if (count == 0) return name;
+        switch (name.charAt(count)) {
+            case 'Z': return "boolean";
+            case 'B': return "byte";
+            case 'C': return "char";
+            case 'S': return "short";
+            case 'I': return "int";
+            case 'J': return "long";
+            case 'F': return "float";
+            case 'D': return "double";
+            default: return name.substring(count + 1, name.length() - 1);
+        }
+    }
+    public String toString() { return (isInterface ? "interface " : isPrimitive() ? "" : "class ") + name; }
+}
+
 class $Type {
     static native int identity(Object object);
     static native String type_name(Object object);
@@ -618,6 +693,17 @@ class $Throw {
         $Trace.depth++;
         return exception;
     }
+    // What uses of a class do that is not ready, because its initialization has not ended yet or
+    // has failed. The thread that initializes it can go on.
+    static void notReady(int number, String name) {
+        long[] frames = $Trace.frames;
+        int depth = $Trace.depth;
+        int hasFailed = class_wait(number);
+        $Trace.frames = frames;
+        $Trace.depth = depth;
+        if (hasFailed != 0) uninitialized(name);
+    }
+    private static native int class_wait(int number);
     static void uninitialized(String name) {
         $Trace.depth--;
         Error error = new NoClassDefFoundError("Could not initialize class " + name);
@@ -776,6 +862,11 @@ class IllegalArgumentException extends RuntimeException {
     public IllegalArgumentException(String message) { super(message); }
     public IllegalArgumentException(String message, Throwable cause) { super(message, cause); }
     public IllegalArgumentException(Throwable cause) { super(cause); }
+}
+
+class IllegalMonitorStateException extends RuntimeException {
+    public IllegalMonitorStateException() { }
+    public IllegalMonitorStateException(String message) { super(message); }
 }
 
 class IllegalStateException extends RuntimeException {
@@ -1040,6 +1131,7 @@ class $String {
         return unit(text, index);
     }
     static char[] toCharArray(String text) { return $Text.to_chars(text); }
+    static Class<?> getClass(String text) { return Class.$of("java.lang.String", false); }
     static IntStream chars(String text) {
         return new IntStream(null, false) {
             private int next;

@@ -276,11 +276,40 @@ pub const THREAD_INTERRUPT: RuntimeFunction = procedure("neon_thread_interrupt",
 pub const THREAD_INTERRUPTED: RuntimeFunction = java("neon_thread_interrupted", &[I32, I32], I32);
 
 /// Returns what a thread does, given its number: 0 if it ended, 1 if it runs or could, 2 if it
-/// waits, or 3 if it waits with a limit.
+/// waits, 3 if it waits with a limit, or 4 if it waits for a lock.
 pub const THREAD_STATE: RuntimeFunction = java("neon_thread_state", &[I32], I32);
 
 /// Waits at the end of the first thread until all others end that the program waits for.
 pub const THREAD_FINISH: RuntimeFunction = waiting("neon_thread_finish", &[], None);
+
+/// Waits until no other thread holds the lock of an object, and takes it. A thread can do this
+/// several times.
+pub const MONITOR_ENTER: RuntimeFunction = waiting("neon_monitor_enter", &[Ref], None);
+
+/// Gives up the lock of an object, if done as often as [`MONITOR_ENTER`]. Returns 0 if the
+/// current thread does not hold it, or else 1.
+pub const MONITOR_EXIT: RuntimeFunction = java("neon_monitor_exit", &[Ref], I32);
+
+/// Gives up the lock of an object and waits for a message about it (the limit in nanoseconds or
+/// -1), then takes the lock again. Returns 1 if the thread was interrupted, 2 if it does not
+/// hold the lock, or else 0.
+pub const MONITOR_WAIT: RuntimeFunction = waiting("neon_monitor_wait", &[Ref, I64], Some(I32));
+
+/// Sends a message about an object to one thread that waits for it, or to all if the number is
+/// not 0. Returns like [`MONITOR_EXIT`].
+pub const MONITOR_NOTIFY: RuntimeFunction = java("neon_monitor_notify", &[Ref, I32], I32);
+
+/// Returns 1 if the current thread holds the lock of an object, or else 0.
+pub const MONITOR_HELD: RuntimeFunction = java("neon_monitor_held", &[Ref], I32);
+
+/// Notes that the current thread initializes a class, given a number for it.
+pub const CLASS_BEGIN: RuntimeFunction = procedure("neon_class_begin", &[I32]);
+
+/// Notes that the initialization of a class has ended (its number, 1 if it failed or else 0).
+pub const CLASS_END: RuntimeFunction = procedure("neon_class_end", &[I32, I32]);
+
+/// Waits while another thread initializes a class. Returns 1 if that failed, or else 0.
+pub const CLASS_WAIT: RuntimeFunction = waiting("neon_class_wait", &[I32], Some(I32));
 
 /// Prepares the garbage collector: types and their number, addresses of the global variables
 /// that hold references and their number, and the address of [`THREAD_ENTRY`] or null. Compiled code with heap types calls this first. Like
@@ -363,6 +392,14 @@ pub const ALL: &[RuntimeFunction] = &[
     THREAD_INTERRUPTED,
     THREAD_STATE,
     THREAD_FINISH,
+    MONITOR_ENTER,
+    MONITOR_EXIT,
+    MONITOR_WAIT,
+    MONITOR_NOTIFY,
+    MONITOR_HELD,
+    CLASS_BEGIN,
+    CLASS_END,
+    CLASS_WAIT,
 ];
 
 /// Finds a runtime function by symbol name.

@@ -54,6 +54,11 @@ class Thread implements Runnable {
     private static native int thread_interrupted(int number, int isForgotten);
     private static native int thread_state(int number);
     private static native void thread_finish();
+    private static native void monitor_enter(Object object);
+    private static native int monitor_exit(Object object);
+    private static native int monitor_wait(Object object, long nanoseconds);
+    private static native int monitor_notify(Object object, int isForAll);
+    private static native int monitor_held(Object object);
 
     // What a new thread does. The compiler gives it to the runtime.
     static void $main() {
@@ -121,7 +126,7 @@ class Thread implements Runnable {
         $Trace.depth = depth;
         if (isInterrupted != 0) throw new InterruptedException("sleep interrupted");
     }
-    private static long $nanoseconds(long milliseconds) { return Math.min(milliseconds, Long.MAX_VALUE / 2000000) * 1000000; }
+    static long $nanoseconds(long milliseconds) { return Math.min(milliseconds, Long.MAX_VALUE / 2000000) * 1000000; }
 
     public final void join() throws InterruptedException { join(0); }
     public final void join(long milliseconds) throws InterruptedException {
@@ -135,6 +140,30 @@ class Thread implements Runnable {
         if (isInterrupted != 0) throw new InterruptedException();
     }
 
+    // What `synchronized` does at its start and end.
+    static void $enter(Object object) {
+        Objects.requireNonNull(object);
+        long[] frames = $Trace.frames;
+        int depth = $Trace.depth;
+        monitor_enter(object);
+        $Trace.frames = frames;
+        $Trace.depth = depth;
+    }
+    static void $exit(Object object) { monitor_exit(object); }
+    static void $wait(Object object, long nanoseconds) throws InterruptedException {
+        long[] frames = $Trace.frames;
+        int depth = $Trace.depth;
+        int result = monitor_wait(object, nanoseconds);
+        $Trace.frames = frames;
+        $Trace.depth = depth;
+        if (result == 1) throw new InterruptedException();
+        if (result == 2) throw new IllegalMonitorStateException("current thread is not owner");
+    }
+    static void $notify(Object object, int isForAll) {
+        if (monitor_notify(object, isForAll) == 0) throw new IllegalMonitorStateException("current thread is not owner");
+    }
+    static boolean holdsLock(Object object) { return monitor_held(Objects.requireNonNull(object)) != 0; }
+
     public void interrupt() { thread_interrupt($number); }
     public boolean isInterrupted() { return thread_interrupted($number, 0) != 0; }
     static boolean interrupted() { return thread_interrupted(currentThread().$number, 1) != 0; }
@@ -146,7 +175,8 @@ class Thread implements Runnable {
             case 0: return State.TERMINATED;
             case 1: return State.RUNNABLE;
             case 2: return State.WAITING;
-            default: return State.TIMED_WAITING;
+            case 3: return State.TIMED_WAITING;
+            default: return State.BLOCKED;
         }
     }
     public final String getName() { return $name; }

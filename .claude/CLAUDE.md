@@ -41,7 +41,7 @@ The first objective is to implement:
    macOS)
 7. A working `neon build hello.nir` command. (done)
 8. Java, in the steps planned in `docs/java.md`. (J1 to J7c done; threads follow
-   `docs/adr/0018-threads.md`, T1 done)
+   `docs/adr/0018-threads.md`, T1 and T2 done)
 
 Update this list when an item is finished.
 

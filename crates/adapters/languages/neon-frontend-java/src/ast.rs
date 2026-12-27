@@ -384,6 +384,8 @@ pub(crate) enum ExpressionKind {
     },
     /// The object around that of an inner class, as in `Outer.this`.
     OuterThis(Vec<String>),
+    /// `Name.class`. Without a name, it is the class around it.
+    ClassLiteral(Option<TypeName>),
     Lambda(Box<Lambda>),
     MethodReference(Box<MethodReference>),
     /// `new` with the type of the array and the lengths of its first dimensions.
