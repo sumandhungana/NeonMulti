@@ -15,6 +15,8 @@ use crate::values::{as_type, constant, convert, expression};
 /// A checked exception that code can throw.
 #[derive(Clone, Copy)]
 pub(crate) struct Thrown {
+    pub(crate) ty: JavaType,
+    /// The class of the type, or the bound of a variable.
     class: ClassIndex,
     position: Position,
 }
@@ -59,25 +61,29 @@ fn breakable(id: LoopId, body: Vec<hir::Statement>) -> hir::Statement {
 
 impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Records that code at a position can throw exceptions.
-    pub(crate) fn throws(&mut self, classes: &[ClassIndex], position: Position) {
-        for &class in classes {
-            if self.classes.is_checked_exception(class) {
-                self.thrown.push(Thrown { class, position });
+    pub(crate) fn throws(&mut self, types: &[JavaType], position: Position) {
+        for &ty in types {
+            if let Some(class) = self.classes.checked_exception(ty) {
+                self.thrown.push(Thrown {
+                    ty,
+                    class,
+                    position,
+                });
             }
         }
     }
 
     /// Checks that all checked exceptions are declared.
-    pub(crate) fn check_thrown(&self, declared: &[ClassIndex]) -> Result<()> {
+    pub(crate) fn check_thrown(&self, declared: &[JavaType]) -> Result<()> {
         let is_declared = |thrown: &Thrown| {
             let mut declared = declared.iter();
-            declared.any(|&class| self.classes.is_subclass(thrown.class, class))
+            declared.any(|&ty| thrown.ty.is_subtype(ty))
         };
         match self.thrown.iter().find(|thrown| !is_declared(thrown)) {
             Some(thrown) if !self.classes.list[self.class.0].is_library => {
                 thrown.position.semantic(format!(
                     "the exception `{}` must be caught or declared with `throws`",
-                    self.classes.list[thrown.class.0].name
+                    thrown.ty
                 ))
             }
             _ => Ok(()),
@@ -102,11 +108,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return position.semantic(format!("cannot throw a value of type {ty}"));
         }
         match (caught, ty) {
-            (Some(classes), _) => self.throws(&classes, position),
-            (None, JavaType::Class(class)) => {
-                self.throws(&[ClassIndex(class.index as usize)], position);
-            }
-            _ => {}
+            (Some(types), _) => self.throws(&types, position),
+            (None, ty) => self.throws(&[ty], position),
         }
         let mut statements = Vec::new();
         let value = self.hold(throwable, convert(value, ty, throwable), &mut statements);
@@ -331,9 +334,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
                 for class in &classes {
                     if is_subclass(thrown.class, class) {
-                        possible.push(thrown.class);
+                        possible.push(thrown.ty);
                     } else if is_subclass(*class, &thrown.class) {
-                        possible.push(*class);
+                        possible.push(self.classes.class_type(*class));
                     }
                 }
             }

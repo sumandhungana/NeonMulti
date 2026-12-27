@@ -124,6 +124,19 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             return Ok((Variable::Member(class, field), 1));
         }
+        let has_field = |class| {
+            let found = self.classes.find_field(class, first);
+            found.is_some_and(|(class, field)| {
+                self.classes.list[class.0].fields[field].member.is_none()
+            })
+        };
+        let imported = self
+            .classes
+            .find_import(first, self.class, position, has_field)?;
+        if let Some(class) = imported {
+            let (class, field) = self.accessible_field(class, first, position)?;
+            return Ok((Variable::Static(class, field), 1));
+        }
         let Some((class, count)) = self.classes.find_path(path, self.class) else {
             return if path.len() == 1 {
                 position.semantic(format!("variable `{first}` is not defined"))

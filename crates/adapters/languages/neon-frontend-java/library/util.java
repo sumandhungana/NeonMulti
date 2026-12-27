@@ -33,6 +33,8 @@ interface Collection<E> extends Iterable<E> {
     Object[] toArray();
     <T> T[] toArray(T[] array);
     default <T> T[] toArray(IntFunction<T[]> create) { return toArray(create.apply(0)); }
+    default Stream<E> stream() { return Stream.<E>$of(this, false); }
+    default Stream<E> parallelStream() { return stream().parallel(); }
     default boolean removeIf(Predicate<? super E> condition) {
         Objects.requireNonNull(condition);
         boolean isChanged = false;
@@ -2145,6 +2147,7 @@ class TreeSet<E> extends AbstractSet<E> implements NavigableSet<E> {
         addAll(other);
     }
 
+    public Stream<E> stream() { return Stream.<E>$of(this, map.comparator() == null); }
     public Comparator<? super E> comparator() { return map.comparator(); }
     public int size() { return map.size(); }
     public boolean contains(Object element) { return map.containsKey(element); }
@@ -2185,6 +2188,11 @@ final class Optional<T> {
         return value;
     }
     public T orElseThrow() { return get(); }
+    public <X extends Throwable> T orElseThrow(Supplier<? extends X> create) throws X {
+        if (value == null) throw create.get();
+        return value;
+    }
+    public Stream<T> stream() { return Stream.<T>ofNullable(value); }
     public T orElse(T other) { return value != null ? value : other; }
     public T orElseGet(Supplier<? extends T> other) { return value != null ? value : other.get(); }
     public void ifPresent(Consumer<? super T> action) { if (value != null) action.accept(value); }
@@ -2304,6 +2312,32 @@ class Arrays {
     }
     private static void checkRange(int length, int start, int end) {
         if (start > end) throw new IllegalArgumentException("fromIndex(" + start + ") > toIndex(" + end + ")");
+        if (start < 0) throw new ArrayIndexOutOfBoundsException(start);
+        if (end > length) throw new ArrayIndexOutOfBoundsException(end);
+    }
+
+    static <T> Stream<T> stream(T[] a) { return Stream.<T>$of((Object[]) a, 0, a.length); }
+    static <T> Stream<T> stream(T[] a, int start, int end) {
+        $checkSlice(a.length, start, end);
+        return Stream.<T>$of((Object[]) a, start, end);
+    }
+    static IntStream stream(int[] a) { return IntStream.$of(a, 0, a.length); }
+    static IntStream stream(int[] a, int start, int end) {
+        $checkSlice(a.length, start, end);
+        return IntStream.$of(a, start, end);
+    }
+    static LongStream stream(long[] a) { return LongStream.$of(a, 0, a.length); }
+    static LongStream stream(long[] a, int start, int end) {
+        $checkSlice(a.length, start, end);
+        return LongStream.$of(a, start, end);
+    }
+    static DoubleStream stream(double[] a) { return DoubleStream.$of(a, 0, a.length); }
+    static DoubleStream stream(double[] a, int start, int end) {
+        $checkSlice(a.length, start, end);
+        return DoubleStream.$of(a, start, end);
+    }
+    private static void $checkSlice(int length, int start, int end) {
+        if (start > end) throw new ArrayIndexOutOfBoundsException("origin(" + start + ") > fence(" + end + ")");
         if (start < 0) throw new ArrayIndexOutOfBoundsException(start);
         if (end > length) throw new ArrayIndexOutOfBoundsException(end);
     }

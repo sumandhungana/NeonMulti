@@ -1106,7 +1106,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 .is_some_and(|strings| !self.classes.methods(strings, name).is_empty()),
             _ => takes(false, types.len().checked_sub(1)),
         };
-        let takes_object = types.first().is_some_and(|first| first.adapts_to(ty));
+        // A primitive value has no methods, even if it could become an object.
+        let first = types.first();
+        let takes_object = first.is_some_and(|first| first.is_reference() && first.adapts_to(ty));
         if is_static && is_method && takes_object {
             return position.semantic(format!("the method reference to `{name}` is ambiguous"));
         }

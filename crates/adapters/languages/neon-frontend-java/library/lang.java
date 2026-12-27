@@ -1033,6 +1033,31 @@ class $String {
         return unit(text, index);
     }
     static char[] toCharArray(String text) { return $Text.to_chars(text); }
+    static IntStream chars(String text) {
+        return new IntStream(null, false) {
+            private int next;
+            boolean $advance() {
+                if (next == text.length()) return false;
+                $value = text.charAt(next++);
+                return true;
+            }
+            long $count() { return text.length(); }
+        };
+    }
+    static Stream<String> lines(String text) {
+        return new Stream<String>(null, false) {
+            private int next;
+            boolean $advance() {
+                int length = text.length(), end = next;
+                if (next == length) return false;
+                while (end < length && text.charAt(end) != '\n' && text.charAt(end) != '\r') end++;
+                $value = text.substring(next, end);
+                if (end + 1 < length && text.charAt(end) == '\r' && text.charAt(end + 1) == '\n') end++;
+                next = Math.min(end + 1, length);
+                return true;
+            }
+        };
+    }
     static String concat(String text, String other) {
         return other.length() == 0 ? text : join(text, other);
     }
@@ -1334,6 +1359,7 @@ final class StringBuilder {
     }
 
     int length() { return count; }
+    IntStream chars() { return toString().chars(); }
     boolean isEmpty() { return count == 0; }
     char charAt(int index) {
         check(index);
@@ -1458,7 +1484,13 @@ interface Consumer<T> {
     void accept(T a);
     default Consumer<T> andThen(Consumer<? super T> after) { return a -> { accept(a); after.accept(a); }; }
 }
-interface BiConsumer<T, U> { void accept(T a, U b); }
+interface BiConsumer<T, U> {
+    void accept(T a, U b);
+    default BiConsumer<T, U> andThen(BiConsumer<? super T, ? super U> after) { return (a, b) -> { accept(a, b); after.accept(a, b); }; }
+}
+interface ObjIntConsumer<T> { void accept(T a, int b); }
+interface ObjLongConsumer<T> { void accept(T a, long b); }
+interface ObjDoubleConsumer<T> { void accept(T a, double b); }
 interface Function<T, R> {
     R apply(T a);
     default <V> Function<V, R> compose(Function<? super V, ? extends T> before) { return a -> apply(before.apply(a)); }
@@ -1470,7 +1502,16 @@ interface BiFunction<T, U, R> {
     default <V> BiFunction<T, U, V> andThen(Function<? super R, ? extends V> after) { return (a, b) -> after.apply(apply(a, b)); }
 }
 interface UnaryOperator<T> extends Function<T, T> { static <T> UnaryOperator<T> identity() { return a -> a; } }
-interface BinaryOperator<T> extends BiFunction<T, T, T> { }
+interface BinaryOperator<T> extends BiFunction<T, T, T> {
+    static <T> BinaryOperator<T> minBy(Comparator<? super T> order) {
+        Objects.requireNonNull(order);
+        return (a, b) -> order.compare(a, b) <= 0 ? a : b;
+    }
+    static <T> BinaryOperator<T> maxBy(Comparator<? super T> order) {
+        Objects.requireNonNull(order);
+        return (a, b) -> order.compare(a, b) >= 0 ? a : b;
+    }
+}
 interface Predicate<T> {
     boolean test(T a);
     default Predicate<T> and(Predicate<? super T> other) { return a -> test(a) && other.test(a); }
@@ -1551,6 +1592,10 @@ interface Comparator<T> {
     default <U extends Comparable<? super U>> Comparator<T> thenComparing(Function<? super T, ? extends U> key) {
         return thenComparing(comparing(key));
     }
+    default <U> Comparator<T> thenComparing(Function<? super T, ? extends U> key, Comparator<? super U> order) {
+        return thenComparing(comparing(key, order));
+    }
+    default Comparator<T> thenComparingLong(ToLongFunction<? super T> key) { return thenComparing(comparingLong(key)); }
     default Comparator<T> thenComparingInt(ToIntFunction<? super T> key) { return thenComparing(comparingInt(key)); }
     default Comparator<T> thenComparingDouble(ToDoubleFunction<? super T> key) { return thenComparing(comparingDouble(key)); }
     static <T extends Comparable<? super T>> Comparator<T> naturalOrder() { return (a, b) -> a.compareTo(b); }

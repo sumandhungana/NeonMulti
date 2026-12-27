@@ -77,7 +77,7 @@ pub(crate) struct Method<'a> {
     /// Whether the last parameter takes any number of arguments.
     pub(crate) is_variable: bool,
     /// The exceptions that it declares.
-    pub(crate) throws: Vec<ClassIndex>,
+    pub(crate) throws: Vec<JavaType>,
     code: Code<'a>,
     target: Target,
 }
@@ -154,8 +154,12 @@ pub(crate) struct LambdaClass {
 }
 
 pub(crate) struct Classes<'a> {
+    /// Classes of static imports, with the name of the members or `None` for all.
+    static_imports: Vec<(ClassIndex, Option<&'a str>)>,
     pub(crate) list: Vec<Class<'a>>,
     program: HashMap<&'a str, ClassIndex>,
+    /// The classes within others, by the one around them and their names.
+    nested: HashMap<(ClassIndex, &'a str), ClassIndex>,
     library: HashMap<&'a str, ClassIndex>,
     pub(crate) globals: Vec<hir::Global>,
     /// The package of the program, followed by a dot unless there is none.
@@ -180,6 +184,7 @@ impl<'a> Classes<'a> {
         let mut classes = Self {
             list: Vec::new(),
             program: HashMap::new(),
+            nested: HashMap::new(),
             library: HashMap::new(),
             globals: Vec::new(),
             package: program
@@ -199,6 +204,7 @@ impl<'a> Classes<'a> {
             created: RefCell::new(Vec::new()),
             kept: RefCell::new(HashMap::new()),
             functions: RefCell::new(Vec::new()),
+            static_imports: Vec::new(),
         };
         generics::reset();
         // `Object`, the first class of the library, must be the first of all.
@@ -277,6 +283,26 @@ impl<'a> Classes<'a> {
                 ..comparable
             });
             generics::set_string_supertypes(&[OBJECT, comparable]);
+        }
+        for import in &program.static_imports {
+            let name = import.class.join(".");
+            let class = match classes.find_in_package(&import.class) {
+                Some((mut class, count)) => {
+                    for name in &import.class[count..] {
+                        class = match classes.find_nested(class, name) {
+                            Some(nested) => nested,
+                            None => {
+                                return import.position.unsupported(format!("the class `{name}`"));
+                            }
+                        };
+                    }
+                    class
+                }
+                None => return import.position.unsupported(format!("the class `{name}`")),
+            };
+            classes
+                .static_imports
+                .push((class, import.member.as_deref()));
         }
         // Fields of superclasses come first, and those have fewer ancestors.
         let mut order: Vec<usize> = (0..classes.list.len()).collect();
@@ -379,11 +405,11 @@ impl<'a> Classes<'a> {
             initializer: None,
             initializer_function: Cell::new(None),
         });
-        for (position, nested) in source.nested.iter().enumerate() {
-            if source.nested[..position]
-                .iter()
-                .any(|other| other.name == nested.name)
-            {
+        for nested in &source.nested {
+            // `add` gives the next position to the class.
+            let position = ClassIndex(self.list.len());
+            let key = (index, &*nested.name);
+            if self.nested.insert(key, position).is_some() {
                 return nested
                     .position
                     .semantic(format!("class `{}` is already defined", nested.name));
@@ -693,7 +719,7 @@ impl<'a> Classes<'a> {
                     .parameters
                     .iter()
                     .any(|parameter| parameter.is_variable),
-                throws: self.resolve_exceptions(&method.throws, index)?,
+                throws: self.resolve_exceptions(&method.throws, index, &visible)?,
                 code,
                 target,
             });
@@ -764,7 +790,11 @@ impl<'a> Classes<'a> {
                 .parameters
                 .iter()
                 .any(|parameter| parameter.is_variable),
-            throws: self.resolve_exceptions(&source.throws, class)?,
+            throws: self.resolve_exceptions(
+                &source.throws,
+                class,
+                &self.list[class.0].parameters,
+            )?,
             code: Code::Constructor(Some(source)),
             target: Target::Function(Cell::new(None)),
         })
@@ -775,11 +805,10 @@ impl<'a> Classes<'a> {
         &self,
         names: &[ast::TypeName],
         from: ClassIndex,
-    ) -> Result<Vec<ClassIndex>, JavaError> {
-        let resolve = |name| match self.resolve(name, from, &[])? {
-            JavaType::Class(class) if JavaType::Class(class).widens_to(self.throwable()) => {
-                Ok(ClassIndex(class.index as usize))
-            }
+        variables: &[JavaType],
+    ) -> Result<Vec<JavaType>, JavaError> {
+        let resolve = |name| match self.resolve(name, from, variables)? {
+            ty if ty.widens_to(self.throwable()) => Ok(ty),
             ty => name
                 .position
                 .semantic(format!("`{ty}` is not an exception")),
@@ -799,6 +828,16 @@ impl<'a> Classes<'a> {
     }
 
     /// Whether methods have to declare an exception that they throw.
+    /// The class of an exception that must be caught or declared. For a type variable, that is
+    /// its bound.
+    pub(crate) fn checked_exception(&self, ty: JavaType) -> Option<ClassIndex> {
+        let JavaType::Class(class) = ty.erased() else {
+            return None;
+        };
+        let class = ClassIndex(class.index as usize);
+        self.is_checked_exception(class).then_some(class)
+    }
+
     pub(crate) fn is_checked_exception(&self, class: ClassIndex) -> bool {
         let is_kind = |name| {
             let kind = self.in_library(name);
@@ -1394,17 +1433,20 @@ impl<'a> Classes<'a> {
                     }
                     (result, inherited) => result == inherited,
                 };
-                let is_declared = |&&class: &&ClassIndex| {
+                let is_declared = |ty: &&JavaType| {
                     let mut declared = inherited.throws.iter();
-                    declared.any(|&other| self.is_subclass(class, other))
+                    declared.any(|other| {
+                        let view = |ty: JavaType| ty.substitute(&variables, Side::Out).erased();
+                        view(**ty).is_subtype(view(*other))
+                    })
                 };
                 let mut checked = method.throws.iter();
-                if let Some(class) =
-                    checked.find(|class| self.is_checked_exception(**class) && !is_declared(class))
+                if let Some(ty) =
+                    checked.find(|ty| self.checked_exception(**ty).is_some() && !is_declared(ty))
                 {
                     return source.position.semantic(format!(
                         "method `{}` cannot throw `{}`, because the one in `{}` does not",
-                        method.name, self.list[class.0].name, self.list[declaring.0].name
+                        method.name, ty, self.list[declaring.0].name
                     ));
                 }
                 let problem = if inherited.is_static != method.is_static {
@@ -1538,6 +1580,15 @@ impl<'a> Classes<'a> {
             | "BufferedReader"
             | "Closeable" => "java.io.",
             "Pattern" | "Matcher" | "PatternSyntaxException" => "java.util.regex.",
+            "BaseStream"
+            | "Stream"
+            | "Stream.Builder"
+            | "IntStream"
+            | "LongStream"
+            | "DoubleStream"
+            | "Collector"
+            | "Collector.Characteristics"
+            | "Collectors" => "java.util.stream.",
             "AutoCloseable" => "java.lang.",
             _ if Some(class) >= self.in_library("Iterator") => "java.util.",
             _ => "java.lang.",
@@ -1801,8 +1852,38 @@ impl<'a> Classes<'a> {
     }
 
     pub(crate) fn find_nested(&self, outer: ClassIndex, name: &str) -> Option<ClassIndex> {
-        let is_match = |class: &Class<'_>| class.outer == Some(outer) && class.source.name == name;
-        self.list.iter().position(is_match).map(ClassIndex)
+        self.nested.get(&(outer, name)).copied()
+    }
+
+    /// Finds the class that a static import takes a member from, if it has one that suits. Imports
+    /// of single names hide those of whole classes.
+    pub(crate) fn find_import(
+        &self,
+        name: &str,
+        from: ClassIndex,
+        position: Position,
+        has_member: impl Fn(ClassIndex) -> bool,
+    ) -> Result<Option<ClassIndex>, JavaError> {
+        if self.list[from.0].is_library {
+            return Ok(None);
+        }
+        for is_single in [true, false] {
+            let imports = self.static_imports.iter();
+            let mut found = imports
+                .filter(|(class, member)| {
+                    member.map_or(!is_single, |member| is_single && member == name)
+                        && has_member(*class)
+                })
+                .map(|(class, _)| *class);
+            if let Some(class) = found.next() {
+                return if found.all(|other| other == class) {
+                    Ok(Some(class))
+                } else {
+                    position.unsupported(format!("static imports of `{name}` from several classes"))
+                };
+            }
+        }
+        Ok(None)
     }
 
     /// Finds a class within another one or its supertypes, which can be cyclic while they are not
@@ -1853,7 +1934,7 @@ impl<'a> Classes<'a> {
     fn find_in_package(&self, path: &[String]) -> Option<(ClassIndex, usize)> {
         let names: Vec<&str> = path.iter().map(String::as_str).collect();
         let count = match names[..] {
-            ["java", "util", "function" | "regex", _, ..] => 3,
+            ["java", "util", "function" | "regex" | "stream", _, ..] => 3,
             ["java", "lang" | "util" | "io", _, ..] => 2,
             _ => return None,
         };

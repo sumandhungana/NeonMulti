@@ -246,7 +246,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
                 let call = (&**name, &type_arguments[..], Given::Sources(arguments));
                 let Some(first) = qualifier.first() else {
-                    let class = self.find_visible_method(name);
+                    let mut class = self.find_visible_method(name);
+                    if self.classes.methods(class, name).is_empty()
+                        && let Some(imported) = self.imported_method(name, position)?
+                    {
+                        class = imported;
+                    }
                     let ty = self.classes.class_type(class);
                     let is_own = self.classes.is_subclass(self.class, class);
                     let (ty, receiver) = match self.this {
@@ -339,6 +344,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .unwrap_or(OBJECT)
     }
 
+    fn imported_method(&self, name: &str, position: Position) -> Result<Option<ClassIndex>> {
+        let classes = self.classes;
+        classes.find_import(name, self.class, position, |class| {
+            let mut methods = classes.methods(class, name).into_iter();
+            methods.any(|method| classes.method(method).is_static)
+        })
+    }
+
     /// Finds the innermost class around this code that has a method of this name.
     /// Without any, returns the class itself.
     pub(crate) fn find_visible_method(&self, name: &str) -> ClassIndex {
@@ -353,13 +366,28 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Checks arguments, except those that need to know the parameter they are passed to. If
-    /// only one method comes into question, that includes calls with such arguments.
-    fn arguments(&mut self, given: Given<'a>, is_single: bool) -> Result<Arguments<'a>> {
+    /// only one method comes into question, that includes calls.
+    fn arguments(
+        &mut self,
+        given: Given<'a>,
+        single: Option<Vec<JavaType>>,
+    ) -> Result<Arguments<'a>> {
         let mut arguments = Arguments::default();
         match given {
             Given::Sources(sources) => {
-                for source in sources {
-                    if needs_target(source) || (is_single && has_functions(source)) {
+                for (index, source) in sources.iter().enumerate() {
+                    // What a call returns can depend on the type arguments that are expected.
+                    let parameter = single.as_ref().and_then(|types| types.get(index));
+                    let has_arguments = matches!(parameter,
+                        Some(JavaType::Class(class)) if !class.arguments.is_empty());
+                    let is_call = matches!(
+                        source.kind,
+                        ExpressionKind::Call { .. } | ExpressionKind::MethodCall { .. }
+                    );
+                    if needs_target(source)
+                        || (is_call && has_arguments)
+                        || (single.is_some() && has_functions(source))
+                    {
                         arguments.push(
                             JavaType::Null,
                             constant(JavaType::Null.zero()),
@@ -586,9 +614,29 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let mut others = applicable.iter();
             others.all(|(_, _, other, ..)| widens(parameters, other))
         };
-        let mut specific = applicable
+        // Where types are inferred, methods can come out the same. Then a type variable alone
+        // is less specific than any other declared type, such as `T...`.
+        let is_variable = |index: usize, position: usize| {
+            let candidate = &candidates[index];
+            let formal = candidate.parameters.get(position);
+            formal.is_some_and(|formal| candidate.variables.contains(formal))
+        };
+        let is_general = |index: usize| {
+            let mut others = applicable.iter().map(|&(other, ..)| other);
+            others.any(|other| {
+                let mut positions = 0..types.len();
+                positions
+                    .any(|position| is_variable(index, position) && !is_variable(other, position))
+            })
+        };
+        let mut specific: Vec<_> = applicable
             .iter()
-            .filter(|(_, _, parameters, ..)| is_specific(parameters));
+            .filter(|(_, _, parameters, ..)| is_specific(parameters))
+            .collect();
+        if specific.len() > 1 {
+            specific.retain(|(index, ..)| !is_general(*index));
+        }
+        let mut specific = specific.into_iter();
         if let (Some((index, collects, _, inferred, inference)), None) =
             (specific.next(), specific.next())
         {
@@ -666,7 +714,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
 
         let mut before = Vec::new();
-        let is_single = is_single(&candidates, given.len() + usize::from(receiver.is_text()));
+        let hidden = usize::from(receiver.is_text());
+        let single = single_parameters(&candidates, given.len(), hidden);
         let mut hidden = None;
         // An object to check for null after the arguments are evaluated.
         let mut checked = None;
@@ -687,7 +736,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 hidden = Some(value);
             }
         }
-        let mut arguments = self.arguments(given, is_single)?;
+        let mut arguments = self.arguments(given, single)?;
         let hidden_count = usize::from(hidden.is_some());
         if let Some(value) = hidden {
             arguments.insert(JavaType::String, value);
@@ -699,7 +748,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let candidate = &candidates[chosen.index];
             (candidate.declaring, candidate.method)
         };
-        self.throws(&method.throws, position);
+        self.throws(&chosen.throws(&method.throws), position);
         if is_super && method.is_abstract {
             return position.semantic(format!("method `{name}` of the superclass is abstract"));
         }
@@ -1288,8 +1337,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
             })
             .collect();
-        let is_single = is_single(&candidates, given.len());
-        let mut arguments = self.arguments(given, is_single)?;
+        let single = single_parameters(&candidates, given.len(), 0);
+        let mut arguments = self.arguments(given, single)?;
         let expected = inferred_for.unwrap_or_default();
         let shown = (&arguments, 0);
         let mut chosen = self.select(position, class, &candidates, shown, &[], expected)?;
@@ -1300,7 +1349,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         } else {
             ty
         };
-        self.throws(&constructor.throws, position);
+        self.throws(&chosen.throws(&constructor.throws), position);
         if !classes.needs_constructor(class) {
             return Ok((ty, None));
         }
@@ -1461,7 +1510,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     ) -> Result<(JavaType, hir::Expression)> {
         let Arguments {
             types, mut values, ..
-        } = self.arguments(given, false)?;
+        } = self.arguments(given, None)?;
         let value = match (ty, &types[..]) {
             (JavaType::String, []) => join(string(&[]), string(&[])),
             (JavaType::String, [JavaType::String]) => {
@@ -1575,6 +1624,20 @@ impl Chosen {
         self.formals.iter().map(|&ty| self.view(ty)).collect()
     }
 
+    /// The exceptions that a method can throw. As in Java, a type variable that nothing is known
+    /// about stands for exceptions that need not be declared.
+    fn throws(&self, declared: &[JavaType]) -> Vec<JavaType> {
+        let Some(inferred) = &self.inferred else {
+            return declared.to_vec();
+        };
+        let mut types = declared.to_vec();
+        types.retain(|&ty| !inferred.is_open(ty));
+        for ty in &mut types {
+            *ty = ty.substitute(&inferred.types, Side::Out);
+        }
+        types
+    }
+
     fn result(&self) -> Option<JavaType> {
         self.formal_result.map(|ty| match &self.inferred {
             Some(inferred) => inferred.result(ty, self.expected),
@@ -1633,13 +1696,24 @@ impl<'a> Arguments<'a> {
     }
 }
 
-/// Whether at most one of several methods takes this many arguments.
-fn is_single(candidates: &[Candidate<'_, '_>], count: usize) -> bool {
-    let takes = |candidate: &&Candidate<'_, '_>| {
+/// The parameters of the only method that takes this many arguments, without the first
+/// `hidden` ones. They are empty if there is no such method, and absent if there are several.
+fn single_parameters(
+    candidates: &[Candidate<'_, '_>],
+    count: usize,
+    hidden: usize,
+) -> Option<Vec<JavaType>> {
+    let mut possible = candidates.iter().filter(|candidate| {
         let parameters = candidate.parameters.len();
-        parameters == count || (candidate.method.is_variable && parameters <= count + 1)
-    };
-    candidates.iter().filter(takes).count() <= 1
+        parameters == hidden + count
+            || (candidate.method.is_variable && parameters <= hidden + count + 1)
+    });
+    let first = possible.next();
+    if possible.next().is_some() {
+        return None;
+    }
+    let parameters = first.map(|candidate| candidate.parameters.iter().skip(hidden).copied());
+    Some(parameters.into_iter().flatten().collect())
 }
 
 /// Whether an expression is a call with functions among its arguments, whose types can depend

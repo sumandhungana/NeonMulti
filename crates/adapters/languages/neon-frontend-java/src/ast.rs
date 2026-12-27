@@ -8,7 +8,17 @@ use crate::types::JavaType;
 pub(crate) struct File {
     /// The names of the package, separated by dots in the source.
     pub(crate) package: Vec<String>,
+    pub(crate) static_imports: Vec<StaticImport>,
     pub(crate) classes: Vec<Class>,
+}
+
+/// `import static`, which makes members of a class visible by their names.
+#[derive(Debug)]
+pub(crate) struct StaticImport {
+    pub(crate) position: Position,
+    pub(crate) class: Vec<String>,
+    /// The name of the members, or `None` for all.
+    pub(crate) member: Option<String>,
 }
 
 /// A type as it is written.

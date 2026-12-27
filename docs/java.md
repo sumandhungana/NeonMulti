@@ -42,7 +42,13 @@ To install and use it, see [getting-started.md](getting-started.md).
   `LinkedHashSet`, `TreeSet`, `Iterator`, `ListIterator`, `Optional`, `Collections`,
   `Arrays`, `List.of` and the like, and `for` over anything `Iterable`. Hash tables have
   the same order as in Java.
-- `System.arraycopy`, `clone` of arrays and `String.join`.
+- Streams: `Stream`, `IntStream`, `LongStream` and `DoubleStream` with the operations of
+  Java 17 except `mapMulti`, `spliterator` and the builders of numbers, and all
+  `Collectors` except the concurrent ones. They only do
+  what is needed, in the same order as in Java, and those of numbers create no objects for
+  them.
+- `import static`, and type variables in `throws`.
+- `System.arraycopy`, `clone` of arrays, `String.join` and `StringJoiner`.
 - Lambda expressions, method references and anonymous classes, which can use the variables
   and the object around them; the functional interfaces of `java.util.function`,
   `Runnable`, `Callable`, and `Comparator` with `comparing`, `thenComparing`, `reversed` and
@@ -95,13 +101,18 @@ Everything else is reported as "not supported yet" with its position.
   few rare escapes as not supported when the program runs. A group that matches nothing
   within a repetition, as in `(\b)*`, can be reported differently than in Java.
 - `Character.isLetter` counts a few more characters outside of ASCII than Java does.
-- Streams, views such as `subMap` and `headSet`, and the
-  concurrent collections are missing.
+- Views such as `subMap` and `headSet`, `mapMulti`, and the concurrent collections are
+  missing.
+- `parallel` streams run like others. A collection that changes while a stream reads it is
+  noticed at the next element, which can be earlier than in Java.
+- Streams have the type of an abstract class instead of an interface, and
+  `Collectors.joining` only joins strings.
+- A name that `import static` takes from several classes is not supported.
 - `Map.of` and `Set.of` have the order in which the elements are given. Java's order
   differs between runs.
 - A `HashMap` with very many colliding keys can have another order than in Java, which
   then uses trees. `Stack` extends `ArrayList` instead of `Vector`.
-- Programs with many collections take two to four seconds to compile.
+- Programs with many collections or streams take two to five seconds to compile.
 - Anonymous classes with `<>` or after `outer.new`, and `outer.super(...)`, are missing.
   A class within a method cannot hide another one there that has the same name.
 - Each evaluation of a lambda expression creates an object, also where Java reuses one.
@@ -126,7 +137,7 @@ Everything else is reported as "not supported yet" with its position.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
 - Endless recursion crashes instead of throwing `StackOverflowError`.
 - Final variables cannot be assigned in loops, so a few valid programs are rejected.
-- The existence of imported classes is not checked.
+- The existence of imported classes is not checked, except with `import static`.
 
 ## Plan
 
@@ -145,7 +156,7 @@ Everything else is reported as "not supported yet" with its position.
 | J6d (done) | Core collections, and `for` over them | J5 and J6b |
 | J7a (done) | Formatting, regular expressions, input, resources, random numbers | J6 |
 | J7b (done) | Inner classes without `static`, local classes, initializer blocks | J6c |
-| J7c | Streams | J6 |
+| J7c (done) | Streams, `import static` | J6 |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run
 for long, and can be added at any point after J4.

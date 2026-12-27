@@ -35,7 +35,8 @@ pub(crate) type Result<T> = std::result::Result<T, JavaError>;
 const LIBRARY: &str = concat!(
     include_str!("../library/lang.java"),
     include_str!("../library/util.java"),
-    include_str!("../library/text.java")
+    include_str!("../library/text.java"),
+    include_str!("../library/stream.java")
 );
 
 /// Shown as the source file of library code.
@@ -470,7 +471,7 @@ pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) thrown: Vec<Thrown>,
     /// For each parameter of a `catch` that still has its first value, the checked
     /// exceptions that it can be.
-    pub(crate) caught: HashMap<LocalId, Vec<ClassIndex>>,
+    pub(crate) caught: HashMap<LocalId, Vec<JavaType>>,
     /// The variables that stand for final ones being unassigned, in the order in which those
     /// were assigned.
     pub(crate) assigned_blanks: Vec<LocalId>,
@@ -786,7 +787,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             self.check_blank_fields(position)?;
         }
         let throws = source.map_or(&[][..], |source| &source.throws);
-        self.check_thrown(&self.classes.resolve_exceptions(throws, self.class)?)?;
+        self.check_thrown(&self.classes.resolve_exceptions(
+            throws,
+            self.class,
+            &self.variables,
+        )?)?;
         let captured = self.load_captured();
         body.splice(0..0, captured);
         Ok(hir::Function {
@@ -854,9 +859,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 method.name
             ));
         }
-        let throws = self
-            .classes
-            .resolve_exceptions(&method.throws, self.class)?;
+        let throws =
+            self.classes
+                .resolve_exceptions(&method.throws, self.class, &self.variables)?;
         self.check_thrown(&throws)?;
         let captured = self.load_captured();
         body.splice(0..0, captured);

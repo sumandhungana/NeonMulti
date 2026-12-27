@@ -1,0 +1,83 @@
+0 {1=[a], 2=[to, to], 3=[fig], 4=[kiwi, plum]}
+1 {1=[a], 2=[to], 3=[fig], 4=[plum, kiwi]}
+2 {1=[a], 2=[t], 3=[f], 4=[p, k]}
+3 {1=[a], 2=[to, to], 3=[fig], 4=[kiwi, plum]}
+4 {plum=4, a=1, kiwi=4, fig=3, to=2}
+5 {a=1, fig=3, kiwi=4, plum=4, to=2}
+6 {kiwi=1, fig=1, to=1, plum=1, a=1}
+7 [one=1, two=2, nine=9]
+8 [nine=9, two=2, one=1]
+9 [nine=9, two=2, one=1]
+10 nine=9&one=1&two=2
+11 {nine=9, two=2}
+12 {1=one, 2=two, 9=nine}
+13 {nine=9, one=1, two=2}
+14 Optional[nine=9]
+15 nine
+16 nine
+17 12
+18 12
+19 120
+20 3.0
+21 [5, 4, 3, 2, 1]
+22 [a, to, to, fig, kiwi, plum]
+23 [kiwi, plum, fig, to, to, a]
+24 [kiwi, plum, fig, to, to, a]
+25 [a, to, to, fig, kiwi, plum]
+26 [P[name=Al, age=25], P[name=Bo, age=41], P[name=Bo, age=30]]
+27 [BO, AL, BO]
+28 {Al=[25], Bo=[30, 41]}
+29 {Al=25, Bo=71}
+30 {Al=25.0, Bo=35.5}
+31 {Bo=2, Al=1}
+32 {Al=Optional[P[name=Al, age=25]], Bo=Optional[P[name=Bo, age=30]]}
+33 {Al=P[name=Al, age=25], Bo=P[name=Bo, age=41]}
+34 {Al=P[name=Al, age=25], Bo=P[name=Bo, age=41]}
+35 {false=3, true=2}
+36 [4, 5]
+37 {false={1=[a], 2=[to, to]}, true={3=[fig], 4=[kiwi, plum]}}
+38 [4, 1, 3, 5, 2]
+39 [[4, 1], [1, 3], [3, 5]]
+40 [kiwi, to, a]
+41 [0:kiwi, 1:fig, 2:to, 3:plum, 4:a, 5:to]
+42 h,e,l,l,o
+43 *
+**
+***
+44 {a=3, b=1, n=2}
+45 {a=3, b=1, n=2}
+46 b
+47 true
+48 [4, 1, 3, 5, 2]
+49 [4, 3, 5]
+50 [1, 4, 9]
+51 [[0, 0], [1, 1], [2, 4]]
+52 [a, b]
+53 3.0
+54 [1.0, 0.5, 0.25, 0.125]
+55 7778742049
+56 [0, 1, 1, 2, 3, 5, 8, 13]
+57 Optional[none]
+58 none
+59 3
+60 [1, 2]
+61 1
+63 [5, 2, 4, 6, 3]
+64 [3, 2, 1]
+65 4
+66 [1, 2]
+67 [1, 2]
+68 15
+69 18
+70 [[a], [to, to], [fig], [kiwi, plum]]
+71 true
+72 {Al={false=1, true=0}, Bo={false=1, true=1}}
+73 32.0
+74 [a, b, c]
+75 yx
+76 {0=1, 1=1, 2=2}
+77 10
+78 [P[name=Al!, age=26], P[name=Bo!, age=31], P[name=Bo!, age=42]]
+79 [Al=1, Bo=2]
+80 [big, small]
+81 2

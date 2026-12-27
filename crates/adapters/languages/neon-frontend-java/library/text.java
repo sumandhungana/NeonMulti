@@ -315,6 +315,7 @@ final class Pattern {
     public Predicate<String> asMatchPredicate() { return s -> matcher(s).matches(); }
 
     public String[] split(String text) { return split(text, 0); }
+    public Stream<String> splitAsStream(String text) { return Arrays.stream(split(text)); }
     public String[] split(String text, int limit) {
         List<String> parts = new ArrayList<String>();
         Matcher matcher = matcher(text);
@@ -1045,6 +1046,11 @@ class BufferedReader extends Reader {
         return rest.isEmpty() ? source.$line() : rest;
     }
     public int read() throws IOException { return fill() ? buffer.charAt(position++) : -1; }
+    public Stream<String> lines() {
+        return new Stream<String>(null, false) {
+            boolean $advance() { return ($value = readLine()) != null; }
+        };
+    }
     public String readLine() throws IOException {
         if (!fill()) return null;
         int end = position;
@@ -1258,6 +1264,49 @@ class Random {
     public boolean nextBoolean() { return next(1) != 0; }
     public float nextFloat() { return next(24) / (float) (1 << 24); }
     public double nextDouble() { return (((long) next(26) << 27) + next(27)) / (double) (1L << 53); }
+    public IntStream ints() { return IntStream.generate(() -> nextInt()); }
+    public IntStream ints(long size) {
+        if (size < 0) throw new IllegalArgumentException("size must be non-negative");
+        return $sizedInt(size, () -> nextInt());
+    }
+    private static IntStream $sizedInt(long size, IntSupplier create) {
+        return new IntStream(null, false) {
+            private long left = size;
+            boolean $advance() {
+                if (left == 0) return false;
+                left--;
+                $value = create.getAsInt();
+                return true;
+            }
+            long $count() { return size; }
+        };
+    }
+    public DoubleStream doubles() { return DoubleStream.generate(() -> nextDouble()); }
+    public DoubleStream doubles(long size) {
+        if (size < 0) throw new IllegalArgumentException("size must be non-negative");
+        return $sizedDouble(size, () -> nextDouble());
+    }
+    private static DoubleStream $sizedDouble(long size, DoubleSupplier create) {
+        return new DoubleStream(null, false) {
+            private long left = size;
+            boolean $advance() {
+                if (left == 0) return false;
+                left--;
+                $value = create.getAsDouble();
+                return true;
+            }
+            long $count() { return size; }
+        };
+    }
+    public IntStream ints(int origin, int bound) {
+        if (origin >= bound) throw new IllegalArgumentException("bound must be greater than origin");
+        return IntStream.generate(() -> nextInt(origin, bound));
+    }
+    public IntStream ints(long size, int origin, int bound) {
+        if (size < 0) throw new IllegalArgumentException("size must be non-negative");
+        if (origin >= bound) throw new IllegalArgumentException("bound must be greater than origin");
+        return $sizedInt(size, () -> nextInt(origin, bound));
+    }
     public void nextBytes(byte[] bytes) {
         for (int i = 0; i < bytes.length; ) {
             for (int value = nextInt(), n = Math.min(bytes.length - i, 4); n-- > 0; value >>= 8) bytes[i++] = (byte) value;

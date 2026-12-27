@@ -254,7 +254,7 @@ impl JavaType {
                 (None, _) => self,
             },
             Self::Class(class) if !class.arguments.is_empty() => {
-                let replace = |&argument: &Self| argument.substitute_argument(map);
+                let replace = |&argument: &Self| argument.substitute_argument(map, side);
                 let arguments: Vec<Self> = class.arguments.iter().map(replace).collect();
                 Self::Class(ClassType {
                     arguments: intern_types(&arguments),
@@ -269,14 +269,16 @@ impl JavaType {
         }
     }
 
-    fn substitute_argument(self, map: &[(u32, Self)]) -> Self {
+    fn substitute_argument(self, map: &[(u32, Self)], side: Side) -> Self {
         match self {
             Self::Variable(variable) => {
                 let found = map.iter().find(|(other, _)| *other == variable.id);
                 found.map_or(self, |&(_, ty)| ty)
             }
-            Self::Wildcard(bound, is_super) => match bound.substitute_argument(map) {
+            Self::Wildcard(bound, is_super) => match bound.substitute_argument(map, side) {
                 Self::Wildcard(inner, other) if is_super == other => Self::Wildcard(inner, other),
+                // What accepts any `U` accepts all that extend it, so a parameter can ask for that.
+                Self::Wildcard(inner, _) if side == Side::In => Self::wildcard(*inner, is_super),
                 Self::Wildcard(..) => Self::any(),
                 Self::Loose(bound) if *bound == Self::Null => Self::any(),
                 Self::Loose(bound) => Self::wildcard(*bound, is_super),
@@ -442,6 +444,9 @@ impl Inference {
             (JavaType::Wildcard(formal, true), actual) => {
                 self.relate(*formal, actual, Relation::Below);
             }
+            // An expected `?` says nothing.
+            (_, JavaType::Wildcard(bound, false))
+                if relation == Relation::Below && *bound == OBJECT => {}
             // Only for the expected type, as in `List<? extends Number> x = f()`.
             (formal, JavaType::Wildcard(actual, false)) if relation == Relation::Below => {
                 self.relate(formal, *actual, Relation::Below);
@@ -480,6 +485,44 @@ impl Inference {
 
     /// Finds the types for the variables, or `None` if there are none within the bounds.
     pub(crate) fn solve(&self) -> Option<Inferred> {
+        let (types, open, loose) = self.types();
+        // The bound of a known variable can tell more, as with `K` in `M extends Map<K, V>`.
+        let mut more = Self {
+            found: Vec::new(),
+            ..self.clone()
+        };
+        for (variable, &(number, ty)) in self.types.iter().zip(&types) {
+            if !open.is_empty() && !open.contains(&number) {
+                for bound in variable.bounds() {
+                    more.relate(bound, ty, Relation::Above);
+                }
+            }
+        }
+        more.found.retain(|(number, ..)| open.contains(number));
+        let (types, open, loose) = if more.found.is_empty() {
+            (types, open, loose)
+        } else {
+            more.outside.append(&mut more.found);
+            more.found.clone_from(&self.found);
+            more.types()
+        };
+        let known = |&(number, ty): &(u32, JavaType)| {
+            let is_open = open.contains(&number);
+            let unknown = || JavaType::loose(JavaType::Null);
+            (number, if is_open { unknown() } else { ty })
+        };
+        let known: Substitution = types.iter().map(known).collect();
+        let is_valid = |(&variable, &(number, ty)): (&JavaType, &(u32, JavaType))| {
+            open.contains(&number)
+                || matches!(ty, JavaType::Wildcard(..))
+                || is_within_bounds(variable, ty, &known)
+        };
+        let is_valid = self.types.iter().zip(&types).all(is_valid);
+        is_valid.then_some(Inferred { types, loose, open })
+    }
+
+    /// The types for the variables, and which of them are open or loose, as in `Inferred`.
+    fn types(&self) -> (Substitution, Vec<u32>, Vec<u32>) {
         let of = |known: &[(u32, Relation, JavaType)], variable: u32, relation: Relation| {
             let is_match =
                 |entry: &&(u32, Relation, JavaType)| entry.0 == variable && entry.1 == relation;
@@ -516,13 +559,7 @@ impl Inference {
                 }),
             ));
         }
-        let is_valid = |(&variable, &(number, ty)): (&JavaType, &(u32, JavaType))| {
-            open.contains(&number)
-                || matches!(ty, JavaType::Wildcard(..))
-                || is_within_bounds(variable, ty, &types)
-        };
-        let is_valid = self.types.iter().zip(&types).all(is_valid);
-        is_valid.then_some(Inferred { types, loose, open })
+        (types, open, loose)
     }
 }
 

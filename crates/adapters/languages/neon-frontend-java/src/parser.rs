@@ -3,8 +3,8 @@
 use crate::ast::{
     BaseType, BinaryOp, Binding, Block, Case, Catch, Class, ClassForm, Constructor, Expression,
     ExpressionKind, Field, File, ForEach, Lambda, LambdaBody, LambdaParameter, Literal, Loop,
-    Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind, Switch, Try,
-    TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
+    Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind, StaticImport,
+    Switch, Try, TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
 use std::collections::HashMap;
@@ -213,18 +213,28 @@ impl Parser {
             self.expect(";")?;
             self.path.clone_from(&package);
         }
+        let mut static_imports = Vec::new();
         loop {
             let position = self.position();
             if self.eat_keyword("import") {
-                self.eat_keyword("static");
-                let name = self.qualified_name()?;
+                let is_static = self.eat_keyword("static");
+                let mut name = self.qualified_name()?;
                 if name.first().is_none_or(|first| first != "java") {
                     return position.unsupported("imports from outside the Java library");
                 }
-                if self.eat(".") {
+                let is_for_all = self.eat(".");
+                if is_for_all {
                     self.expect("*")?;
                 }
                 self.expect(";")?;
+                if is_static {
+                    let member = if is_for_all { None } else { name.pop() };
+                    static_imports.push(StaticImport {
+                        position,
+                        class: name,
+                        member,
+                    });
+                }
             } else if !self.eat(";") {
                 break;
             }
@@ -235,7 +245,11 @@ impl Parser {
                 classes.push(self.class()?);
             }
         }
-        Ok(File { package, classes })
+        Ok(File {
+            package,
+            static_imports,
+            classes,
+        })
     }
 
     /// Reads names separated by dots, stopping before a dot that no name follows.

@@ -870,10 +870,10 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("i = $String.units(\"\");", "the method `$String.units`"),
         ("new Thread();", "the class `Thread`"),
         (
-            "java.util.stream.Stream<String> s = null;",
-            "the class `java.util.stream.Stream`",
+            "java.util.concurrent.Future<String> s = null;",
+            "the class `java.util.concurrent.Future`",
         ),
-        ("new java.util.ArrayList<T>().stream();", "the method"),
+        ("new java.util.ArrayList<T>().spliterator();", "the method"),
         ("new String(i, l);", "`new String(int, long)`"),
         (
             "final int x; while (b) x = 1;",
@@ -1391,7 +1391,7 @@ fn rejects_invalid_generics() {
         ),
         (
             "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B<Number> b) { f(B.of(\"a\")); } }",
-            "no accessible method",
+            "cannot convert B<String> to B<Number>",
         ),
         (
             "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { Object o = new B<?>(); }",
@@ -1849,6 +1849,120 @@ fn rejects_invalid_inner_classes() {
 }
 
 #[test]
+fn accepts_streams() {
+    assert_accepted(&[
+        "class T { List<Integer> f(List<String> l) { return l.stream().map(String::length).collect(Collectors.toList()); } }",
+        "class T { <X extends Exception> void f(X x) throws X { throw x; } void g() throws java.io.IOException { f(new java.io.IOException(\"\")); f(new RuntimeException()); } }",
+        "class T { String f(Optional<String> o) throws Exception { return o.orElseThrow(() -> new Exception(\"none\")); } String g(Optional<String> o) { return o.orElseThrow(IllegalStateException::new); } }",
+        "class T { Object[] f(String[] a) { Stream<String> s = Stream.of(a); Stream<int[]> t = Stream.of(new int[] {1}); return s.toArray(); } }",
+        "class T { double f(Stream<? extends Number> s) { return s.mapToDouble(Number::doubleValue).sum(); } void g(Stream<? extends Number> s) { s.forEach(n -> n.intValue()); } }",
+        "class T { <A, B extends Comparable<B>> Optional<A> f(Collection<A> c, Function<A, B> k) { return c.stream().max(Comparator.comparing(k)); } }",
+        "class T { String f(IntStream s) { return s.mapToObj(Integer::toString).collect(Collectors.joining()); } }",
+        "import static java.lang.Math.*; import static java.lang.Integer.MAX_VALUE; import static java.util.Map.Entry.comparingByKey; class T { int f(int a) { return max(a, abs(MAX_VALUE)) + (PI > 3 ? 1 : 0); } Object g() { return comparingByKey(); } }",
+        "import static java.lang.Math.*; class T { static int max(int a) { return a; } int f() { return max(1); } }",
+        "import static java.lang.Math.max; import static java.lang.Integer.*; class T { int f() { return max(1, 2); } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_uses_of_streams() {
+    for (source, kind, about) in [
+        (
+            "class T { List<String> f(List<String> l) { return l.stream().map(String::length).collect(Collectors.toList()); } }",
+            Semantic,
+            "cannot convert Collector<String, ?, List<String>> to",
+        ),
+        (
+            "class T { List<Integer> f(List<Integer> l) { return l.stream().map(x -> x + 1); } }",
+            Semantic,
+            "cannot convert Stream<Integer> to List<Integer>",
+        ),
+        (
+            "class T { String f(List<Integer> l) { return l.stream().collect(Collectors.joining(\",\")); } }",
+            Semantic,
+            "to Collector<? super Integer, ?, String>",
+        ),
+        (
+            "class T { void f(List<Integer> l) { l.stream().filter(x -> x + 1); } }",
+            Semantic,
+            "cannot convert int to boolean",
+        ),
+        (
+            "class T { Map<String, Integer> f(List<String> l) { return l.stream().collect(Collectors.groupingBy(String::length)); } }",
+            Semantic,
+            "cannot convert int to String",
+        ),
+        (
+            "class T { Map<Integer, Integer> f(List<String> l) { return l.stream().collect(Collectors.groupingBy(String::length, Collectors.counting())); } }",
+            Semantic,
+            "cannot convert Map<Integer, Long> to Map<Integer, Integer>",
+        ),
+        (
+            "class T { String f(Optional<String> o) { return o.orElseThrow(() -> new Exception(\"none\")); } }",
+            Semantic,
+            "the exception `Exception` must be caught",
+        ),
+        (
+            "class T { <X extends Exception> void f(X x) { throw x; } }",
+            Semantic,
+            "the exception `X` must be caught",
+        ),
+        (
+            "class T { <X extends Exception> void f(X x) throws X { throw new Exception(); } }",
+            Semantic,
+            "the exception `Exception` must be caught",
+        ),
+        (
+            "class T { <X extends Exception> void f(X x) throws X { throw x; } void g() { f(new java.io.IOException(\"\")); } }",
+            Semantic,
+            "the exception `IOException` must be caught",
+        ),
+        (
+            "class T { <X> void f() throws X { } }",
+            Semantic,
+            "`X` is not an exception",
+        ),
+        (
+            "class T { void f(IntStream s) { s.map(x -> \"a\"); } }",
+            Semantic,
+            "cannot convert String to int",
+        ),
+        (
+            "class T { void f() { new Stream<String>(); } }",
+            Semantic,
+            "which is abstract",
+        ),
+        (
+            "class T { int n = 0; void f(List<Integer> l) { int sum = 0; l.stream().forEach(x -> sum += x); } }",
+            Semantic,
+            "cannot assign the final variable `sum`",
+        ),
+        (
+            "import static java.lang.Math.*; import static java.lang.Integer.*; class T { int f() { return max(1, 2); } }",
+            Unsupported,
+            "static imports of `max` from several classes",
+        ),
+        (
+            "import static java.lang.Math.*; class T { static int max(int a) { return a; } int f() { return max(1, 2); } }",
+            Semantic,
+            "no accessible method",
+        ),
+        (
+            "import static java.util.Nothing.*; class T { }",
+            Unsupported,
+            "the class `java.util.Nothing`",
+        ),
+        (
+            "class T { int f() { return max(1, 2); } }",
+            Semantic,
+            "has no method `max`",
+        ),
+    ] {
+        assert_rejected(compile_file(source), kind, about);
+    }
+}
+
+#[test]
 fn accepts_text_and_resources() {
     assert_accepted(&[
         "class T { void f() throws Exception { try (Scanner a = new Scanner(\"x\"); var b = new BufferedReader(new StringReader(\"y\"));) { a.next(); } try (Scanner c = new Scanner(\"\")) { } catch (RuntimeException e) { } finally { } Scanner d = new Scanner(\"\"); try (d) { } } }",
@@ -2283,6 +2397,11 @@ fn damaged_source_never_panics() {
         int f(O<String> o, int a) { abstract class L { final int b; L(int b) { this.b = b + a; } abstract int g(); } class M extends L { M() { super(a); } \
         int g() { class K { int h() { return a + b + n; } } return new K().h() + O.this.n; } } record R(int x) {} enum E { A } interface F { int m(); } \
         F q = () -> new M().g(); O<String>.I s = o.new I(); return q.m() + s.v.length() + new R(1).x() + E.A.ordinal(); } }",
+    );
+    check_damaged(
+        "import static java.util.stream.Collectors.*; class S { static <X extends Exception> int f(Stream<String> l, Supplier<X> x) throws X { \
+        String m = l.filter(s -> !s.isEmpty()).collect(mapping(s -> s + 1, joining())); \
+        if (m == null) throw x.get(); return IntStream.of(1).map(i -> i + 2).sum(); } }",
     );
     let source = "package p; import java.util.*; /* c */ public class T { static int f(final int a) \
         { int x = 0x1F, y; a: for (int i = 0; i < 9; i++) { if (i == 3) continue a; x += i / a; } \

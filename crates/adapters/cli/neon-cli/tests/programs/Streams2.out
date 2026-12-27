@@ -1,0 +1,53 @@
+a3 b3 a1 a2 b2 [30, 20]
+a3 a1 a2 b1 1
+a0 b0 a1 b1 a2 b2 c1 d1 c2 d2 3 [1, 2]
+seen1 seen2 seen3 3 2
+p1 p2 q2 p3 q3 [2, 3] 1
+in1 out1 in10 out10 true
+t1 t5 [5, 2, 6, 1] [1]
+g0 g1 g2 [0, 1, 2]
+f1 f2 [1, 2, 3]
+[1, 2]
+i1 i2 true 2
+n5 n6 
+[a, b, c] 1[1, 8, 9]
+used: java.lang.IllegalStateException: stream has already been operated upon or closed
+twice: java.lang.IllegalStateException: stream has already been operated upon or closed
+limit: java.lang.IllegalArgumentException: -1
+skip: java.lang.IllegalArgumentException: -2
+null: java.lang.NullPointerException
+first: java.lang.NullPointerException
+duplicate: java.lang.IllegalStateException: Duplicate key 1 (attempted merging values a and c)
+key: java.lang.NullPointerException: element cannot be mapped to a null key
+list: java.lang.UnsupportedOperationException
+empty: java.util.NoSuchElementException: No value present
+store: java.lang.ArrayStoreException: java.lang.Integer
+value: java.lang.NullPointerException
+range: java.lang.ArrayIndexOutOfBoundsException: Array index out of range: 3
+fixed: java.lang.UnsupportedOperationException
+parts: java.lang.UnsupportedOperationException
+no x
+optional: java.lang.IllegalStateException
+{3=fig, 4=lime, 5=apple}
+{3=f, 4=kpdl, 5=a}
+6:kiwi+fig+plum+apple+date+lime
+{false=[plum, apple, date], true=[kiwi, lime]} {false=2, true=4}
+[a, d, e, f, g, i, k, l, m, p, t, u, w]
+applelime2424
+24 6
+{3={g=[fig]}, 4={e=[date, lime], i=[kiwi], m=[plum]}, 5={e=[apple]}}
+3x1,4x4,5x1
+{kiwi=4, fig=3, plum=4, apple=5, date=4, lime=4} 0.39999999999999997
+24 kiwifigplumappledatelime
+0.7 1.0 Infinity 0.1
+OptionalDouble[NaN] LongSummaryStatistics{count=2, sum=10, min=4, average=5.000000, max=6} DoubleSummaryStatistics{count=2, sum=0.800000, min=0.100000, average=0.400000, max=0.700000} IntSummaryStatistics{count=0, sum=0, min=2147483647, average=0.000000, max=-2147483648}
+0.6 3
+OptionalInt[3] OptionalDouble.empty true7 [x]
+[87, 92, 74, 24, 6] [0.730519863614471, 0.08825840967622589] -1076625924 [4, 5, 2, 4, 3, 5]
+[a, b, c] [X, Y] 1
+[2, 3]
+closed second 
+pqr6.52true
+2 0 34359738368 149999985000000
+none {a, b} 6
+true 7 3/1 [1.0, 2, c]
