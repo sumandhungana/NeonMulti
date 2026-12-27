@@ -5,6 +5,7 @@
 //! the gap, so the result may be optimized freely.
 
 mod emit;
+mod roots;
 
 use std::error::Error;
 use std::fmt;

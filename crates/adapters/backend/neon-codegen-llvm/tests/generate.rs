@@ -146,7 +146,7 @@ fn lays_out_constant_arrays_like_others() {
     let source = "module m\ntype $A = array i16\ndata &d = hex \"0100ff7f\"\n\
                   function @f() -> ref $A {\nentry:\n%x = data_array $A, &d\nreturn %x\n}\n";
     let text = generate_text(source).unwrap();
-    let array = r#"@"array.1.A.d" = private constant { i64, i64, [2 x i16] } { i64 0, i64 2, [2 x i16] [i16 1, i16 32767] }, align 8"#;
+    let array = r#"@"array.1.A.d" = private constant { i64, i64, [2 x i16] } { i64 4294967296, i64 2, [2 x i16] [i16 1, i16 32767] }, align 8"#;
     assert!(text.contains(array), "{text}");
     let result = r#"ret ptr addrspace(1) addrspacecast (ptr @"array.1.A.d" to ptr addrspace(1))"#;
     assert!(text.contains(result), "{text}");
@@ -186,4 +186,162 @@ fn tests_types_by_listing_the_subtypes() {
     assert_eq!(text.matches("icmp eq i32").count(), 2, "{text}");
     // The cast to a supertype needs no check.
     assert!(!text.contains("trap"), "{text}");
+}
+
+/// What the generated code writes to the stack of references, and to the address of its end.
+fn root_lines(source: &str) -> Vec<String> {
+    let text = definitions(source);
+    let lines = text.lines().map(str::trim);
+    let is_root = |line: &&str| line.starts_with("store") && line.contains("%root");
+    lines.filter(is_root).map(str::to_owned).collect()
+}
+
+const NODE: &str = "module m\ntype $N = object { next: ref $N }\n";
+
+#[test]
+fn keeps_references_that_are_needed_after_a_call_that_can_collect() {
+    let source = format!(
+        "{NODE}function @f(%a: ref $N, %b: ref $N) -> ref $N {{\nentry:\n\
+         %c = new_object $N\nset_field %c, next, %a\nreturn %c\n}}\n"
+    );
+    // `b` is not needed, and `c` is not needed after another call.
+    assert_eq!(
+        definitions(&source),
+        r#"define internal ptr addrspace(1) @"neon.f"(ptr addrspace(1) %v0, ptr addrspace(1) %v1) {
+entry:
+  %roots = load ptr, ptr @neon_root_top
+  %roots.end = getelementptr inbounds i8, ptr %roots, i64 8
+  %roots.full = icmp ugt ptr %roots.end, getelementptr inbounds (i8, ptr @neon_roots, i64 16777088)
+  br i1 %roots.full, label %overflow, label %enter
+overflow:
+  call void @neon_overflow()
+  unreachable
+enter:
+  %root0 = getelementptr inbounds i8, ptr %roots, i64 0
+  store ptr addrspace(1) %v0, ptr %root0
+  store ptr %roots.end, ptr @neon_root_top
+  br label %bb0
+bb0:
+  %v2 = call ptr addrspace(1) @neon_allocate_object(i64 ptrtoint (ptr getelementptr ({ i64, ptr addrspace(1) }, ptr null, i64 1) to i64), i64 0)
+  %t1 = icmp eq ptr addrspace(1) %v2, null
+  br i1 %t1, label %trap, label %ok2
+ok2:
+  %t3 = getelementptr inbounds { i64, ptr addrspace(1) }, ptr addrspace(1) %v2, i32 0, i32 1
+  store ptr addrspace(1) %v0, ptr addrspace(1) %t3
+  store ptr %roots, ptr @neon_root_top
+  ret ptr addrspace(1) %v2
+trap:
+  call void @llvm.trap()
+  unreachable
+}
+"#
+    );
+}
+
+#[test]
+fn functions_that_cannot_collect_keep_nothing() {
+    let source = format!(
+        "{NODE}function @leaf(%a: ref $N) -> ref $N {{\nentry:\n\
+         %b = get_field %a, next\nreturn %b\n}}\n\
+         function @f(%a: ref $N) -> ref $N {{\nentry:\n\
+         %b = call @leaf(%a)\nreturn %a\n}}\n"
+    );
+    assert_eq!(root_lines(&source), [""; 0]);
+}
+
+#[test]
+fn references_share_slots_unless_they_are_needed_at_the_same_time() {
+    let source = format!(
+        "{NODE}function @make() -> void {{\nentry:\n%n = new_object $N\nreturn\n}}\n\
+         function @f() -> ref $N {{\nentry:\n\
+         %a = new_object $N\ncall @make()\n%x = get_field %a, next\n\
+         %b = new_object $N\ncall @make()\n\
+         %c = new_object $N\nset_field %c, next, %b\nreturn %c\n}}\n"
+    );
+    assert_eq!(
+        root_lines(&source),
+        [
+            "store ptr addrspace(1) null, ptr %root0",
+            "store ptr %roots.end, ptr @neon_root_top",
+            "store ptr addrspace(1) %v0, ptr %root0",
+            "store ptr addrspace(1) %v2, ptr %root0",
+            "store ptr %roots, ptr @neon_root_top",
+        ]
+    );
+}
+
+#[test]
+fn keeps_references_that_change_in_a_loop() {
+    let source = format!(
+        "{NODE}function @f(%go: bool) -> ref $N {{\nentry:\n%z = const.ref $N null\n\
+         jump loop(%z)\nloop(%p: ref $N):\n%c = new_object $N\nset_field %c, next, %p\n\
+         branch %go, loop(%c), end\nend:\nreturn %c\n}}\n"
+    );
+    // The parameter of the block is needed after the call, the new object is not.
+    assert_eq!(
+        root_lines(&source),
+        [
+            "store ptr addrspace(1) null, ptr %root0",
+            "store ptr %roots.end, ptr @neon_root_top",
+            "store ptr addrspace(1) %v2, ptr %root0",
+            "store ptr %roots, ptr @neon_root_top",
+        ]
+    );
+}
+
+#[test]
+fn keeps_arguments_of_the_runtime_during_calls() {
+    let source = "module m\ntype $S = array i16\n\
+                  runtime function @neon_java_join(ref $S, ref $S) -> ref $S\n\
+                  runtime function @neon_java_is_number(ref $S) -> i32\n\
+                  function @f(%a: ref $S, %b: ref $S) -> i32 {\nentry:\n\
+                  %c = runtime_call @neon_java_join(%a, %b)\n\
+                  %d = runtime_call @neon_java_is_number(%c)\nreturn %d\n}\n";
+    // They are not used afterwards, but the runtime reads them after it creates the result.
+    assert_eq!(
+        root_lines(source),
+        [
+            "store ptr addrspace(1) %v0, ptr %root0",
+            "store ptr addrspace(1) %v1, ptr %root1",
+            "store ptr %roots.end, ptr @neon_root_top",
+            "store ptr %roots, ptr @neon_root_top",
+        ]
+    );
+}
+
+#[test]
+fn tells_the_collector_where_references_are() {
+    let source = "module m\ntype $N = object { value: i32, next: ref $N, other: ref $A }\n\
+                  type $A = array ref $N\ntype $B = array i8\n\
+                  global !first = const.ref $N null\nglobal !count = const.i32 0\n\
+                  function @main() -> i32 {\nentry:\n%z = const.i32 0\nreturn %z\n}\n";
+    let text = generate_text(source).unwrap();
+    let line = |start: &str| text.lines().find(|line| line.trim().starts_with(start));
+    let structure = "{ i64, i32, ptr addrspace(1), ptr addrspace(1) }";
+    let offset = |i: u8| {
+        format!("i64 ptrtoint (ptr getelementptr ({structure}, ptr null, i32 0, i32 {i}) to i64)")
+    };
+    assert_eq!(
+        line("@\"references.0\"").unwrap(),
+        format!(
+            "@\"references.0\" = private constant [2 x i64] [{}, {}]",
+            offset(2),
+            offset(3)
+        )
+    );
+    assert_eq!(
+        line("@heap.types").unwrap(),
+        "@heap.types = private constant [3 x { i64, i64, ptr }] [\
+         { i64, i64, ptr } { i64 0, i64 2, ptr @\"references.0\" }, \
+         { i64, i64, ptr } { i64 2, i64 0, ptr null }, \
+         { i64, i64, ptr } { i64 1, i64 0, ptr null }]"
+    );
+    assert_eq!(
+        line("@heap.globals").unwrap(),
+        "@heap.globals = private constant [1 x ptr] [ptr @\"global.first\"]"
+    );
+    assert_eq!(
+        line("call void @neon_start").unwrap().trim(),
+        "call void @neon_start(ptr @heap.types, i64 3, ptr @heap.globals, i64 1)"
+    );
 }

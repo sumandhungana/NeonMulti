@@ -16,6 +16,16 @@ pub struct RuntimeFunction {
     pub result: Option<AbiType>,
 }
 
+impl RuntimeFunction {
+    /// Whether the function can collect garbage. That is the case for all that return a
+    /// reference, since they may create the object. They keep their arguments alive only if
+    /// the caller does.
+    #[must_use]
+    pub const fn may_collect(&self) -> bool {
+        matches!(self.result, Some(Ref))
+    }
+}
+
 const fn procedure(symbol: &'static str, parameters: &'static [AbiType]) -> RuntimeFunction {
     RuntimeFunction {
         symbol,
@@ -208,13 +218,20 @@ pub const JAVA_EXIT: RuntimeFunction = procedure("neon_java_exit", &[I32]);
 /// Returns 1 if a Unicode character is a letter, plus 2 for upper case or 4 for lower case.
 pub const JAVA_LETTER: RuntimeFunction = java("neon_java_letter", &[I32], I32);
 
+/// Prepares the garbage collector: types and their number, addresses of the global variables
+/// that hold references and their number. Compiled code with heap types calls this first. Like
+/// the functions below, only code generators call it, so it is not part of [`ALL`].
+pub const START: RuntimeFunction = procedure("neon_start", &[Ptr, I64, Ptr, I64]);
+
+/// Ends the program because the stack of references is full. Does not return.
+pub const OVERFLOW: RuntimeFunction = procedure("neon_overflow", &[]);
+
 /// Creates a managed object (size in bytes including the header, header) with fields
-/// that are zero. Like [`ALLOCATE_ARRAY`], it is not part of [`ALL`].
+/// that are zero.
 pub const ALLOCATE_OBJECT: RuntimeFunction = java("neon_allocate_object", &[I64, I64], Ref);
 
 /// Creates a managed array (length, element size in bytes, header) filled with zeros. The
-/// length must not be negative. Only code generators call this, so it is not part of
-/// [`ALL`].
+/// length must not be negative.
 pub const ALLOCATE_ARRAY: RuntimeFunction = java("neon_allocate_array", &[I64, I64, I64], Ref);
 
 /// Every runtime function that NIR can call.

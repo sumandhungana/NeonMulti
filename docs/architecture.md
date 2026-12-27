@@ -38,7 +38,8 @@ crates/
       neon-cli             The command line; plugs everything together
   runtime/                 Linked into compiled programs, not part of the compiler
     neon-runtime           Printing, math, errors
-    neon-memory            The managed heap
+    neon-gc                The garbage collector, unfinished: nothing is freed yet
+    neon-memory            Memory for managed objects
     neon-platform          Everything that depends on the operating system
 ```
 
@@ -51,7 +52,7 @@ crates/
 | Types and rules of the language; HIR | `neon-frontend-java`: `check.rs` and the files it uses: `classes.rs`, `statements.rs`, `exceptions.rs`, `generics.rs`, `lambdas.rs`, `places.rs`, `calls.rs`, `text.rs`, `values.rs` | `check` |
 | Variables to SSA form, exceptions to checks after calls; NIR | `neon-hir`: `lower.rs` | `lower` |
 | Check the NIR | `neon-nir`: `verify.rs` | `verify` |
-| NIR to LLVM IR | `neon-codegen-llvm`: `emit.rs` | `llvm` |
+| NIR to LLVM IR; which references the garbage collector must know | `neon-codegen-llvm`: `emit.rs`, `roots.rs` | `llvm` |
 | Machine code, linked with the runtime | `neon-linker` | `clang` |
 
 Only the first three rows are specific to a language.

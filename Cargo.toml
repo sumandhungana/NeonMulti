@@ -22,6 +22,7 @@ neon-codegen-llvm = { path = "crates/adapters/backend/neon-codegen-llvm" }
 neon-compiler = { path = "crates/application/neon-compiler" }
 neon-frontend-java = { path = "crates/adapters/languages/neon-frontend-java" }
 neon-frontend-nir = { path = "crates/adapters/languages/neon-frontend-nir" }
+neon-gc = { path = "crates/runtime/neon-gc" }
 neon-hir = { path = "crates/core/neon-hir" }
 neon-linker = { path = "crates/adapters/backend/neon-linker" }
 neon-memory = { path = "crates/runtime/neon-memory" }
@@ -36,6 +37,9 @@ unsafe_code = "deny"
 # These become part of compiled programs, which should be fast even if the compiler
 # itself is built for development.
 [profile.dev.package.neon-runtime]
+opt-level = 3
+
+[profile.dev.package.neon-gc]
 opt-level = 3
 
 [profile.dev.package.neon-memory]

@@ -117,9 +117,16 @@ existing test programs have to print the same in it.
 
 | Step | Adds | Finished when |
 |---|---|---|
-| G1 | Tables of references, and the separate stack | A check that follows all references passes for every test program |
+| G1 (done) | Tables of references, and the separate stack | A check that overwrites everything it cannot reach passes for every test program |
 | G2 | Marking and freeing | All programs pass in the mode that always collects; a program that allocates 100 GB in total stays small |
 | G3 | Speed and limits | The programs above are measured again; running out of memory can be caught |
+
+### Results of G1
+
+The programs above now take 19%, 17%, 20%, 34% and 42% longer, in the order of the table.
+How deep programs can recurse did not change. To test the check itself, a script removed
+some of the instructions that keep references from ten versions of a program. Without the
+check, all ten still printed the right output. The check found the mistake in all of them.
 
 ## Answers of the project owner
 

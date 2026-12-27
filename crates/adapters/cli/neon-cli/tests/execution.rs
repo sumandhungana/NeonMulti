@@ -67,6 +67,46 @@ fn programs_print_the_expected_output() {
     });
 }
 
+/// Overwrites every object that the garbage collector could free, and runs all programs again.
+/// If the compiler forgot to mention a reference, they do something else or end with an error.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_never_use_objects_that_could_be_freed() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let programs = ["programs", "failures"].map(|folder| tests.join(folder));
+    let programs: Vec<PathBuf> = programs
+        .iter()
+        .flat_map(|folder| fs::read_dir(folder).expect("programs exist"))
+        .map(|entry| entry.expect("entry is readable").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "java")
+        })
+        .collect();
+    let check = |program: &PathBuf| {
+        let name = program.file_stem().expect("programs have names");
+        // These keep many objects, all of which are visited each time.
+        let is_large = name == "Maps" || name == "Objects";
+        let output = Command::new(env!("CARGO_BIN_EXE_neon"))
+            .args(["run", program.to_str().expect("path is Unicode")])
+            .env("NEON_GC_CHECK", if is_large { "997" } else { "1" })
+            .stdin(Stdio::null())
+            .output()
+            .expect("neon starts");
+        for (extension, actual) in [("out", &output.stdout), ("err", &output.stderr)] {
+            if let Ok(expected) = fs::read(program.with_extension(extension)) {
+                assert_eq!(text(actual), text(&expected), "{}", program.display());
+            }
+        }
+        assert!(!text(&output.stderr).contains("broken memory"));
+    };
+    thread::scope(|scope| {
+        for program in &programs {
+            scope.spawn(|| check(program));
+        }
+    });
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn division_by_zero_ends_java_programs_like_an_exception() {

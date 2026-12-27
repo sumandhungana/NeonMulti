@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use crate::roots::{RootPlan, functions_that_collect};
 use neon_abi::{AbiType, layout, runtime};
 use neon_nir::{
     BinaryOp, BlockId, Constant, ConvertOp, DataId, FieldIndex, FloatPredicate, Function,
@@ -20,8 +21,7 @@ macro_rules! line {
 }
 
 /// Managed references have an address space of their own. That does not affect the
-/// machine code, but keeps them apart from other addresses, as LLVM's support for
-/// garbage collection requires.
+/// machine code, but keeps them apart from other addresses.
 const REFERENCE: &str = "ptr addrspace(1)";
 
 const INTRINSICS: &str = "\
@@ -75,12 +75,111 @@ pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
             declaration(&mut output, function)?;
         }
     }
+    collector_tables(&mut output, module);
+    let collects = functions_that_collect(module);
     for function in module.functions() {
         if function.kind() == FunctionKind::Defined {
-            FunctionEmitter::new(module, function)?.emit(&mut output)?;
+            let roots = RootPlan::new(function, &collects);
+            FunctionEmitter::new(module, function, roots)?.emit(&mut output)?;
         }
     }
     Ok(output)
+}
+
+/// Writes what the garbage collector needs to know: where the references are in objects of each
+/// type and which global variables hold some. Also declares its part of the runtime.
+fn collector_tables(output: &mut String, module: &Module) {
+    line!(output, "@{} = external global ptr", layout::ROOT_TOP);
+    line!(
+        output,
+        "@{} = external global [{} x ptr]",
+        layout::ROOTS,
+        layout::ROOT_CAPACITY
+    );
+    line!(
+        output,
+        "declare void @{}(ptr, i64, ptr, i64)",
+        runtime::START.symbol
+    );
+    line!(
+        output,
+        "declare void @{}() noreturn",
+        runtime::OVERFLOW.symbol
+    );
+    if module.heap_types().is_empty() {
+        return;
+    }
+    let mut types = Vec::new();
+    for (index, heap_type) in module.heap_types().iter().enumerate() {
+        let mut offsets = Vec::new();
+        let kind = match &heap_type.kind {
+            HeapTypeKind::Object(fields) => {
+                let structure = structure(module, index);
+                for (position, field) in fields.iter().enumerate() {
+                    if matches!(field.ty, Type::Ref(_)) {
+                        offsets.push(format!(
+                            "i64 ptrtoint (ptr getelementptr ({structure}, ptr null, i32 0, i32 {}) to i64)",
+                            position + 1
+                        ));
+                    }
+                }
+                layout::KIND_OBJECT
+            }
+            HeapTypeKind::Array(Type::Ref(_)) => layout::KIND_REFERENCES,
+            _ => layout::KIND_VALUES,
+        };
+        let count = offsets.len();
+        let references = if offsets.is_empty() {
+            "null".to_owned()
+        } else {
+            line!(
+                output,
+                "@\"references.{index}\" = private constant [{count} x i64] [{}]",
+                offsets.join(", ")
+            );
+            format!("@\"references.{index}\"")
+        };
+        types.push(format!(
+            "{{ i64, i64, ptr }} {{ i64 {kind}, i64 {count}, ptr {references} }}"
+        ));
+    }
+    line!(
+        output,
+        "@heap.types = private constant [{} x {{ i64, i64, ptr }}] [{}]",
+        types.len(),
+        types.join(", ")
+    );
+    let globals = reference_globals(module);
+    line!(
+        output,
+        "@heap.globals = private constant [{} x ptr] {}",
+        globals.len(),
+        if globals.is_empty() {
+            "zeroinitializer".to_owned()
+        } else {
+            format!("[{}]", globals.join(", "))
+        }
+    );
+}
+
+/// The addresses of all global variables that hold references.
+fn reference_globals(module: &Module) -> Vec<String> {
+    let globals = module.globals().iter();
+    globals
+        .filter(|global| matches!(global.initial.ty(), Type::Ref(_)))
+        .map(|global| format!("ptr {}", global_symbol(&global.name)))
+        .collect()
+}
+
+/// The LLVM type of an object with its header.
+fn structure(module: &Module, heap_type: usize) -> String {
+    let mut parts = vec!["i64"];
+    if let Some(HeapTypeKind::Object(fields)) =
+        module.heap_types().get(heap_type).map(|ty| &ty.kind)
+    {
+        parts.extend(fields.iter().map(|field| llvm_type(field.ty)));
+    }
+    format!("{{ {} }}", parts.join(", "))
 }
 
 fn declaration(output: &mut String, function: &Function) -> Result<(), CodegenError> {
@@ -209,7 +308,7 @@ fn constant_arrays(output: &mut String, module: &Module) {
             output,
             "{name} = private constant {{ i64, i64, [{count} x i{bits}] }} \
              {{ i64 {}, i64 {count}, [{count} x i{bits}] {elements} }}, align 8",
-            heap_type.as_u32()
+            u64::from(heap_type.as_u32()) | layout::HEADER_CONSTANT
         );
     }
 }
@@ -280,6 +379,8 @@ struct Edge {
 struct FunctionEmitter<'a> {
     module: &'a Module,
     function: &'a Function,
+    /// Which references to keep on the stack for them.
+    roots: RootPlan,
     /// How each value is written where it is used.
     operands: Vec<String>,
     /// The instructions of each NIR block, without its label and phis.
@@ -297,7 +398,11 @@ struct FunctionEmitter<'a> {
 }
 
 impl<'a> FunctionEmitter<'a> {
-    fn new(module: &'a Module, function: &'a Function) -> Result<Self, CodegenError> {
+    fn new(
+        module: &'a Module,
+        function: &'a Function,
+        roots: RootPlan,
+    ) -> Result<Self, CodegenError> {
         let signature = function.signature();
         if function.name == "main"
             && (!signature.parameters.is_empty() || signature.result != Some(Type::I32))
@@ -332,6 +437,7 @@ impl<'a> FunctionEmitter<'a> {
         Ok(Self {
             module,
             function,
+            roots,
             operands,
             bodies: Vec::new(),
             edges: function.blocks().iter().map(|_| Vec::new()).collect(),
@@ -349,6 +455,10 @@ impl<'a> FunctionEmitter<'a> {
             self.label = format!("bb{index}");
             for instruction in &block.instructions {
                 self.instruction(&instruction.kind, instruction.result);
+                if let Some(result) = instruction.result {
+                    let store = self.keep(result);
+                    self.code.push_str(&store);
+                }
             }
             if let Some(terminator) = &block.terminator {
                 self.terminator(&terminator.kind);
@@ -373,7 +483,9 @@ impl<'a> FunctionEmitter<'a> {
             symbol(function),
             parameters.join(", ")
         );
-        line!(output, "entry:\n{}  br label %bb0", self.allocations);
+        line!(output, "entry:");
+        output.push_str(&self.allocations);
+        output.push_str(&self.prologue());
         for (index, block) in function.blocks().iter().enumerate() {
             line!(output, "bb{index}:");
             // A block without predecessors has no phis; nothing it computes from
@@ -391,6 +503,9 @@ impl<'a> FunctionEmitter<'a> {
                     line!(output, "  {name} = phi {ty} {}", incoming.join(", "));
                 }
             }
+            for &parameter in &block.parameters {
+                output.push_str(&self.keep(parameter));
+            }
             output.push_str(&self.bodies[index]);
         }
         if self.has_trap {
@@ -398,6 +513,77 @@ impl<'a> FunctionEmitter<'a> {
         }
         line!(output, "}}");
         Ok(())
+    }
+
+    /// Starts the program if this is `main`, and makes room for the references to keep.
+    fn prologue(&self) -> String {
+        let mut code = String::new();
+        if self.function.name == "main" && !self.module.heap_types().is_empty() {
+            line!(
+                code,
+                "  call void @{}(ptr @heap.types, i64 {}, ptr @heap.globals, i64 {})",
+                runtime::START.symbol,
+                self.module.heap_types().len(),
+                reference_globals(self.module).len()
+            );
+        }
+        let count = self.roots.slot_count();
+        if count == 0 {
+            line!(code, "  br label %bb0");
+            return code;
+        }
+        let size = size_of::<u64>();
+        line!(code, "  %roots = load ptr, ptr @{}", layout::ROOT_TOP);
+        line!(
+            code,
+            "  %roots.end = getelementptr inbounds i8, ptr %roots, i64 {}",
+            count * size
+        );
+        line!(
+            code,
+            "  %roots.full = icmp ugt ptr %roots.end, getelementptr inbounds (i8, ptr @{}, i64 {})",
+            layout::ROOTS,
+            (layout::ROOT_CAPACITY - layout::ROOT_RESERVE) * size
+        );
+        line!(
+            code,
+            "  br i1 %roots.full, label %overflow, label %enter\n\
+             overflow:\n  call void @{}()\n  unreachable\nenter:",
+            runtime::OVERFLOW.symbol
+        );
+        let parameters = self.function.parameters();
+        for slot in 0..count {
+            line!(
+                code,
+                "  %root{slot} = getelementptr inbounds i8, ptr %roots, i64 {}",
+                slot * size
+            );
+            let is_kept = |&&parameter: &&ValueId| self.roots.slot(parameter) == Some(slot);
+            // What a slot held before belongs to another function that has returned.
+            if !parameters.iter().any(|parameter| is_kept(&parameter)) {
+                line!(code, "  store {REFERENCE} null, ptr %root{slot}");
+            }
+        }
+        for &parameter in parameters {
+            code.push_str(&self.keep(parameter));
+        }
+        line!(code, "  store ptr %roots.end, ptr @{}", layout::ROOT_TOP);
+        line!(code, "  br label %bb0");
+        code
+    }
+
+    /// Stores a reference that is needed after a call that can collect garbage.
+    fn keep(&self, value: ValueId) -> String {
+        self.roots.slot(value).map_or_else(String::new, |slot| {
+            format!("  store {}, ptr %root{slot}\n", self.typed(value))
+        })
+    }
+
+    /// Gives up the room for references before returning.
+    fn forget_roots(&mut self) {
+        if self.roots.slot_count() > 0 {
+            line!(self.code, "  store ptr %roots, ptr @{}", layout::ROOT_TOP);
+        }
     }
 
     fn operand(&self, value: ValueId) -> String {
@@ -448,7 +634,7 @@ impl<'a> FunctionEmitter<'a> {
         match *kind {
             // Written directly where they are used.
             InstructionKind::Const(_) | InstructionKind::DataAddress(_) => {}
-            // There is no collector yet that could stop the thread.
+            // There is only one thread, so the collector never has to stop another.
             InstructionKind::Safepoint => {}
             InstructionKind::Binary { op, lhs, rhs } => self.binary(&name, op, lhs, rhs),
             InstructionKind::Convert { op, ty, operand } => {
@@ -566,7 +752,7 @@ impl<'a> FunctionEmitter<'a> {
                 line!(self.code, "  store {value}, {REFERENCE} {address}");
             }
             InstructionKind::NewObject(heap_type) => {
-                let structure = self.structure(heap_type);
+                let structure = structure(self.module, heap_type.as_u32() as usize);
                 // The size is the distance between two such structures.
                 line!(
                     self.code,
@@ -632,21 +818,10 @@ impl<'a> FunctionEmitter<'a> {
         ))
     }
 
-    /// The LLVM type of an object with its header.
-    fn structure(&self, heap_type: HeapTypeId) -> String {
-        let mut parts = vec!["i64"];
-        if let Some(HeapTypeKind::Object(fields)) =
-            self.module.heap_type(heap_type).map(|ty| &ty.kind)
-        {
-            parts.extend(fields.iter().map(|field| llvm_type(field.ty)));
-        }
-        format!("{{ {} }}", parts.join(", "))
-    }
-
     /// Computes the address of a field, trapping if the object is null.
     fn field(&mut self, object: ValueId, field: FieldIndex) -> String {
         let structure = match self.nir_type(object) {
-            Type::Ref(heap_type) => self.structure(heap_type),
+            Type::Ref(heap_type) => structure(self.module, heap_type.as_u32() as usize),
             _ => "{ i64 }".to_owned(),
         };
         let object = self.operand(object);
@@ -803,8 +978,12 @@ impl<'a> FunctionEmitter<'a> {
 
     fn terminator(&mut self, kind: &TerminatorKind) {
         match kind {
-            TerminatorKind::Return(None) => line!(self.code, "  ret void"),
+            TerminatorKind::Return(None) => {
+                self.forget_roots();
+                line!(self.code, "  ret void");
+            }
             TerminatorKind::Return(Some(value)) => {
+                self.forget_roots();
                 line!(self.code, "  ret {}", self.typed(*value));
             }
             TerminatorKind::Jump(target) => {

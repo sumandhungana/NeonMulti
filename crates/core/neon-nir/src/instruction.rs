@@ -392,6 +392,75 @@ pub struct Instruction {
     pub location: Option<SourceLocation>,
 }
 
+impl InstructionKind {
+    /// Calls a function with each value that the instruction uses, in order.
+    pub fn for_each_operand(&self, mut visit: impl FnMut(ValueId)) {
+        match *self {
+            Self::Const(_)
+            | Self::DataAddress(_)
+            | Self::GetGlobal(_)
+            | Self::StackAlloc(_)
+            | Self::NewObject(_)
+            | Self::TypeIndex(_)
+            | Self::DataArray { .. }
+            | Self::Safepoint => {}
+            Self::Convert { operand: value, .. }
+            | Self::SetGlobal { value, .. }
+            | Self::FNeg(value)
+            | Self::Load { address: value, .. }
+            | Self::GetField { object: value, .. }
+            | Self::TypeOf(value)
+            | Self::InstanceOf { value, .. }
+            | Self::Cast { value, .. }
+            | Self::NewArray { length: value, .. }
+            | Self::ArrayLength(value) => visit(value),
+            Self::Binary {
+                lhs: first,
+                rhs: second,
+                ..
+            }
+            | Self::ICmp {
+                lhs: first,
+                rhs: second,
+                ..
+            }
+            | Self::FCmp {
+                lhs: first,
+                rhs: second,
+                ..
+            }
+            | Self::Store {
+                address: first,
+                value: second,
+            }
+            | Self::SetField {
+                object: first,
+                value: second,
+                ..
+            }
+            | Self::ArrayGet {
+                array: first,
+                index: second,
+            } => {
+                visit(first);
+                visit(second);
+            }
+            Self::ArraySet {
+                array,
+                index,
+                value,
+            } => {
+                visit(array);
+                visit(index);
+                visit(value);
+            }
+            Self::Call { ref arguments, .. } | Self::RuntimeCall { ref arguments, .. } => {
+                arguments.iter().copied().for_each(visit);
+            }
+        }
+    }
+}
+
 /// A destination block with the arguments for its parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JumpTarget {

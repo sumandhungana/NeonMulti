@@ -16,17 +16,17 @@ pub type Reference = Option<NonNull<Array>>;
 /// The offset of the first element.
 const ELEMENTS: usize = size_of::<Array>();
 
+fn allocate(size: Option<usize>, header: i64) -> NonNull<u8> {
+    let memory = size
+        .ok_or(neon_gc::Error::OutOfMemory)
+        .and_then(|size| neon_gc::allocate(size, header));
+    memory.unwrap_or_else(|error| crate::fail(&error.to_string()))
+}
+
 /// Implements `neon_abi::runtime::ALLOCATE_OBJECT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_allocate_object(size: i64, header: i64) -> Option<NonNull<u8>> {
-    let memory = usize::try_from(size).ok().and_then(neon_memory::allocate);
-    let Some(memory) = memory else {
-        crate::fail("out of memory");
-    };
-    // SAFETY: the memory is aligned, not used by anything else, and has room for at
-    // least the header.
-    unsafe { memory.cast::<i64>().write(header) };
-    Some(memory)
+    Some(allocate(usize::try_from(size).ok(), header))
 }
 
 /// Implements `neon_abi::runtime::ALLOCATE_ARRAY`.
@@ -36,10 +36,7 @@ pub extern "C" fn neon_allocate_array(length: i64, element_size: i64, header: i6
         .checked_mul(element_size)
         .and_then(|size| usize::try_from(size).ok())
         .and_then(|size| size.checked_add(ELEMENTS));
-    let Some(memory) = size.and_then(neon_memory::allocate) else {
-        crate::fail("out of memory");
-    };
-    let array = memory.cast::<Array>();
+    let array = allocate(size, header).cast::<Array>();
     // SAFETY: the memory is large enough, aligned and not used by anything else.
     unsafe { array.write(Array { header, length }) };
     Some(array)
@@ -55,6 +52,19 @@ pub(crate) unsafe fn new_like(array: Reference, length: i32) -> Reference {
     let header = unsafe { array?.as_ref().header };
     let size = i64::try_from(size_of::<Reference>()).unwrap_or(i64::MAX);
     neon_allocate_array(length.max(0).into(), size, header)
+}
+
+/// Changes an element of an array of references.
+///
+/// # Safety
+///
+/// `array` must be an array of references that has this element.
+pub(crate) unsafe fn set_reference(array: NonNull<Array>, index: usize, element: Reference) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let elements = array.byte_add(ELEMENTS).cast::<Reference>();
+        elements.add(index).write(element);
+    }
 }
 
 /// Creates an array with the given header and elements, which must not contain padding.

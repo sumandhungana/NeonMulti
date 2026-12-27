@@ -3,7 +3,7 @@
 use std::fmt::{Display, LowerExp};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::array::{Reference, elements, from_parts, from_slice, new_like};
+use crate::array::{Reference, elements, from_parts, from_slice, new_like, set_reference};
 use crate::{fail, print, print_error, print_utf16};
 use neon_platform::LINE_SEPARATOR;
 
@@ -118,11 +118,17 @@ pub extern "C" fn neon_java_line_separator() -> Reference {
 /// Implements `neon_abi::runtime::JAVA_ARGUMENTS`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_java_arguments(array_type: i32) -> Reference {
-    let arguments: Vec<Reference> = std::env::args_os()
-        .skip(1)
-        .map(|argument| string(&argument.to_string_lossy()))
-        .collect();
-    from_slice(array_type.into(), &arguments)
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let empty: Vec<Reference> = vec![None; arguments.len()];
+    let array = from_slice(array_type.into(), &empty)?;
+    // Creating the strings can collect garbage.
+    let _root = neon_gc::protect(array.cast());
+    for (index, argument) in arguments.iter().enumerate() {
+        let text = string(&argument.to_string_lossy());
+        // SAFETY: the array was created with room for as many references.
+        unsafe { set_reference(array, index, text) };
+    }
+    Some(array)
 }
 
 /// Implements `neon_abi::runtime::JAVA_JOIN`.

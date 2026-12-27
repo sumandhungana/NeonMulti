@@ -15,8 +15,9 @@ pub mod array;
 pub mod java;
 pub mod math;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use neon_gc::HeapType;
 use neon_platform::{LINE_SEPARATOR, exit, flush_stdout, write_stderr, write_stdout};
 
 /// The first half of a character that was printed as UTF-16, or 0. The second half
@@ -84,6 +85,38 @@ unsafe fn bytes<'a>(address: *const u8, length: i64) -> &'a [u8] {
         }
         _ => &[],
     }
+}
+
+/// The name of an environment variable that turns on the check of the garbage collector. Its
+/// value is the number of allocations between two checks.
+const CHECK: &str = "NEON_GC_CHECK";
+
+/// Implements `neon_abi::runtime::START`.
+///
+/// # Safety
+///
+/// `types` must point to that many descriptions of heap types, and `globals` to that many
+/// addresses of variables with references. Neither may ever change.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_start(
+    types: *const HeapType,
+    type_count: i64,
+    globals: *const *const AtomicPtr<u8>,
+    global_count: i64,
+) {
+    let count = |count: i64| usize::try_from(count).unwrap_or(0);
+    // SAFETY: guaranteed by the caller. Compiled code calls this first.
+    unsafe { neon_gc::start(types, count(type_count), globals, count(global_count)) };
+    let interval = std::env::var(CHECK).ok();
+    if let Some(interval) = interval.and_then(|interval| interval.parse().ok()) {
+        neon_gc::check::turn_on(interval);
+    }
+}
+
+/// Implements `neon_abi::runtime::OVERFLOW`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_overflow() {
+    fail("stack overflow");
 }
 
 /// Implements `neon_abi::runtime::FLUSH`.
@@ -177,6 +210,9 @@ mod tests {
         let _: [extern "C" fn(f64, f64) -> f64; 2] = [math::neon_math_atan2, java::neon_java_pow];
 
         let _: extern "C" fn(i64, i64, i64) -> Reference = array::neon_allocate_array;
+        let _: unsafe extern "C" fn(*const HeapType, i64, *const *const AtomicPtr<u8>, i64) =
+            neon_start;
+        let _: extern "C" fn() = neon_overflow;
         let _: [unsafe extern "C" fn(Reference); 3] = [
             java::neon_java_print_string,
             java::neon_java_fail,

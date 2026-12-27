@@ -150,6 +150,7 @@ Use `neon-frontend-java` as the model for a complete frontend: `lexer.rs`,
 
 | The language needs | Then |
 |---|---|
+| Managed objects | Nothing. The backend tells the garbage collector about all references. Functions of the runtime that create several objects use `neon_gc::protect` |
 | A library function | Write it in the language itself where possible, as `library/lang.java` does. Otherwise add it to `neon_abi::runtime` and `neon-runtime` |
 | A control structure or operator | Express it with existing HIR. Extend HIR if several languages would use it |
 | A new kind of operation | Extend NIR, following the `change-nir` skill. It must make sense for more than one language |
