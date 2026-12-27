@@ -3,6 +3,9 @@
 A native compiler and runtime for multiple programming languages, written in Rust.
 Programs become native executables that need no JVM or other language runtime.
 
+On Windows, extract the package and double-click `install.cmd`; nothing else has to be
+installed. See [getting started](docs/getting-started.md).
+
 ```sh
 neon run examples/Main.java           # compile and run
 neon run --trace examples/Main.java   # also show the language and each stage

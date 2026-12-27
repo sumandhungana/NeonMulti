@@ -98,12 +98,14 @@ impl fmt::Display for LinkError {
         match self {
             Self::MissingRuntime(path) => write!(
                 f,
-                "runtime library not found at {}; run `cargo build` or set {RUNTIME_VARIABLE}",
+                "runtime library not found at {}; install neon again, or run `cargo build \
+                 --workspace` if you build it yourself",
                 path.display()
             ),
             Self::Start { clang, error } => write!(
                 f,
-                "cannot run {}: {error}; install clang or set {CLANG_VARIABLE}",
+                "cannot run {}: {error}; install neon from its package, which includes clang, \
+                 or set {CLANG_VARIABLE}",
                 clang.display()
             ),
             Self::Clang(output) => write!(f, "clang failed:\n{output}"),
@@ -190,6 +192,18 @@ const MINGW_LIBRARIES: &[&str] = &[
 /// The suffix of executable file names, such as `.exe`.
 pub const EXECUTABLE_SUFFIX: &str = env::consts::EXE_SUFFIX;
 
+/// Finds the `clang` that is installed along with the compiler: in the folder `toolchain`
+/// next to the one with the compiler's executable.
+fn bundled_clang(program: &Path) -> Option<PathBuf> {
+    let clang = program
+        .parent()?
+        .parent()?
+        .join("toolchain")
+        .join("bin")
+        .join(format!("clang{EXECUTABLE_SUFFIX}"));
+    clang.is_file().then_some(clang)
+}
+
 /// Compiles the LLVM IR file `ir` and links it into the executable `output`.
 fn link(ir: &Path, output: &Path) -> Result<(), LinkError> {
     let runtime = match env::var_os(RUNTIME_VARIABLE) {
@@ -201,7 +215,13 @@ fn link(ir: &Path, output: &Path) -> Result<(), LinkError> {
     if !runtime.is_file() {
         return Err(LinkError::MissingRuntime(runtime));
     }
-    let clang = PathBuf::from(env::var_os(CLANG_VARIABLE).unwrap_or_else(|| "clang".into()));
+    let clang = match env::var_os(CLANG_VARIABLE) {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe()
+            .ok()
+            .and_then(|program| bundled_clang(&program))
+            .unwrap_or_else(|| "clang".into()),
+    };
 
     let mut target = OsString::from("--target=");
     target.push(HOST.triple);
@@ -221,5 +241,23 @@ fn link(ir: &Path, output: &Path) -> Result<(), LinkError> {
     } else {
         let output = String::from_utf8_lossy(&result.stderr).trim().to_owned();
         Err(LinkError::Clang(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_clang_in_the_installed_package() {
+        let directory = TemporaryDirectory::new().unwrap();
+        let program = directory.path().join("bin").join("neon");
+        assert_eq!(bundled_clang(&program), None);
+        let tools = directory.path().join("toolchain").join("bin");
+        fs::create_dir_all(&tools).unwrap();
+        let clang = tools.join(format!("clang{EXECUTABLE_SUFFIX}"));
+        fs::write(&clang, "").unwrap();
+        assert_eq!(bundled_clang(&program), Some(clang));
+        assert_eq!(bundled_clang(Path::new("neon")), None);
     }
 }

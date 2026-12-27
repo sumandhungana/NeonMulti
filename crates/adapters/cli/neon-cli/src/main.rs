@@ -33,7 +33,8 @@ Options:
   -V, --version    Print version information
 
 Environment:
-  NEON_CLANG       The clang executable to use, if not `clang` on the path
+  NEON_CLANG       The clang executable to use, if not the one installed with neon
+                   or `clang` on the path
   NEON_RUNTIME     The runtime library to link, if not the one next to neon";
 
 /// What the command line asked for.
