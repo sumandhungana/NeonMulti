@@ -16,10 +16,16 @@ pub type Reference = Option<NonNull<Array>>;
 /// The offset of the first element.
 const ELEMENTS: usize = size_of::<Array>();
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the lower half is the type"
+)]
 fn allocate(size: Option<usize>, header: i64) -> NonNull<u8> {
     let memory = size
         .ok_or(neon_gc::Error::OutOfMemory)
-        .and_then(|size| neon_gc::allocate(size, header));
+        // The upper half of a header belongs to the object that it comes from.
+        .and_then(|size| neon_gc::allocate(size, header as u32));
     memory.unwrap_or_else(|error| crate::fail(&error.to_string()))
 }
 
@@ -38,7 +44,7 @@ pub extern "C" fn neon_allocate_array(length: i64, element_size: i64, header: i6
         .and_then(|size| size.checked_add(ELEMENTS));
     let array = allocate(size, header).cast::<Array>();
     // SAFETY: the memory is large enough, aligned and not used by anything else.
-    unsafe { array.write(Array { header, length }) };
+    unsafe { (*array.as_ptr()).length = length };
     Some(array)
 }
 

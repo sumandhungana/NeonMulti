@@ -87,9 +87,14 @@ unsafe fn bytes<'a>(address: *const u8, length: i64) -> &'a [u8] {
     }
 }
 
-/// The name of an environment variable that turns on the check of the garbage collector. Its
-/// value is the number of allocations between two checks.
+// Environment variables for tests of the garbage collector. Their value is a number of
+// allocations.
+
+/// Overwrites objects that could be freed instead of freeing them, at every so many.
 const CHECK: &str = "NEON_GC_CHECK";
+
+/// Collects garbage at every so many, even if there is enough memory.
+const INTERVAL: &str = "NEON_GC_INTERVAL";
 
 /// Implements `neon_abi::runtime::START`.
 ///
@@ -107,9 +112,11 @@ pub unsafe extern "C" fn neon_start(
     let count = |count: i64| usize::try_from(count).unwrap_or(0);
     // SAFETY: guaranteed by the caller. Compiled code calls this first.
     unsafe { neon_gc::start(types, count(type_count), globals, count(global_count)) };
-    let interval = std::env::var(CHECK).ok();
-    if let Some(interval) = interval.and_then(|interval| interval.parse().ok()) {
+    let number = |name| std::env::var(name).ok()?.parse().ok();
+    if let Some(interval) = number(CHECK) {
         neon_gc::check::turn_on(interval);
+    } else if let Some(interval) = number(INTERVAL) {
+        neon_gc::collect_at_every(interval);
     }
 }
 

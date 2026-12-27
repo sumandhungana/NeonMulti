@@ -91,8 +91,8 @@ Everything else is reported as "not supported yet" with its position.
 
 ## Known differences
 
-- **Memory is never freed.** Programs that keep creating strings or arrays run out of
-  it eventually; see [ADR 11](adr/0011-allocate-without-freeing.md).
+- Running out of memory ends the program, and cannot be caught. A garbage collector frees
+  what is not needed any more; see [ADR 17](adr/0017-garbage-collection.md).
 - A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
   not name the modules of the classes.
 - Formatting always follows the conventions of the English language. Dates (`%t`) and
@@ -131,7 +131,6 @@ Everything else is reported as "not supported yet" with its position.
 - Stack traces leave out the methods of the Java library. A `NoClassDefFoundError` for a
   class that could not be initialized does not name the cause.
 - `assert` and `getStackTrace` are missing.
-- Running out of memory cannot be caught.
 - Trigonometric functions, `exp`, `log`, `cbrt` and `pow` can differ in the last digit,
   which Java permits.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
@@ -158,9 +157,7 @@ Everything else is reported as "not supported yet" with its position.
 | J7b (done) | Inner classes without `static`, local classes, initializer blocks | J6c |
 | J7c (done) | Streams, `import static` | J6 |
 
-A garbage collector is not part of these steps. It becomes necessary once programs run
-for long, and can be added at any point after J4. [ADR 17](adr/0017-garbage-collection.md)
-proposes one.
+The garbage collector has its own steps in [ADR 17](adr/0017-garbage-collection.md).
 
 ## Testing
 

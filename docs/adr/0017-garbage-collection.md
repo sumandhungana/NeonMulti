@@ -1,9 +1,9 @@
 # 17. Free memory with a precise collector that does not move objects
 
-Status: Accepted, implementation in progress
+Status: Accepted
 Date: 2026-12-27
 
-Replaces ADR 11 once memory is freed (step G2).
+Replaces ADR 11.
 
 ## Context
 
@@ -118,7 +118,7 @@ existing test programs have to print the same in it.
 | Step | Adds | Finished when |
 |---|---|---|
 | G1 (done) | Tables of references, and the separate stack | A check that overwrites everything it cannot reach passes for every test program |
-| G2 | Marking and freeing | All programs pass in the mode that always collects; a program that allocates 100 GB in total stays small |
+| G2 (done) | Marking and freeing | All programs pass in the mode that always collects; a program that allocates 100 GB in total stays small |
 | G3 | Speed and limits | The programs above are measured again; running out of memory can be caught |
 
 ### Results of G1
@@ -127,6 +127,21 @@ The programs above now take 19%, 17%, 20%, 34% and 42% longer, in the order of t
 How deep programs can recurse did not change. To test the check itself, a script removed
 some of the instructions that keep references from ten versions of a program. Without the
 check, all ten still printed the right output. The check found the mistake in all of them.
+
+### Results of G2
+
+A program that creates 100 GB of small objects, text, maps and large arrays never uses more
+than 38 MB, and one for trees 39 MB instead of over 600 MB.
+
+The three states, timed alternately in one session (best of 12 runs, in milliseconds). The
+values for G1 differ from those above by what the computer did at the time:
+
+| Program | Before | G1 | G2 |
+|---|---|---|---|
+| Creating trees | 522 | 696 (+33%) | 761 (+45%) |
+| Text with `StringBuilder` | 116 | 137 (+18%) | 166 (+43%) |
+| `HashMap` and sorting | 312 | 413 (+32%) | 470 (+50%) |
+| Walking a tree, without allocating | 1046 | 1498 (+43%) | 1479 (+41%) |
 
 ## Answers of the project owner
 

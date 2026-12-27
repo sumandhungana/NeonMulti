@@ -26,6 +26,7 @@ cargo test -p neon-cli --test execution --locked -- --ignored
 If a compiled program misbehaves in a way that depends on memory, run it with the
 environment variable `NEON_GC_CHECK=1`. It overwrites every object that the garbage
 collector could free, at each allocation, and reports references to them.
+`NEON_GC_INTERVAL=1` frees and reuses memory at each allocation instead.
 
 `--locked` fails if a dependency change has not reached `Cargo.lock`. If the
 change was intended, run `cargo check` once without it.

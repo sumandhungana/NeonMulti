@@ -57,7 +57,7 @@ Each line of NIR ends with the place in the source code that it came from:
 
 | Message | Solution |
 |---|---|
-| `out of memory` | Memory is not freed yet; see [java.md](java.md#known-differences) |
+| `out of memory` | The program needs more memory than the system provides |
 | `neon` is not recognized | Open a new terminal after installing |
 | `cannot run clang` | Install `neon` again. If you build it yourself, set `NEON_CLANG` and open a new terminal |
 | `runtime library not found` | Install `neon` again. If you build it yourself, run `cargo build --workspace` |

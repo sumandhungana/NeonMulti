@@ -1,6 +1,6 @@
 # 11. Allocate managed memory without freeing it, for now
 
-Status: Accepted
+Status: Replaced by ADR 17
 Date: 2026-12-27
 
 ## Context

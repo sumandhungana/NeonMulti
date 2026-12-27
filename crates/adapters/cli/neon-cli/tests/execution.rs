@@ -72,6 +72,18 @@ fn programs_print_the_expected_output() {
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn programs_never_use_objects_that_could_be_freed() {
+    run_all_with("NEON_GC_CHECK");
+}
+
+/// Frees memory and uses it again as often as possible.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_do_the_same_when_memory_is_always_reused() {
+    run_all_with("NEON_GC_INTERVAL");
+}
+
+/// Runs all programs with a setting of the garbage collector for each allocation.
+fn run_all_with(setting: &str) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let programs = ["programs", "failures"].map(|folder| tests.join(folder));
     let programs: Vec<PathBuf> = programs
@@ -89,7 +101,7 @@ fn programs_never_use_objects_that_could_be_freed() {
         let is_large = name == "Maps" || name == "Objects";
         let output = Command::new(env!("CARGO_BIN_EXE_neon"))
             .args(["run", program.to_str().expect("path is Unicode")])
-            .env("NEON_GC_CHECK", if is_large { "997" } else { "1" })
+            .env(setting, if is_large { "997" } else { "1" })
             .stdin(Stdio::null())
             .output()
             .expect("neon starts");

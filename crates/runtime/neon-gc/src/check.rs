@@ -3,25 +3,21 @@
 //! At every so many allocations, the check follows all known references and overwrites each
 //! object that they do not lead to. If a program still used one of these, its reference was
 //! missing: the program then behaves differently, or the check finds the reference to the
-//! overwritten object later. Their memory is not reused, so nothing can hide the mistake.
+//! overwritten object later. Nothing is freed while the check is on, so that no new object can
+//! hide the mistake.
 
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::layout::HEADER_CONSTANT;
-use crate::{Error, heap, roots};
-
-/// How many allocations there are between two checks, or 0 for no checks.
-static INTERVAL: AtomicU64 = AtomicU64::new(0);
+use crate::{Error, collect, heap, roots};
 
 /// What objects that nothing refers to are overwritten with. As a type or an address, it is
 /// invalid.
 const OVERWRITTEN: u8 = 0xdd;
 
 struct Objects {
-    allocations: u64,
     /// The sizes of objects by their addresses.
     known: HashMap<usize, usize>,
     overwritten: HashSet<usize>,
@@ -29,39 +25,35 @@ struct Objects {
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
 
-/// Turns the check on, for all objects that are created from now on. It makes programs very
-/// slow.
+/// Turns the check on, for all objects that are created from now on, at every so many
+/// allocations. It makes programs very slow, and memory is not freed.
 pub fn turn_on(interval: u64) {
-    *OBJECTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Objects {
-        allocations: 0,
+    collect::never_collect();
+    *objects() = Some(Objects {
         known: HashMap::new(),
         overwritten: HashSet::new(),
     });
-    INTERVAL.store(interval, Ordering::Relaxed);
+    crate::collect_at_every(interval);
+}
+
+fn objects() -> MutexGuard<'static, Option<Objects>> {
+    OBJECTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn is_on() -> bool {
-    INTERVAL.load(Ordering::Relaxed) != 0
+    objects().is_some()
 }
 
-pub(crate) fn before_allocation() -> Result<(), Error> {
-    let mut objects = OBJECTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(objects) = &mut *objects else {
-        return Ok(());
-    };
-    objects.allocations += 1;
-    if objects.allocations % INTERVAL.load(Ordering::Relaxed).max(1) == 0 {
-        objects.overwrite_unreachable()?;
-    }
-    Ok(())
+pub(crate) fn overwrite_unreachable() -> Result<(), Error> {
+    objects()
+        .as_mut()
+        .map_or(Ok(()), Objects::overwrite_unreachable)
 }
 
-pub(crate) fn after_allocation(object: NonNull<u8>, size: usize) {
-    let mut objects = OBJECTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(objects) = &mut *objects {
-        objects
-            .known
-            .insert(object.as_ptr().expose_provenance(), size);
+pub(crate) fn add(object: NonNull<u8>, size: usize) {
+    if let Some(objects) = &mut *objects() {
+        let address = object.as_ptr().expose_provenance();
+        objects.known.insert(address, size);
     }
 }
 

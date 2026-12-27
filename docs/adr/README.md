@@ -16,7 +16,7 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [8](0008-shared-hir.md) | One HIR for all frontends | Accepted |
 | [9](0009-global-variables.md) | Global variables have their own instructions | Accepted |
 | [10](0010-java-library-in-java.md) | Write the Java library in Java | Accepted |
-| [11](0011-allocate-without-freeing.md) | Allocate managed memory without freeing it, for now | Accepted |
+| [11](0011-allocate-without-freeing.md) | Allocate managed memory without freeing it, for now | Replaced by ADR 17 |
 | [12](0012-strings-are-arrays.md) | Strings are arrays of UTF-16 code units | Accepted |
 | [13](0013-objects-as-structures.md) | Objects are structures that begin with a header | Accepted |
 | [14](0014-types-and-virtual-calls.md) | Types are numbered, and virtual calls choose between known methods | Accepted |

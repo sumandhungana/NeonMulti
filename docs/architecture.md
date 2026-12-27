@@ -38,7 +38,7 @@ crates/
       neon-cli             The command line; plugs everything together
   runtime/                 Linked into compiled programs, not part of the compiler
     neon-runtime           Printing, math, errors
-    neon-gc                The garbage collector, unfinished: nothing is freed yet
+    neon-gc                The garbage collector
     neon-memory            Memory for managed objects
     neon-platform          Everything that depends on the operating system
 ```

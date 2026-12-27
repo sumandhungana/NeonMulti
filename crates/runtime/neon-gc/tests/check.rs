@@ -8,16 +8,17 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use neon_abi::layout::{ARRAY_ELEMENTS, ARRAY_LENGTH};
 use neon_gc::{Error, HeapType, HeapTypeKind, allocate, check, protect, start};
 
-const NODE: i64 = 0;
-const NODES: i64 = 1;
-const VALUES: i64 = 2;
+const NODE: u32 = 0;
+const NODES: u32 = 1;
+const VALUES: u32 = 2;
 
 fn field(object: NonNull<u8>, offset: u64) -> NonNull<*mut u8> {
     // SAFETY: only used for offsets within objects.
     unsafe { object.add(usize::try_from(offset).unwrap()).cast() }
 }
 
-fn header(object: NonNull<u8>) -> i64 {
+/// The lower half of the header.
+fn header(object: NonNull<u8>) -> u32 {
     // SAFETY: memory of objects is never given back.
     unsafe { object.cast().read() }
 }
@@ -65,7 +66,7 @@ fn overwrites_objects_that_cannot_be_reached_and_finds_references_to_them() {
     assert_eq!(header(array), NODES);
     assert_eq!(header(element), NODE);
     assert_eq!(header(values), VALUES);
-    assert_eq!(header(lost).to_ne_bytes(), [0xdd; 8]);
+    assert_eq!(header(lost).to_ne_bytes(), [0xdd; 4]);
 
     // A reference that the collector did not know about comes back.
     // SAFETY: as above.
