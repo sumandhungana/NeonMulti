@@ -192,6 +192,22 @@ pub const JAVA_UPPER: RuntimeFunction = java("neon_java_upper", &[Ref], Ref);
 /// Converts a string to lower case.
 pub const JAVA_LOWER: RuntimeFunction = java("neon_java_lower", &[Ref], Ref);
 
+/// Reads a line from standard input with the characters that end it, as a string. Returns null
+/// at the end of the input. Shows all output so far first.
+pub const JAVA_READ_LINE: RuntimeFunction = java("neon_java_read_line", &[], Ref);
+
+/// Returns the milliseconds since the beginning of 1970.
+pub const JAVA_MILLIS: RuntimeFunction = java("neon_java_millis", &[], I64);
+
+/// Returns the nanoseconds since some time that stays the same while the program runs.
+pub const JAVA_NANOS: RuntimeFunction = java("neon_java_nanos", &[], I64);
+
+/// Ends the program with an exit code, after writing any buffered output. Does not return.
+pub const JAVA_EXIT: RuntimeFunction = procedure("neon_java_exit", &[I32]);
+
+/// Returns 1 if a Unicode character is a letter, plus 2 for upper case or 4 for lower case.
+pub const JAVA_LETTER: RuntimeFunction = java("neon_java_letter", &[I32], I32);
+
 /// Creates a managed object (size in bytes including the header, header) with fields
 /// that are zero. Like [`ALLOCATE_ARRAY`], it is not part of [`ALL`].
 pub const ALLOCATE_OBJECT: RuntimeFunction = java("neon_allocate_object", &[I64, I64], Ref);
@@ -250,6 +266,11 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_BITS_F64,
     JAVA_UPPER,
     JAVA_LOWER,
+    JAVA_READ_LINE,
+    JAVA_MILLIS,
+    JAVA_NANOS,
+    JAVA_EXIT,
+    JAVA_LETTER,
 ];
 
 /// Finds a runtime function by symbol name.

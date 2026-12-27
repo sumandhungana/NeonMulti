@@ -3,7 +3,9 @@
 //! Everything that differs between operating systems belongs here, so that the
 //! rest of the runtime does not depend on any of them.
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The character sequence that ends a line of text output.
 pub const LINE_SEPARATOR: &str = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -33,6 +35,35 @@ pub fn flush_stdout() -> io::Result<()> {
 /// Fails if the operating system rejects the output.
 pub fn write_stderr(bytes: &[u8]) -> io::Result<()> {
     io::stderr().write_all(bytes)
+}
+
+/// Reads a line from standard input, including the characters that end it. The result is
+/// empty at the end of the input.
+///
+/// # Errors
+///
+/// Fails if the operating system cannot provide the input.
+pub fn read_line() -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    io::stdin().lock().read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
+/// Returns the milliseconds since the beginning of 1970.
+#[must_use]
+pub fn milliseconds() -> i64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.map_or(0, |time| {
+        i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+    })
+}
+
+/// Returns the nanoseconds since the first call.
+#[must_use]
+pub fn nanoseconds() -> i64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX)
 }
 
 /// Ends the process.

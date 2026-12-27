@@ -14,8 +14,12 @@ use crate::values::{
     runtime_statement, sequence, string,
 };
 impl<'c, 'a> MethodChecker<'c, 'a> {
-    pub(crate) fn is_standard_output(&self, qualifier: &[String]) -> bool {
-        qualifier == ["System", "out"] && !self.classes.is_redefined("System")
+    /// Whether a call prints to standard output, which needs no object. Other methods of
+    /// `System.out` are those of the library's class.
+    pub(crate) fn is_standard_output(&self, qualifier: &[String], method: &str) -> bool {
+        qualifier == ["System", "out"]
+            && matches!(method, "print" | "println")
+            && !self.classes.is_redefined("System")
     }
 
     pub(crate) fn print(

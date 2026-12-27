@@ -10,8 +10,9 @@
 //! The `.out` file next to each Java program is what `java` printed for it.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 
 fn neon(arguments: &[&str]) -> Output {
@@ -212,6 +213,33 @@ fn arguments_reach_the_program() {
     let path = path.to_str().expect("path is Unicode");
     let output = neon(&["run", path, "a b", "--trace", "", "\u{e9}\u{1f600}\"", "-o"]);
     assert_eq!(text(&output.stdout), "a b|--trace||\u{e9}\u{1f600}\"|-o|");
+}
+
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_read_their_input() {
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/failures/Ask.java");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_neon"))
+        .args(["run", program.to_str().expect("path is Unicode")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("neon starts");
+    let mut input = child.stdin.take().expect("input is open");
+    input
+        .write_all(b"Neon User\n3 1 2\r\n3\nl1\n\nl3\n-\nx y\nz")
+        .expect("input is read");
+    drop(input);
+    let output = child.wait_with_output().expect("program ends");
+    // As printed by `java`.
+    let expected = "Name? Numbers? Neon User 6\n[l1]\n[]\n[l3]\nx|y|z|false\n";
+    assert_eq!(text(&output.stdout), expected);
+    let errors = text(&output.stderr);
+    assert!(
+        errors.starts_with("Exception in thread \"main\" java.util.NoSuchElementException\n"),
+        "{errors}"
+    );
 }
 
 #[test]

@@ -110,6 +110,15 @@ final class Character implements Comparable<Character> {
     static final int BYTES = 2;
 
     static boolean isDigit(char c) { return $Text.digit(c) >= 0; }
+    static boolean isLetter(char c) { return ($Clock.letter(c) & 1) != 0; }
+    static boolean isLetterOrDigit(char c) { return isLetter(c) || isDigit(c); }
+    static boolean isAlphabetic(int c) { return ($Clock.letter(c) & 1) != 0; }
+    static boolean isUpperCase(char c) { return ($Clock.letter(c) & 2) != 0; }
+    static boolean isLowerCase(char c) { return ($Clock.letter(c) & 4) != 0; }
+    static int getNumericValue(char c) {
+        int digit = $Text.digit(c), letter = c | 32;
+        return digit >= 0 ? digit : c < 128 && letter >= 'a' && letter <= 'z' ? letter - 'a' + 10 : -1;
+    }
     static boolean isWhitespace(char c) {
         return switch (c) {
             case 9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 0x1680, 0x2028, 0x2029, 0x205f, 0x3000 -> true;
@@ -172,6 +181,13 @@ final class Integer extends Number implements Comparable<Integer> {
         if (value != (int) value) $Throw.number(text);
         return (int) value;
     }
+    static int bitCount(int a) { return Long.bitCount(a & 0xffffffffL); }
+    static int parseInt(String text, int radix) {
+        long value = $Text.parse(text, radix);
+        if (value != (int) value) $Throw.number(text);
+        return (int) value;
+    }
+    static String toString(int a, int radix) { return Long.toString(a, radix); }
     static String toBinaryString(int a) { return $Text.bits(a & 0xffffffffL, 1); }
     static String toOctalString(int a) { return $Text.bits(a & 0xffffffffL, 3); }
     static String toHexString(int a) { return $Text.bits(a & 0xffffffffL, 4); }
@@ -214,6 +230,23 @@ final class Long extends Number implements Comparable<Long> {
     static long sum(long a, long b) { return a + b; }
     static String toString(long a) { return "" + a; }
     static long parseLong(String text) { return $Text.parse(text); }
+    static int bitCount(long a) {
+        int count = 0;
+        for (; a != 0; a &= a - 1) count++;
+        return count;
+    }
+    static long parseLong(String text, int radix) { return $Text.parse(text, radix); }
+    static String toString(long a, int radix) {
+        if (radix < 2 || radix > 36 || radix == 10) return "" + a;
+        String digits = "";
+        long rest = a;
+        do {
+            int digit = (int) Math.abs(rest % radix);
+            digits = (char) (digit < 10 ? '0' + digit : 'a' + digit - 10) + digits;
+            rest /= radix;
+        } while (rest != 0);
+        return a < 0 ? "-" + digits : digits;
+    }
     static String toBinaryString(long a) { return $Text.bits(a, 1); }
     static String toOctalString(long a) { return $Text.bits(a, 3); }
     static String toHexString(long a) { return $Text.bits(a, 4); }
@@ -461,6 +494,34 @@ class Math {
     static double toRadians(double degrees) { return degrees * 0.017453292519943295; }
     static double toDegrees(double radians) { return radians * 57.29577951308232; }
 
+    static double random() {
+        if ($Random.$shared == null) $Random.$shared = new Random();
+        return $Random.$shared.nextDouble();
+    }
+    static int addExact(int a, int b) { return toIntExact((long) a + b, "integer overflow"); }
+    static int subtractExact(int a, int b) { return toIntExact((long) a - b, "integer overflow"); }
+    static int multiplyExact(int a, int b) { return toIntExact((long) a * b, "integer overflow"); }
+    static int toIntExact(long a) { return toIntExact(a, "integer overflow"); }
+    private static int toIntExact(long a, String problem) {
+        if (a != (int) a) throw new ArithmeticException(problem);
+        return (int) a;
+    }
+    static long addExact(long a, long b) {
+        long sum = a + b;
+        if (((a ^ sum) & (b ^ sum)) < 0) throw new ArithmeticException("long overflow");
+        return sum;
+    }
+    static long subtractExact(long a, long b) {
+        long difference = a - b;
+        if (((a ^ b) & (a ^ difference)) < 0) throw new ArithmeticException("long overflow");
+        return difference;
+    }
+    static long multiplyExact(long a, long b) {
+        long product = a * b;
+        if (a != 0 && (product / a != b || a == -1 && b == Long.MIN_VALUE)) throw new ArithmeticException("long overflow");
+        return product;
+    }
+
     static native double sqrt(double a);
     static native double floor(double a);
     static native double ceil(double a);
@@ -488,6 +549,8 @@ class String {
     static String valueOf(double a) { return "" + a; }
     static String valueOf(String a) { return $String.of(a); }
     static String valueOf(Object a) { return "" + a; }
+    static String format(String format, Object... arguments) { return $Format.format(format, arguments); }
+    static String copyValueOf(char[] a) { return valueOf(a); }
     static String join(String separator, String... parts) { return join(separator, Arrays.asList(parts)); }
     static String join(String separator, Iterable<? extends String> parts) {
         Objects.requireNonNull(separator);
@@ -583,40 +646,50 @@ class $Trace {
     }
 
     static String text(Throwable exception) {
-        StringBuilder text = new StringBuilder(exception.toString());
-        String line = line_separator() + "\t";
-        String file = describe(-1);
-        long[] outer = new long[0];
-        int count = 0;
-        for (Throwable current = exception; ; count++) {
-            long[] trace = current.$trace;
-            int start = hidden(trace), end = trace.length, other = outer.length;
-            while (end > start && other > hidden(outer) && trace[end - 1] == outer[other - 1]) {
-                end--;
-                other--;
+        StringBuilder text = new StringBuilder();
+        add(text, exception, new long[0], "", line_separator(), describe(-1), null);
+        return text.toString();
+    }
+    // Adds an exception that happened because of or during another one. `line` begins a new line.
+    private static void add(StringBuilder text, Throwable exception, long[] outer, String title,
+            String line, String file, $Seen seen) {
+        text.append(title);
+        for ($Seen other = seen; other != null; other = other.next) {
+            if (other.exception == exception) {
+                text.append("[CIRCULAR REFERENCE: ").append(exception).append(']');
+                return;
             }
-            for (int i = start; i < end; i++) {
-                String method = describe((int) (trace[i] >>> 32));
-                if (method.startsWith("!")) method = method.substring(1);
-                text.append(line).append("at ").append(method).append('(').append(file).append(':');
-                text.append((int) trace[i]).append(')');
-            }
-            if (end < trace.length) {
-                text.append(line).append("... ").append(trace.length - end).append(" more");
-            }
-            outer = trace;
-            current = current.getCause();
-            if (current == null) return text.toString();
-            text.append(line_separator()).append("Caused by: ");
-            Throwable earlier = exception;
-            for (int i = 0; i <= count; i++) {
-                if (earlier == current) {
-                    return text.append("[CIRCULAR REFERENCE: ").append(current).append(']').toString();
-                }
-                earlier = earlier.getCause();
-            }
-            text.append(current);
         }
+        seen = new $Seen(exception, seen);
+        text.append(exception);
+        long[] trace = exception.$trace;
+        int start = hidden(trace), end = trace.length, other = outer.length;
+        while (end > start && other > hidden(outer) && trace[end - 1] == outer[other - 1]) {
+            end--;
+            other--;
+        }
+        for (int i = start; i < end; i++) {
+            String method = describe((int) (trace[i] >>> 32));
+            if (method.startsWith("!")) method = method.substring(1);
+            text.append(line).append("\tat ").append(method).append('(').append(file).append(':');
+            text.append((int) trace[i]).append(')');
+        }
+        if (end < trace.length) {
+            text.append(line).append("\t... ").append(trace.length - end).append(" more");
+        }
+        for (Throwable e : exception.getSuppressed()) {
+            add(text, e, trace, line + "\tSuppressed: ", line + "\t", file, seen);
+        }
+        Throwable cause = exception.getCause();
+        if (cause != null) add(text, cause, trace, line + "Caused by: ", line, file, seen);
+    }
+}
+class $Seen {
+    final Throwable exception;
+    final $Seen next;
+    $Seen(Throwable exception, $Seen next) {
+        this.exception = exception;
+        this.next = next;
     }
 }
 
@@ -625,6 +698,7 @@ class Throwable {
     // The exception itself until it is known whether there is a cause.
     private Throwable cause = this;
     final long[] $trace = $Trace.capture();
+    private Throwable[] suppressed = {};
 
     public Throwable() { }
     public Throwable(String message) { this.message = message; }
@@ -652,6 +726,19 @@ class Throwable {
     public String toString() {
         String text = getLocalizedMessage(), name = $Type.type_name(this);
         return text != null ? name + ": " + text : name;
+    }
+    public final void addSuppressed(Throwable exception) {
+        if (exception == this) throw new IllegalArgumentException("Self-suppression not permitted", exception);
+        if (exception == null) throw new NullPointerException("Cannot suppress a null exception.");
+        Throwable[] more = new Throwable[suppressed.length + 1];
+        for (int i = 0; i < suppressed.length; i++) more[i] = suppressed[i];
+        more[suppressed.length] = exception;
+        suppressed = more;
+    }
+    public final Throwable[] getSuppressed() {
+        Throwable[] copy = new Throwable[suppressed.length];
+        for (int i = 0; i < copy.length; i++) copy[i] = suppressed[i];
+        return copy;
     }
     public void printStackTrace() { $Trace.print_error($Trace.text(this) + $Trace.line_separator()); }
 }
@@ -871,6 +958,23 @@ class $Text {
         return -1;
     }
 
+    static long parse(String text, int radix) {
+        if (radix == 10) return parse(text);
+        if (text == null) throw new NumberFormatException("Cannot parse null string: null");
+        if (radix < 2 || radix > 36) throw new NumberFormatException("radix " + radix + " out of range");
+        boolean isNegative = text.startsWith("-");
+        String digits = isNegative || text.startsWith("+") ? text.substring(1) : text;
+        String problem = "For input string: \"" + text + "\"" + (text.isEmpty() ? "" : " under radix " + radix);
+        if (digits.isEmpty()) throw new NumberFormatException(problem);
+        long value = 0;
+        for (char c : digits.toCharArray()) {
+            int digit = Character.getNumericValue(c);
+            if (digit < 0 || digit >= radix || value < (Long.MIN_VALUE + digit) / radix) throw new NumberFormatException(problem);
+            value = value * radix - digit;
+        }
+        if (!isNegative && value == Long.MIN_VALUE) throw new NumberFormatException(problem);
+        return isNegative ? value : -value;
+    }
     static long parse(String text) {
         if (text == null) throw new NumberFormatException("Cannot parse null string");
         int length = text.length();
@@ -1023,7 +1127,7 @@ class $String {
         return -1;
     }
     // The two code units of a character beyond the first 65536.
-    private static String pair(int character) {
+    static String pair(int character) {
         int rest = character - 0x10000;
         char[] units = {(char) (0xd800 + (rest >> 10)), (char) (0xdc00 + (rest & 0x3ff))};
         return $Text.from_chars(units);
@@ -1046,6 +1150,37 @@ class $String {
         while (start < end && Character.isWhitespace(unit(text, start))) start++;
         while (start < end && Character.isWhitespace(unit(text, end - 1))) end--;
         return substring(text, start, end);
+    }
+    static String stripLeading(String text) {
+        int start = 0;
+        while (start < units(text) && Character.isWhitespace(unit(text, start))) start++;
+        return substring(text, start);
+    }
+    static String stripTrailing(String text) {
+        int end = units(text);
+        while (end > 0 && Character.isWhitespace(unit(text, end - 1))) end--;
+        return substring(text, 0, end);
+    }
+    static int compareToIgnoreCase(String text, String other) {
+        int length = Math.min(units(text), other.length());
+        for (int i = 0; i < length; i++) {
+            char a = unit(text, i), b = unit(other, i);
+            if (a == b) continue;
+            a = Character.toLowerCase(Character.toUpperCase(a));
+            b = Character.toLowerCase(Character.toUpperCase(b));
+            if (a != b) return a - b;
+        }
+        return units(text) - units(other);
+    }
+    static String formatted(String text, Object... arguments) { return $Format.format(text, arguments); }
+    static String[] split(String text, String pattern) { return split(text, pattern, 0); }
+    static String[] split(String text, String pattern, int limit) { return Pattern.compile(pattern).split(text, limit); }
+    static boolean matches(String text, String pattern) { return Pattern.matches(pattern, text); }
+    static String replaceAll(String text, String pattern, String replacement) {
+        return Pattern.compile(pattern).matcher(text).replaceAll(replacement);
+    }
+    static String replaceFirst(String text, String pattern, String replacement) {
+        return Pattern.compile(pattern).matcher(text).replaceFirst(replacement);
     }
     static boolean isBlank(String text) { return strip(text).length() == 0; }
     static String repeat(String text, int count) {
@@ -1236,8 +1371,15 @@ interface Iterable<T> {
     }
 }
 
-// `System.out` is known to the compiler.
+// The compiler prints with `System.out.print` and `println` itself.
 class System {
+    static final InputStream in = new InputStream();
+    static final PrintStream out = new PrintStream(false);
+    static final PrintStream err = new PrintStream(true);
+
+    static long currentTimeMillis() { return $Clock.millis(); }
+    static long nanoTime() { return $Clock.nanos(); }
+    static void exit(int code) { $Clock.exit(code); }
     static int identityHashCode(Object a) { return a == null ? 0 : $Type.identity(a); }
     static String lineSeparator() { return $Trace.line_separator(); }
     static void arraycopy(Object source, int from, Object target, int to, int length) {

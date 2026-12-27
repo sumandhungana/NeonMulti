@@ -29,6 +29,12 @@ To install and use it, see [getting-started.md](getting-started.md).
   `InputMismatchException`, `ConcurrentModificationException` and `EmptyStackException`.
 - Generic classes, interfaces, records and methods, with bounds, wildcards, raw types, `<>`
   and inferred type arguments; `Comparable`.
+- `String.format`, `printf` and `formatted`; `split`, `matches`, `replaceAll`, `Pattern` and
+  `Matcher`; text blocks.
+- Input with `Scanner`, or `BufferedReader` and `InputStreamReader`, from `System.in` or
+  text; `System.err`, `System.exit`, `currentTimeMillis` and `nanoTime`.
+- `try` with resources, and suppressed exceptions.
+- `Random` with the same sequences as in Java, `Math.random` and `Collections.shuffle`.
 - Collections: `List`, `ArrayList`, `LinkedList`, `Stack`, `Queue`, `Deque`, `ArrayDeque`,
   `PriorityQueue`, `Map`, `HashMap`, `LinkedHashMap`, `TreeMap`, `Set`, `HashSet`,
   `LinkedHashSet`, `TreeSet`, `Iterator`, `ListIterator`, `Optional`, `Collections`,
@@ -81,7 +87,13 @@ Everything else is reported as "not supported yet" with its position.
   it eventually; see [ADR 11](adr/0011-allocate-without-freeing.md).
 - A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
   not name the modules of the classes.
-- Streams, `String.format`, `split`, views such as `subMap` and `headSet`, and the
+- Formatting always follows the conventions of the English language. Dates (`%t`) and
+  hexadecimal floating-point numbers (`%a`) are missing.
+- Regular expressions report looking behind, possessive groups, Unicode categories and a
+  few rare escapes as not supported when the program runs. A group that matches nothing
+  within a repetition, as in `(\b)*`, can be reported differently than in Java.
+- `Character.isLetter` counts a few more characters outside of ASCII than Java does.
+- Streams, views such as `subMap` and `headSet`, and the
   concurrent collections are missing.
 - `Map.of` and `Set.of` have the order in which the elements are given. Java's order
   differs between runs.
@@ -106,7 +118,7 @@ Everything else is reported as "not supported yet" with its position.
 - Output is always UTF-8. Java may use another encoding on Windows.
 - Stack traces leave out the methods of the Java library. A `NoClassDefFoundError` for a
   class that could not be initialized does not name the cause.
-- `try` with resources, `assert`, `getStackTrace` and suppressed exceptions are missing.
+- `assert` and `getStackTrace` are missing.
 - Running out of memory cannot be caught.
 - Trigonometric functions, `exp`, `log`, `cbrt` and `pow` can differ in the last digit,
   which Java permits.
@@ -130,12 +142,12 @@ Everything else is reported as "not supported yet" with its position.
 | J6b (done) | Generic classes and methods | J6a |
 | J6c (done) | Lambdas, method references, anonymous classes | J6b |
 | J6d (done) | Core collections, and `for` over them | J5 and J6b |
+| J7a (done) | Formatting, regular expressions, input, resources, random numbers | J6 |
+| J7b | Inner classes without `static`, and local classes | J6c |
+| J7c | Streams | J6 |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run
 for long, and can be added at any point after J4.
-
-`try` with resources can follow at any time. It needs suppressed exceptions and
-`AutoCloseable`.
 
 ## Testing
 

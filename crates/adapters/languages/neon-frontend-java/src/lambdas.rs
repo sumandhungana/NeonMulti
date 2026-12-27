@@ -722,7 +722,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return Ok(None);
         }
         if let ExpressionKind::Name(path) = &source.kind
-            && self.is_standard_output(path)
+            && self.is_standard_output(path, reference.name.as_deref().unwrap_or_default())
         {
             return Ok(None);
         }
@@ -796,7 +796,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         if let Qualifier::Expression(source) = &reference.qualifier
             && let ExpressionKind::Name(path) = &source.kind
-            && self.is_standard_output(path)
+            && self.is_standard_output(path, reference.name.as_deref().unwrap_or_default())
         {
             let name = reference.name.as_deref().unwrap_or_default();
             let pieces = types.into_iter().zip(values).collect();

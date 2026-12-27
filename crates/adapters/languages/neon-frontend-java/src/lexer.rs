@@ -196,7 +196,7 @@ impl<'a> Lexer<'a> {
             });
         }
         if self.rest.starts_with("\"\"\"") {
-            return position.unsupported("text blocks");
+            return self.text_block();
         }
         if first == '"' {
             return self.text();
@@ -211,6 +211,60 @@ impl<'a> Lexer<'a> {
             Some(symbol) => Ok(TokenKind::Symbol(symbol)),
             None => position.syntax(format!("illegal character {first:?}")),
         }
+    }
+
+    /// Reads a text block. Spaces that all lines begin with, and those that lines end with, do
+    /// not belong to the text.
+    fn text_block(&mut self) -> Result<TokenKind, JavaError> {
+        let start = self.position;
+        self.eat("\"\"\"");
+        self.take_while(|c| matches!(c, ' ' | '\t' | '\u{c}'));
+        if !(self.eat("\r\n") || self.eat("\n") || self.eat("\r")) {
+            return start.syntax("a text block begins on the line after `\"\"\"`");
+        }
+        let mut raw = String::new();
+        while !self.eat("\"\"\"") {
+            match self.bump() {
+                Some('\\') => {
+                    raw.push('\\');
+                    raw.extend(self.bump());
+                }
+                Some(character) => raw.push(character),
+                None => return start.syntax("unterminated text block"),
+            }
+        }
+        let raw = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let is_space = |c: char| c <= ' ';
+        let lines: Vec<&str> = raw.split('\n').collect();
+        let last = lines.len() - 1;
+        let indentation = lines
+            .iter()
+            .enumerate()
+            // The last line counts even if there is nothing but the delimiter.
+            .filter(|(index, line)| *index == last || !line.chars().all(is_space))
+            .map(|(_, line)| line.chars().take_while(|&c| is_space(c)).count())
+            .min()
+            .unwrap_or(0);
+        let lines: Vec<String> = lines
+            .into_iter()
+            .map(|line| {
+                let line: String = line.chars().skip(indentation).collect();
+                line.trim_end_matches(is_space).to_owned()
+            })
+            .collect();
+        let text = lines.join("\n");
+        let mut lexer = Lexer {
+            rest: &text,
+            position: start,
+        };
+        let mut units = Vec::new();
+        while lexer.peek().is_some() {
+            // A backslash at the end of a line joins it with the next one.
+            if !lexer.eat("\\\n") {
+                lexer.literal_character(&mut units)?;
+            }
+        }
+        Ok(TokenKind::Literal(Literal::Text(units)))
     }
 
     fn text(&mut self) -> Result<TokenKind, JavaError> {

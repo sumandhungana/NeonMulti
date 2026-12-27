@@ -182,7 +182,11 @@ mod tests {
             java::neon_java_fail,
             java::neon_java_print_error,
         ];
-        let _: extern "C" fn() -> Reference = java::neon_java_line_separator;
+        let _: [extern "C" fn() -> Reference; 2] =
+            [java::neon_java_line_separator, java::neon_java_read_line];
+        let _: [extern "C" fn() -> i64; 2] = [java::neon_java_millis, java::neon_java_nanos];
+        let _: extern "C" fn(i32) = java::neon_java_exit;
+        let _: extern "C" fn(i32) -> i32 = java::neon_java_letter;
         let _: extern "C" fn(i32) -> Reference = java::neon_java_arguments;
         let _: extern "C" fn(i32, i32) = java::neon_java_start;
         let _: extern "C" fn(Reference) -> i32 = java::neon_java_identity;
@@ -260,6 +264,11 @@ mod tests {
                 ("neon_java_bits_f64", &[F64], Some(I64)),
                 ("neon_java_upper", &[Ref], Some(Ref)),
                 ("neon_java_lower", &[Ref], Some(Ref)),
+                ("neon_java_read_line", &[], Some(Ref)),
+                ("neon_java_millis", &[], Some(I64)),
+                ("neon_java_nanos", &[], Some(I64)),
+                ("neon_java_exit", &[I32], None),
+                ("neon_java_letter", &[I32], Some(I32)),
             ]
         );
     }

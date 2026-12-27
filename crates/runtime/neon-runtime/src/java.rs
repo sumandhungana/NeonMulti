@@ -330,6 +330,46 @@ pub unsafe extern "C" fn neon_java_lower(text: Reference) -> Reference {
     map_text(unsafe { units(text) }, str::to_lowercase)
 }
 
+/// Implements `neon_abi::runtime::JAVA_READ_LINE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_read_line() -> Reference {
+    print_error("");
+    match neon_platform::read_line() {
+        Ok(line) if !line.is_empty() => string(&String::from_utf8_lossy(&line)),
+        _ => None,
+    }
+}
+
+/// Implements `neon_abi::runtime::JAVA_MILLIS`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_millis() -> i64 {
+    neon_platform::milliseconds()
+}
+
+/// Implements `neon_abi::runtime::JAVA_NANOS`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_nanos() -> i64 {
+    neon_platform::nanoseconds()
+}
+
+/// Implements `neon_abi::runtime::JAVA_EXIT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_exit(code: i32) {
+    print_error("");
+    neon_platform::exit(code)
+}
+
+/// Implements `neon_abi::runtime::JAVA_LETTER`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_letter(character: i32) -> i32 {
+    let character = u32::try_from(character).ok().and_then(char::from_u32);
+    character.map_or(0, |character| {
+        i32::from(character.is_alphabetic())
+            | i32::from(character.is_uppercase()) << 1
+            | i32::from(character.is_lowercase()) << 2
+    })
+}
+
 /// Applies a function to text, leaving halves of characters as they are.
 fn map_text(units: &[u16], map: fn(&str) -> String) -> Reference {
     let mut result = Vec::new();

@@ -2249,6 +2249,10 @@ class Collections {
         for (Object e : elements) if (Objects.equals(element, e)) count++;
         return count;
     }
+    static void shuffle(List<?> list) { shuffle(list, new Random()); }
+    static void shuffle(List<?> list, Random random) {
+        for (int i = list.size(); i > 1; i--) swap(list, i - 1, random.nextInt(i));
+    }
     static <T> boolean addAll(Collection<? super T> collection, T... elements) {
         boolean isChanged = false;
         for (T e : elements) isChanged |= collection.add(e);

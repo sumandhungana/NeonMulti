@@ -58,6 +58,8 @@ struct Parser {
     path: Vec<String>,
     /// For each class around the next token, what anonymous classes in it need to know.
     surroundings: Vec<Surroundings>,
+    /// How many names the compiler has made up.
+    name_count: usize,
 }
 
 /// The class around anonymous classes.
@@ -91,6 +93,7 @@ impl Parser {
             is_library,
             path: Vec::new(),
             surroundings: Vec::new(),
+            name_count: 0,
         }
     }
 
@@ -1348,13 +1351,116 @@ impl Parser {
         Ok(statement)
     }
 
+    /// Reads the resources of a `try` after the opening parenthesis. Returns a declaration for
+    /// each with the name of the variable.
+    fn resources(&mut self) -> Result<Vec<(Statement, String)>> {
+        let mut resources = Vec::new();
+        loop {
+            let position = self.position();
+            let declaration = self.declaration()?;
+            let declaration = match declaration {
+                Some(declaration) => declaration,
+                None => {
+                    // A variable that exists already.
+                    let value = self.expression()?;
+                    let variable = Variable {
+                        name: self.new_name(),
+                        ty: None,
+                        position,
+                        value: Some(value),
+                    };
+                    let kind = StatementKind::Declare {
+                        ty: None,
+                        is_final: true,
+                        variables: vec![variable],
+                    };
+                    Statement { position, kind }
+                }
+            };
+            let StatementKind::Declare { ty, variables, .. } = declaration.kind else {
+                return position.syntax("expected a variable declaration");
+            };
+            let [variable] = &variables[..] else {
+                return position.syntax("each resource needs a declaration of its own");
+            };
+            if variable.value.is_none() {
+                return variable
+                    .position
+                    .syntax("a resource needs an initial value");
+            }
+            let name = variable.name.clone();
+            let kind = StatementKind::Declare {
+                ty,
+                is_final: true,
+                variables,
+            };
+            resources.push((Statement { position, kind }, name));
+            if self.eat(")") {
+                return Ok(resources);
+            }
+            self.expect(";")?;
+            if self.eat(")") {
+                return Ok(resources);
+            }
+        }
+    }
+
+    /// A name for a variable that the program does not mention.
+    fn new_name(&mut self) -> String {
+        self.name_count += 1;
+        format!("$resource{}", self.name_count)
+    }
+
+    /// Creates the statement that runs `body` and closes a resource afterwards, whatever
+    /// happens. If both throw, the first exception remembers the second.
+    fn with_resource(
+        &mut self,
+        position: Position,
+        name: &str,
+        body: Vec<Statement>,
+    ) -> Result<Statement> {
+        let [first, thrown, second] = [(); 3].map(|()| self.new_name());
+        let text = format!(
+            "{{
+                 Throwable {first} = null;
+                 try {{ }} catch (Throwable {thrown}) {{
+                     {first} = {thrown};
+                     throw {thrown};
+                 }} finally {{
+                     if ({name} != null) {{
+                         if ({first} != null) {{
+                             try {{ {name}.close(); }}
+                             catch (Throwable {second}) {{ {first}.addSuppressed({second}); }}
+                         }} else {name}.close();
+                     }}
+                 }}
+             }}"
+        );
+        let mut statements = Self::generated(position, &text)?.block()?;
+        if let Some(Statement {
+            kind: StatementKind::Try(statement),
+            ..
+        }) = statements.last_mut()
+        {
+            statement.body = body;
+        }
+        let kind = StatementKind::Block(statements);
+        Ok(Statement { position, kind })
+    }
+
     /// Parses the rest of a `try` statement after the keyword.
     fn try_statement(&mut self) -> Result<StatementKind> {
         let position = self.position();
-        if self.is_symbol("(") {
-            return position.unsupported("`try` with resources");
+        let resources = if self.eat("(") {
+            self.resources()?
+        } else {
+            Vec::new()
+        };
+        let mut body = self.block()?;
+        let has_resources = !resources.is_empty();
+        for (declaration, name) in resources.into_iter().rev() {
+            body = vec![declaration, self.with_resource(position, &name, body)?];
         }
-        let body = self.block()?;
         let mut catches = Vec::new();
         while self.eat_keyword("catch") {
             self.expect("(")?;
@@ -1379,6 +1485,9 @@ impl Parser {
         } else {
             None
         };
+        if catches.is_empty() && finally.is_none() && has_resources {
+            return Ok(StatementKind::Block(body));
+        }
         if catches.is_empty() && finally.is_none() {
             return self.expected("`catch` or `finally`");
         }

@@ -240,7 +240,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 name,
                 arguments,
             } => {
-                if self.is_standard_output(qualifier) {
+                if self.is_standard_output(qualifier, name) {
                     return position
                         .semantic(format!("`System.out.{name}` does not return a value"));
                 }

@@ -1334,10 +1334,7 @@ impl<'a> Classes<'a> {
     /// can refer to.
     pub(crate) fn instances(&self, class: ClassIndex) -> Vec<ClassIndex> {
         let is_instance = |&other: &ClassIndex| {
-            let info = &self.list[other.0];
-            // Most classes of the library are only used for their static members.
-            let has_objects = !info.is_library || info.member_count > 0 || other.0 == 0;
-            has_objects && !info.source.is_abstract && self.is_subclass(other, class)
+            !self.list[other.0].source.is_abstract && self.is_subclass(other, class)
         };
         (0..self.list.len())
             .map(ClassIndex)
@@ -1370,7 +1367,18 @@ impl<'a> Classes<'a> {
             | "ConcurrentModificationException"
             | "EmptyStackException"
             | "Objects" => "java.util.",
-            "IOException" | "FileNotFoundException" | "UncheckedIOException" => "java.io.",
+            "IOException"
+            | "FileNotFoundException"
+            | "UncheckedIOException"
+            | "PrintStream"
+            | "InputStream"
+            | "InputStreamReader"
+            | "Reader"
+            | "StringReader"
+            | "BufferedReader"
+            | "Closeable" => "java.io.",
+            "Pattern" | "Matcher" | "PatternSyntaxException" => "java.util.regex.",
+            "AutoCloseable" => "java.lang.",
             _ if Some(class) >= self.in_library("Iterator") => "java.util.",
             _ => "java.lang.",
         };
@@ -1461,7 +1469,8 @@ impl<'a> Classes<'a> {
             for method in methods.chain(constructors) {
                 self.callee(ClassIndex(index), method);
             }
-            if !class.source.is_abstract {
+            // Strings are arrays, and the class only has static methods.
+            if !class.source.is_abstract && class.name != "String" {
                 self.note_created(ClassIndex(index));
             }
         }
@@ -1632,7 +1641,7 @@ impl<'a> Classes<'a> {
     fn find_in_package(&self, path: &[String]) -> Option<(ClassIndex, usize)> {
         let names: Vec<&str> = path.iter().map(String::as_str).collect();
         let count = match names[..] {
-            ["java", "util", "function", _, ..] => 3,
+            ["java", "util", "function" | "regex", _, ..] => 3,
             ["java", "lang" | "util" | "io", _, ..] => 2,
             _ => return None,
         };

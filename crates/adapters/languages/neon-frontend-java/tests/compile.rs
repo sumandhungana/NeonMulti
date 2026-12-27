@@ -866,7 +866,7 @@ fn reports_unsupported_features_instead_of_guessing() {
             "int[] a = {}; String s = \"\" + a;",
             "joining int[] to text",
         ),
-        ("\"a\".split(\",\");", "the method `String.split`"),
+        ("\"a\".codePoints();", "the method `String.codePoints`"),
         ("i = $String.units(\"\");", "the method `$String.units`"),
         ("new Thread();", "the class `Thread`"),
         (
@@ -881,19 +881,18 @@ fn reports_unsupported_features_instead_of_guessing() {
         ),
         ("new T().getClass();", "the method `T.getClass`"),
         ("int[][][][][][][][][] a;", "this many dimensions"),
-        ("d = Math.random();", "the method `Math.random`"),
+        ("d = Math.fma(d, d, d);", "the method `Math.fma`"),
         (
             "i = Integer.parseInt(1);",
             "the method `Integer.parseInt(int)`",
         ),
         ("i = Integer.NOTHING;", "the field `Integer.NOTHING`"),
         ("i = a.b.c;", "the field `a.b.c`"),
-        ("System.out.printf(\"a\");", "`System.out.printf`"),
+        ("System.out.write(1);", "the method `PrintStream.write"),
         (
             "System.out.println(switch (i) { case 1 -> 1; default -> 2L; });",
             "different types",
         ),
-        ("try (T t = null) {}", "`try` with resources"),
         ("assert b;", "`assert`"),
         (
             "new Error().getStackTrace();",
@@ -901,7 +900,6 @@ fn reports_unsupported_features_instead_of_guessing() {
         ),
         ("a: { break a; }", "labels on statements"),
         ("int x = (x = 1) + 1;", "own initial value"),
-        ("i = \"\"\"\n\"\"\";", "text blocks"),
         ("i = '\\u000a';", "Unicode escapes"),
     ] {
         assert_rejected(compile_body(statements), Unsupported, about);
@@ -1659,6 +1657,61 @@ fn rejects_invalid_uses_of_collections() {
         ),
     ] {
         assert_rejected(compile_file(source), Semantic, about);
+    }
+}
+
+#[test]
+fn accepts_text_and_resources() {
+    assert_accepted(&[
+        "class T { void f() throws Exception { try (Scanner a = new Scanner(\"x\"); var b = new BufferedReader(new StringReader(\"y\"));) { a.next(); } try (Scanner c = new Scanner(\"\")) { } catch (RuntimeException e) { } finally { } Scanner d = new Scanner(\"\"); try (d) { } } }",
+        "class T { int f() { try (Scanner s = new Scanner(\"1\")) { return s.nextInt(); } } static class R implements AutoCloseable { public void close() { } } void g() { try (R r = new R()) { } } }",
+        "class T { String s = String.format(\"%d %s\", 1, \"a\") + \"%d\".formatted(2); void f() { System.out.printf(\"%n\").printf(\"x\"); System.err.println(1); PrintStream p = System.out; p.println(); String[] a = \"a,b\".split(\",\"); Runnable r = System.err::println; } }",
+        "class T { String s = \"\"\"\n  a \"b\" \\\"\"\" c\n    d\\\n  e\n  \"\"\"; static final String K = \"\"\"\n  k\"\"\"; int f(String x) { switch (x) { case K: return 1; default: return 0; } } }",
+        "class T { boolean f(String s) { Matcher m = Pattern.compile(\"(a)\").matcher(s); return m.find() && m.group(1) == null || s.matches(\"b\") || java.util.regex.Pattern.matches(\"a\", s); } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_text_and_resources() {
+    for (source, about) in [
+        (
+            "class T { static class R implements AutoCloseable { public void close() throws Exception { } } void f() { try (R r = new R()) { } } }",
+            "`Exception` must be caught",
+        ),
+        (
+            "class T { void f() { try (Scanner s = new Scanner(\"\")) { s = null; } } }",
+            "cannot assign the final",
+        ),
+        (
+            "class T { void f() { try (Scanner s = new Scanner(\"\")) { } s.next(); } }",
+            "is not defined",
+        ),
+        (
+            "class T { void f() { BufferedReader r = new BufferedReader(new StringReader(\"\")); r.readLine(); } }",
+            "`IOException` must be caught",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    for (source, about) in [
+        (
+            "class T { String s = \"\"\"a\"\"\"; }",
+            "begins on the line after",
+        ),
+        (
+            "class T { String s = \"\"\"\na; }",
+            "unterminated text block",
+        ),
+        (
+            "class T { void f() { try () { } } }",
+            "expected an expression",
+        ),
+        (
+            "class T { void f() { try (Scanner s;) { } } }",
+            "needs an initial value",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Syntax, about);
     }
 }
 

@@ -986,7 +986,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 type_arguments: _,
                 name,
                 arguments,
-            } if self.is_standard_output(qualifier) => {
+            } if self.is_standard_output(qualifier, name) => {
                 return self.print(source.position, name, arguments);
             }
             ExpressionKind::Call { .. }

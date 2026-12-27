@@ -34,7 +34,8 @@ pub(crate) type Result<T> = std::result::Result<T, JavaError>;
 /// The part of the Java library that NeonMulti provides.
 const LIBRARY: &str = concat!(
     include_str!("../library/lang.java"),
-    include_str!("../library/util.java")
+    include_str!("../library/util.java"),
+    include_str!("../library/text.java")
 );
 
 /// Shown as the source file of library code.
