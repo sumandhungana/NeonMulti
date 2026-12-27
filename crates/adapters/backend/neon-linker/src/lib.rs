@@ -6,8 +6,10 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::{
     fs,
     sync::atomic::{AtomicU32, Ordering},
@@ -28,8 +30,33 @@ impl Linker for Clang {
         let directory = TemporaryDirectory::new()?;
         let ir = directory.path().join("module.ll");
         fs::write(&ir, code)?;
-        Ok(link(&ir, output)?)
+        let processors = thread::available_parallelism().map_or(1, NonZero::get);
+        if code.len() >= LARGE && HOST.can_split && processors >= 4 {
+            // If this fails, perhaps because `clang` came without its linker, the usual way
+            // finds out what is wrong.
+            if link(&ir, output, &split(processors.min(MOST_PARTS))).is_ok() {
+                return Ok(());
+            }
+        }
+        Ok(link(&ir, output, &[])?)
     }
+}
+
+/// From how many bytes of LLVM IR on it pays off to generate machine code on several
+/// processors. Smaller programs are finished sooner without.
+const LARGE: usize = 1 << 20;
+
+/// More parts than this hardly save time.
+const MOST_PARTS: usize = 8;
+
+/// The options for optimizing the whole program first and then generating machine code for
+/// several parts of it at the same time. The linker does both.
+fn split(parts: usize) -> Vec<String> {
+    let mut options: Vec<String> = ["-flto", "-fuse-ld=lld", "-Xclang", "-disable-llvm-passes"]
+        .map(str::to_owned)
+        .into();
+    options.push(format!("-Wl,-Xlink=/opt:lldltopartitions={parts}"));
+    options
 }
 
 /// A new directory that is deleted with its contents when this value is dropped.
@@ -123,6 +150,8 @@ struct Target {
     triple: &'static str,
     runtime: &'static str,
     libraries: &'static [&'static str],
+    /// Whether [`split`] works. Only tested where it is set.
+    can_split: bool,
 }
 
 const HOST: Target = if cfg!(all(windows, target_env = "msvc")) {
@@ -134,6 +163,7 @@ const HOST: Target = if cfg!(all(windows, target_env = "msvc")) {
         },
         runtime: "neon_runtime.lib",
         libraries: WINDOWS_LIBRARIES,
+        can_split: false,
     }
 } else if cfg!(windows) {
     Target {
@@ -144,6 +174,7 @@ const HOST: Target = if cfg!(all(windows, target_env = "msvc")) {
         },
         runtime: "libneon_runtime.a",
         libraries: MINGW_LIBRARIES,
+        can_split: true,
     }
 } else if cfg!(target_os = "macos") {
     Target {
@@ -154,6 +185,7 @@ const HOST: Target = if cfg!(all(windows, target_env = "msvc")) {
         },
         runtime: "libneon_runtime.a",
         libraries: &[],
+        can_split: false,
     }
 } else {
     Target {
@@ -164,6 +196,7 @@ const HOST: Target = if cfg!(all(windows, target_env = "msvc")) {
         },
         runtime: "libneon_runtime.a",
         libraries: &["-lpthread", "-ldl", "-lm"],
+        can_split: false,
     }
 };
 
@@ -205,7 +238,7 @@ fn bundled_clang(program: &Path) -> Option<PathBuf> {
 }
 
 /// Compiles the LLVM IR file `ir` and links it into the executable `output`.
-fn link(ir: &Path, output: &Path) -> Result<(), LinkError> {
+fn link(ir: &Path, output: &Path, options: &[String]) -> Result<(), LinkError> {
     let runtime = match env::var_os(RUNTIME_VARIABLE) {
         Some(path) => PathBuf::from(path),
         None => env::current_exe()
@@ -229,6 +262,7 @@ fn link(ir: &Path, output: &Path) -> Result<(), LinkError> {
         .arg(target)
         // The IR names no target on purpose; clang fills it in.
         .args(["-O2", "-Wno-override-module"])
+        .args(options)
         .arg(ir)
         .arg(&runtime)
         .args(HOST.libraries)

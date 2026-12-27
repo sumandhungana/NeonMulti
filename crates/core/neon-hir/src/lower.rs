@@ -11,6 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
+use std::mem;
 
 use neon_abi::runtime::{self, RuntimeFunction};
 use neon_nir::{
@@ -304,6 +305,11 @@ struct FunctionLowering<'a, 's> {
     handlers: Vec<Join>,
     /// The block that returns because of an exception, once there is one.
     propagate: Option<BlockId>,
+    /// Whether the function returns right after the call that is lowered next. Its caller then
+    /// finds out itself whether there is an exception.
+    is_passed_on: bool,
+    /// Whether the call that is lowered next always ends with an exception.
+    always_throws: bool,
     frame: Option<Frame>,
     location: Option<SourceLocation>,
     /// The line of the last expression that had a location.
@@ -324,6 +330,8 @@ impl<'a, 's> FunctionLowering<'a, 's> {
             loops: Vec::new(),
             handlers: Vec::new(),
             propagate: None,
+            is_passed_on: false,
+            always_throws: false,
             frame: None,
             location: None,
             line: 0,
@@ -600,6 +608,54 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         result
     }
 
+    /// Ends the current block by choosing between two new ones, for a condition that is true
+    /// and one that is false. There is no block for what never happens.
+    fn choose(&mut self, condition: &'a Expression) -> Result<[Option<BlockId>; 2], LowerError> {
+        let mut assigned = BTreeSet::new();
+        assigned_in_expression(condition, &mut assigned);
+        if !assigned.is_empty() {
+            // The variables could differ between the paths to a block.
+            let condition = self.value(condition)?;
+            return Ok(self.branch(condition, ["then", "else"]).map(Some));
+        }
+        let mut joins = ["then", "else"].map(|name| self.join(name, None, &[]));
+        self.branch_to(condition, &mut joins)?;
+        Ok(joins.map(|join| join.block))
+    }
+
+    /// Continues in the first join if the condition is true and in the second one otherwise.
+    /// `And` and `Or` lead there directly, without computing their value.
+    fn branch_to(
+        &mut self,
+        condition: &'a Expression,
+        joins: &mut [Join; 2],
+    ) -> Result<(), LowerError> {
+        let (lhs, rhs, decisive) = match &condition.kind {
+            ExpressionKind::Or(lhs, rhs) => (lhs, rhs, 0),
+            ExpressionKind::And(lhs, rhs) => (lhs, rhs, 1),
+            _ => {
+                let condition = self.value(condition)?;
+                let [then_join, else_join] = joins;
+                let then_target = self.target(then_join, None)?;
+                let else_target = self.target(else_join, None)?;
+                self.terminate(TerminatorKind::Branch {
+                    condition,
+                    then_target,
+                    else_target,
+                });
+                return Ok(());
+            }
+        };
+        // The other result of `lhs` leads to `rhs`.
+        let other = 1 - decisive;
+        let evaluate = self.join("next", None, &[]);
+        let target = mem::replace(&mut joins[other], evaluate);
+        self.branch_to(lhs, joins)?;
+        let evaluate = mem::replace(&mut joins[other], target);
+        self.enter(&evaluate);
+        self.branch_to(rhs, joins)
+    }
+
     /// Ends the current block by choosing between two new ones.
     fn branch(&mut self, condition: ValueId, names: [&str; 2]) -> [BlockId; 2] {
         let blocks = names.map(|name| self.function.add_block(name));
@@ -627,10 +683,21 @@ impl<'a, 's> FunctionLowering<'a, 's> {
     // Statements
 
     fn statements(&mut self, statements: &'a [Statement]) -> Result<(), LowerError> {
-        for statement in statements {
+        for (index, statement) in statements.iter().enumerate() {
             // What follows a jump is never executed.
             if self.block.is_none() {
                 break;
+            }
+            if let (Statement::Expression(value), Some(Statement::Return(None))) =
+                (statement, statements.get(index + 1))
+            {
+                self.is_passed_on = self.handlers.is_empty() && is_call(value);
+            }
+            if let (Statement::Expression(value), Some(Statement::Unreachable)) =
+                (statement, statements.get(index + 1))
+            {
+                self.always_throws = matches!(&value.kind, ExpressionKind::Call(function, _)
+                        if self.shared.effects.throws[function.0]);
             }
             self.statement(statement)?;
         }
@@ -655,15 +722,14 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                 then_body,
                 else_body,
             } => {
-                let condition = self.value(condition)?;
+                let blocks = self.choose(condition)?;
                 let mut assigned = BTreeSet::new();
                 assigned_in(then_body, &mut assigned);
                 assigned_in(else_body, &mut assigned);
                 let changed = self.alive(assigned);
                 let mut join = self.join("end", None, &changed);
-                let [then_block, else_block] = self.branch(condition, ["then", "else"]);
-                for (block, body) in [(then_block, then_body), (else_block, else_body)] {
-                    self.block = Some(block);
+                for (block, body) in blocks.into_iter().zip([then_body, else_body]) {
+                    self.block = block;
                     self.values.clone_from(&join.base);
                     self.statements(body)?;
                     self.jump(&mut join, None)?;
@@ -694,7 +760,10 @@ impl<'a, 's> FunctionLowering<'a, 's> {
             Statement::Unreachable => self.terminate(TerminatorKind::Unreachable),
             Statement::Return(value) => {
                 let value = match value {
-                    Some(value) => Some(self.value(value)?),
+                    Some(value) => {
+                        self.is_passed_on = self.handlers.is_empty() && is_call(value);
+                        Some(self.value(value)?)
+                    }
                     None => None,
                 };
                 self.leave(value);
@@ -1031,6 +1100,8 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                 return Ok(self.enter(&join));
             }
             ExpressionKind::Call(function, arguments) => {
+                let is_passed_on = mem::take(&mut self.is_passed_on);
+                let always_throws = mem::take(&mut self.always_throws);
                 let callee = self.shared.functions[function.0];
                 let arguments = self.arguments(arguments)?;
                 self.record_call(*function);
@@ -1040,7 +1111,10 @@ impl<'a, 's> FunctionLowering<'a, 's> {
                     self.function.add_value(ty)
                 });
                 self.push_instruction(kind, result);
-                if self.shared.effects.throws[function.0] {
+                if always_throws && self.block.is_some() {
+                    let target = self.exception_target()?;
+                    self.terminate(TerminatorKind::Jump(target));
+                } else if self.shared.effects.throws[function.0] && !is_passed_on {
                     self.check_exception()?;
                 }
                 return Ok(result);
@@ -1167,6 +1241,16 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         self.terminate(TerminatorKind::Unreachable);
         self.block = Some(next);
         Ok(())
+    }
+}
+
+/// Whether an expression is a call, perhaps with another type of reference for the result.
+/// After an exception, the result is zero or null, which every type of reference allows.
+fn is_call(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Call(..) => true,
+        ExpressionKind::Cast(value) => is_call(value),
+        _ => false,
     }
 }
 

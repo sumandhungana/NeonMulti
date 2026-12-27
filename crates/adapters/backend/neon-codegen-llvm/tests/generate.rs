@@ -177,13 +177,67 @@ fn tests_types_by_listing_the_subtypes() {
                   function @f(%a: ref $A, %b: ref $B) -> bool {\nentry:\n\
                   %x = cast $A, %b\n%y = instance_of $B, %a\nreturn %y\n}\n";
     let text = definitions(source);
-    assert!(
-        text.contains("icmp eq i32 %t3, 1\n") && text.contains("icmp eq i32 %t3, 2\n"),
-        "{text}"
-    );
-    assert_eq!(text.matches("icmp eq i32").count(), 2, "{text}");
+    // `$B` and `$C` follow each other.
+    let range = "%t4 = sub i32 %t3, 1\n  %t5 = icmp ult i32 %t4, 2\n";
+    assert!(text.contains(range), "{text}");
     // The cast to a supertype needs no check.
     assert!(!text.contains("trap"), "{text}");
+}
+
+#[test]
+fn lists_subtypes_that_do_not_follow_each_other() {
+    let source = "module m\ntype $A = object {}\ntype $B = object {} extends $A\n\
+                  type $C = object {}\ntype $D = object {} extends $B\n\
+                  function @f(%c: ref $C) -> bool {\nentry:\n\
+                  %y = instance_of $A, %c\nreturn %y\n}\n";
+    let text = definitions(source);
+    assert!(text.contains("icmp ult i32 %t4, 2\n"), "{text}");
+    assert!(text.contains("icmp eq i32 %t3, 3\n"), "{text}");
+}
+
+/// How often the generated code of a function compares its first parameter with null.
+fn null_checks(blocks: &str) -> usize {
+    let source = format!("{NODE}function @f(%a: ref $N, %c: bool) -> void {{\n{blocks}}}\n");
+    let text = definitions(&source);
+    text.matches("icmp eq ptr addrspace(1) %v0, null").count()
+}
+
+#[test]
+fn checks_references_only_once_on_the_way() {
+    let get = "get_field %a, next\n";
+    let once = format!("entry:\n%x = {get}%y = {get}jump b\nb:\n%z = {get}return\n");
+    assert_eq!(null_checks(&once), 1);
+    // A comparison with null counts as well, where it says that there is an object.
+    let compared = |predicate: &str| {
+        null_checks(&format!(
+            "entry:\n%n = const.ref $N null\n%t = icmp.{predicate} %a, %n\n\
+             branch %t, b, c\nb:\n%x = {get}return\nc:\nreturn\n"
+        ))
+    };
+    assert_eq!(compared("ne"), 0);
+    // The comparison itself and the check.
+    assert_eq!(compared("eq"), 2);
+}
+
+#[test]
+fn checks_references_again_where_paths_meet() {
+    let get = "get_field %a, next\n";
+    // Only one of the ways to `d` has a check, and `c` is not on the way of `b`.
+    let blocks = format!(
+        "entry:\nbranch %c, b, c\nb:\n%x = {get}jump d\nc:\njump d\nd:\n%y = {get}return\n"
+    );
+    assert_eq!(null_checks(&blocks), 2);
+    let blocks = format!("entry:\nbranch %c, b, c\nb:\n%x = {get}return\nc:\n%y = {get}return\n");
+    assert_eq!(null_checks(&blocks), 2);
+    // Both targets of the comparison are the same block.
+    let blocks = format!(
+        "entry:\n%n = const.ref $N null\n%t = icmp.ne %a, %n\nbranch %t, b, b\nb:\n\
+         %x = {get}return\n"
+    );
+    assert_eq!(null_checks(&blocks), 1);
+    // Blocks that are never reached lead to each other.
+    let blocks = format!("entry:\nreturn\nb:\n%x = {get}jump c\nc:\n%y = {get}jump b\n");
+    assert!(null_checks(&blocks) >= 1);
 }
 
 /// What the generated code writes to the stack of references, and to the address of its end.
@@ -234,16 +288,10 @@ call4:
   br label %new4
 new4:
   %v2 = phi ptr addrspace(1) [ %t1, %place4 ], [ %t6, %call4 ]
-  %t7 = icmp eq ptr addrspace(1) %v2, null
-  br i1 %t7, label %trap, label %ok8
-ok8:
-  %t9 = getelementptr inbounds { i64, ptr addrspace(1) }, ptr addrspace(1) %v2, i32 0, i32 1
-  store ptr addrspace(1) %v0, ptr addrspace(1) %t9
+  %t7 = getelementptr inbounds { i64, ptr addrspace(1) }, ptr addrspace(1) %v2, i32 0, i32 1
+  store ptr addrspace(1) %v0, ptr addrspace(1) %t7
   store ptr %roots, ptr @neon_root_top
   ret ptr addrspace(1) %v2
-trap:
-  call void @llvm.trap()
-  unreachable
 }
 "#
     );

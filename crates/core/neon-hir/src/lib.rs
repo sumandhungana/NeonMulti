@@ -151,6 +151,8 @@ pub enum Statement {
     Continue(LoopId),
     /// Marks a place that control never reaches, such as after a call that does not
     /// return.
+    ///
+    /// A call directly before it, of a function that can throw, must always throw.
     Unreachable,
     /// Returns from the function.
     Return(Option<Expression>),
@@ -303,6 +305,9 @@ pub enum ExpressionKind {
     /// Evaluates the second operand if the first is true, and the third otherwise.
     Conditional(Box<Expression>, Box<Expression>, Box<Expression>),
     /// Calls a function of the program.
+    ///
+    /// If the function ends with an exception, the handler or the caller continues. A call that is
+    /// returned right away is not checked, since the caller does that; its result is zero then.
     Call(FunctionIndex, Vec<Expression>),
     /// Calls a runtime function.
     RuntimeCall(&'static RuntimeFunction, Vec<Expression>),

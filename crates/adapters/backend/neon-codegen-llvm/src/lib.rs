@@ -4,6 +4,7 @@
 //! same cases undefined. This crate adds the checks and adjustments that close
 //! the gap, so the result may be optimized freely.
 
+mod checked;
 mod emit;
 mod roots;
 

@@ -29,7 +29,7 @@ public class Threads {
         Thread producer = new Thread(() -> { try { Thread.sleep(30); } catch (InterruptedException e) { log.append("never"); } shared.value = 42; shared.isDone = true; });
         producer.start(); while (!shared.isDone) Thread.sleep(1); System.out.println("got " + shared.value);
         // The order follows from the times.
-        List<Thread> sleepers = new ArrayList<>(); for (int time : new int[] {240, 80, 160, 0}) { Thread t = new Thread(() -> { try { Thread.sleep(time); } catch (InterruptedException e) { } log.append(time).append(' '); }); sleepers.add(t); t.start(); }
+        List<Thread> sleepers = new ArrayList<>(); for (int time : new int[] {900, 300, 600, 0}) { Thread t = new Thread(() -> { try { Thread.sleep(time); } catch (InterruptedException e) { } log.append(time).append(' '); }); sleepers.add(t); t.start(); }
         for (Thread t : sleepers) t.join(); System.out.println(log);
         Thread sleeper = new Thread(() -> { try { Thread.sleep(100000); log.append("slept"); } catch (InterruptedException e) { log.append(e.getMessage()).append(Thread.currentThread().isInterrupted()); } });
         sleeper.start(); sleeper.join(20); System.out.println(sleeper.isAlive() + " " + sleeper.getState()); sleeper.interrupt(); sleeper.join(); System.out.println(log + " " + sleeper.isAlive());

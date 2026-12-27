@@ -2,9 +2,9 @@ main5falsetrueThread-0Thread-1
 NEW false
 worker-1=9990000 worker-2=9980000 worker-3=9990000 worker-4=9960000 worker-5=9950000 worker-6=9980000 [0, 500, 500, 500, 500, 500, 500, 0]TERMINATEDfalse
 got 42
-0 80 160 240 
+0 300 600 900 
 true TIMED_WAITING
-0 80 160 240 sleep interruptedfalse false
+0 300 600 900 sleep interruptedfalse false
 sleep interruptedfalse
 true false
 join null

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use crate::checked::{Step, steps};
 use crate::roots::{Collections, RootPlan};
 use neon_abi::{AbiType, layout, runtime};
 use neon_nir::{
@@ -83,11 +84,12 @@ pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
         "{UNLIKELY} = !{{!\"branch_weights\", i32 1, i32 2000}}"
     );
     collector_tables(&mut output, module);
+    let subtypes = subtypes(module);
     let collections = Collections::new(module);
     for function in module.functions() {
         if function.kind() == FunctionKind::Defined {
             let roots = RootPlan::new(function, &collections);
-            FunctionEmitter::new(module, function, roots)?.emit(&mut output)?;
+            FunctionEmitter::new(module, function, &subtypes, roots)?.emit(&mut output)?;
         }
     }
     Ok(output)
@@ -408,9 +410,39 @@ struct Edge {
     arguments: Vec<String>,
 }
 
+/// Lists the subtypes of each type, including itself. The module contains all types there are.
+/// Related types often follow each other, so these are ranges: the first index and the count.
+fn subtypes(module: &Module) -> Vec<Vec<(u32, u32)>> {
+    let mut subtypes: Vec<Vec<(u32, u32)>> = vec![Vec::new(); module.heap_types().len()];
+    for (index, _) in (0_u32..).zip(module.heap_types()) {
+        let mut found = vec![HeapTypeId::from_raw(index)];
+        let mut position = 0;
+        while let Some(&current) = found.get(position) {
+            position += 1;
+            for &supertype in module
+                .heap_type(current)
+                .iter()
+                .flat_map(|ty| &ty.supertypes)
+            {
+                if !found.contains(&supertype) {
+                    found.push(supertype);
+                }
+            }
+            let ranges = &mut subtypes[current.as_u32() as usize];
+            match ranges.last_mut() {
+                Some((first, count)) if *first + *count == index => *count += 1,
+                _ => ranges.push((index, 1)),
+            }
+        }
+    }
+    subtypes
+}
+
 struct FunctionEmitter<'a> {
     module: &'a Module,
     function: &'a Function,
+    /// See [`subtypes`].
+    subtypes: &'a [Vec<(u32, u32)>],
     /// Which references to keep on the stack for them.
     roots: RootPlan,
     /// How each value is written where it is used.
@@ -427,12 +459,17 @@ struct FunctionEmitter<'a> {
     label: String,
     next_temporary: usize,
     has_trap: bool,
+    /// Whether each value is a reference that is certainly not null here.
+    is_object: Vec<bool>,
+    /// The values for which that was found out, in this order.
+    found: Vec<ValueId>,
 }
 
 impl<'a> FunctionEmitter<'a> {
     fn new(
         module: &'a Module,
         function: &'a Function,
+        subtypes: &'a [Vec<(u32, u32)>],
         roots: RootPlan,
     ) -> Result<Self, CodegenError> {
         let signature = function.signature();
@@ -469,21 +506,41 @@ impl<'a> FunctionEmitter<'a> {
         Ok(Self {
             module,
             function,
+            subtypes,
             roots,
             operands,
-            bodies: Vec::new(),
+            bodies: vec![String::new(); function.blocks().len()],
             edges: function.blocks().iter().map(|_| Vec::new()).collect(),
             allocations: String::new(),
             code: String::new(),
             label: String::new(),
             next_temporary: 0,
             has_trap: false,
+            is_object: vec![false; function.values().len()],
+            found: Vec::new(),
         })
     }
 
     fn emit(mut self, output: &mut String) -> Result<(), CodegenError> {
         let function = self.function;
-        for (index, block) in function.blocks().iter().enumerate() {
+        let mut known = Vec::new();
+        for step in steps(function) {
+            let index = match step {
+                Step::Enter(index, checked) => {
+                    known.push(self.found.len());
+                    if let Some(value) = checked {
+                        self.found_object(value);
+                    }
+                    index
+                }
+                Step::Leave => {
+                    for value in self.found.split_off(known.pop().unwrap_or(0)) {
+                        self.is_object[value.as_u32() as usize] = false;
+                    }
+                    continue;
+                }
+            };
+            let block = &function.blocks()[index];
             self.label = format!("bb{index}");
             for (position, instruction) in block.instructions.iter().enumerate() {
                 for slot in self.roots.outdated(index, position) {
@@ -491,6 +548,14 @@ impl<'a> FunctionEmitter<'a> {
                 }
                 self.instruction(&instruction.kind, instruction.result);
                 if let Some(result) = instruction.result {
+                    if matches!(
+                        instruction.kind,
+                        InstructionKind::NewObject(_)
+                            | InstructionKind::NewArray { .. }
+                            | InstructionKind::DataArray { .. }
+                    ) {
+                        self.found_object(result);
+                    }
                     let store = self.keep(result);
                     self.code.push_str(&store);
                 }
@@ -498,7 +563,7 @@ impl<'a> FunctionEmitter<'a> {
             if let Some(terminator) = &block.terminator {
                 self.terminator(&terminator.kind);
             }
-            self.bodies.push(std::mem::take(&mut self.code));
+            self.bodies[index] = std::mem::take(&mut self.code);
         }
 
         let linkage = if function.name == "main" {
@@ -659,6 +724,23 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     /// Traps if `condition` is true and continues in a new block otherwise.
+    /// Remembers that a reference is not null.
+    fn found_object(&mut self, value: ValueId) {
+        if !std::mem::replace(&mut self.is_object[value.as_u32() as usize], true) {
+            self.found.push(value);
+        }
+    }
+
+    /// Traps if a reference is null, unless that is known not to be the case.
+    fn check_object(&mut self, value: ValueId) {
+        if !self.is_object[value.as_u32() as usize] {
+            let object = self.operand(value);
+            let is_null = self.compute(&format!("icmp eq {REFERENCE} {object}, null"));
+            self.trap_if(&is_null);
+            self.found_object(value);
+        }
+    }
+
     fn trap_if(&mut self, condition: &str) {
         self.has_trap = true;
         self.next_temporary += 1;
@@ -750,9 +832,8 @@ impl<'a> FunctionEmitter<'a> {
             }
             InstructionKind::DataArray { .. } | InstructionKind::TypeIndex(_) => {}
             InstructionKind::TypeOf(value) => {
+                self.check_object(value);
                 let value = self.operand(value);
-                let is_null = self.compute(&format!("icmp eq {REFERENCE} {value}, null"));
-                self.trap_if(&is_null);
                 line!(self.code, "  {name} = load i32, {REFERENCE} {value}");
             }
             InstructionKind::InstanceOf { heap_type, value } => {
@@ -765,6 +846,11 @@ impl<'a> FunctionEmitter<'a> {
                     let is_invalid = self.compute(&format!("xor i1 {is_valid}, true"));
                     self.trap_if(&is_invalid);
                 }
+                if self.is_object[value.as_u32() as usize]
+                    && let Some(result) = result
+                {
+                    self.found_object(result);
+                }
                 let value = self.operand(value);
                 line!(
                     self.code,
@@ -772,8 +858,7 @@ impl<'a> FunctionEmitter<'a> {
                 );
             }
             InstructionKind::ArrayLength(array) => {
-                let array = self.operand(array);
-                let length = self.array_length(&array);
+                let length = self.array_length(array);
                 line!(self.code, "  {name} = add i64 {length}, 0");
             }
             InstructionKind::ArrayGet { array, index } => {
@@ -869,9 +954,13 @@ impl<'a> FunctionEmitter<'a> {
         if is_known && if_null {
             return "true".to_owned();
         }
+        let is_object = self.is_object[value.as_u32() as usize];
         let value = self.operand(value);
         if is_known {
             return self.compute(&format!("icmp ne {REFERENCE} {value}, null"));
+        }
+        if is_object {
+            return self.object_test(heap_type, &value);
         }
         let before = self.label.clone();
         let is_null = self.compute(&format!("icmp eq {REFERENCE} {value}, null"));
@@ -881,22 +970,32 @@ impl<'a> FunctionEmitter<'a> {
             self.code,
             "  br i1 {is_null}, label %tested{number}, label %test{number}\ntest{number}:"
         );
-        // The module contains all types there are, so they can be listed.
-        let index = self.compute(&format!("load i32, {REFERENCE} {value}"));
-        let mut matches = "false".to_owned();
-        for candidate in
-            (0..module.heap_types().len()).filter_map(|index| u32::try_from(index).ok())
-        {
-            if module.is_subtype(HeapTypeId::from_raw(candidate), heap_type) {
-                let is_match = self.compute(&format!("icmp eq i32 {index}, {candidate}"));
-                matches = self.compute(&format!("or i1 {matches}, {is_match}"));
-            }
-        }
+        let matches = self.object_test(heap_type, &value);
         self.label = format!("tested{number}");
         line!(self.code, "  br label %{0}\n{0}:", self.label);
         self.compute(&format!(
             "phi i1 [ {if_null}, %{before} ], [ {matches}, %test{number} ]"
         ))
+    }
+
+    /// Like `type_test`, for a reference that is not null.
+    fn object_test(&mut self, heap_type: HeapTypeId, value: &str) -> String {
+        let index = self.compute(&format!("load i32, {REFERENCE} {value}"));
+        let mut matches: Option<String> = None;
+        let subtypes = self.subtypes;
+        for &(first, count) in &subtypes[heap_type.as_u32() as usize] {
+            let is_match = if count == 1 {
+                self.compute(&format!("icmp eq i32 {index}, {first}"))
+            } else {
+                let offset = self.compute(&format!("sub i32 {index}, {first}"));
+                self.compute(&format!("icmp ult i32 {offset}, {count}"))
+            };
+            matches = Some(match matches {
+                Some(others) => self.compute(&format!("or i1 {others}, {is_match}")),
+                None => is_match,
+            });
+        }
+        matches.unwrap_or_else(|| "false".to_owned())
     }
 
     /// Computes the address of a field, trapping if the object is null.
@@ -905,9 +1004,8 @@ impl<'a> FunctionEmitter<'a> {
             Type::Ref(heap_type) => structure(self.module, heap_type.as_u32() as usize),
             _ => "{ i64 }".to_owned(),
         };
+        self.check_object(object);
         let object = self.operand(object);
-        let is_null = self.compute(&format!("icmp eq {REFERENCE} {object}, null"));
-        self.trap_if(&is_null);
         // The header comes first.
         let position = u64::from(field.as_u32()) + 1;
         self.compute(&format!(
@@ -924,9 +1022,9 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     /// Reads the length of an array, trapping if the reference is null.
-    fn array_length(&mut self, array: &str) -> String {
-        let is_null = self.compute(&format!("icmp eq {REFERENCE} {array}, null"));
-        self.trap_if(&is_null);
+    fn array_length(&mut self, array: ValueId) -> String {
+        self.check_object(array);
+        let array = self.operand(array);
         let offset = layout::ARRAY_LENGTH;
         let address = self.compute(&format!(
             "getelementptr inbounds i8, {REFERENCE} {array}, i64 {offset}"
@@ -941,8 +1039,8 @@ impl<'a> FunctionEmitter<'a> {
             Type::Ref(heap_type) => self.element_type(heap_type),
             _ => "i8",
         };
+        let length = self.array_length(array);
         let (array, index) = (self.operand(array), self.operand(index));
-        let length = self.array_length(&array);
         // As unsigned numbers, negative indices are too large as well.
         let is_outside = self.compute(&format!("icmp uge i64 {index}, {length}"));
         self.trap_if(&is_outside);
