@@ -1,12 +1,14 @@
 //! Parses tokens into the syntax tree.
 
 use crate::ast::{
-    BaseType, BinaryOp, Binding, Case, Catch, Class, ClassForm, Constructor, Expression,
+    BaseType, BinaryOp, Binding, Block, Case, Catch, Class, ClassForm, Constructor, Expression,
     ExpressionKind, Field, File, ForEach, Lambda, LambdaBody, LambdaParameter, Literal, Loop,
-    Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind, StaticBlock,
-    Switch, Try, TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
+    Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind, Switch, Try,
+    TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
+use std::collections::HashMap;
+
 use crate::lexer::{self, Token, TokenKind};
 use crate::types::JavaType;
 
@@ -60,6 +62,8 @@ struct Parser {
     surroundings: Vec<Surroundings>,
     /// How many names the compiler has made up.
     name_count: usize,
+    /// The classes within methods that are visible, with their unique names.
+    local_classes: Vec<(String, String)>,
 }
 
 /// The class around anonymous classes.
@@ -67,18 +71,22 @@ struct Parser {
 struct Surroundings {
     /// The anonymous classes so far.
     classes: Vec<Class>,
-    /// How many numbers have been used as names.
-    count: usize,
+    /// How many classes within methods have each name.
+    counts: HashMap<String, usize>,
     lambda_count: usize,
+    /// How many classes within methods around this one are visible.
+    first_local_class: usize,
     method: Option<usize>,
     is_static: bool,
 }
 
 impl Surroundings {
-    /// The name of the next class without one, which is a number as in Java.
-    fn next_name(&mut self) -> String {
-        self.count += 1;
-        self.count.to_string()
+    /// The unique name of the next class within a method. As in Java, classes with different
+    /// names are counted separately, and those without one just get a number.
+    fn next_name(&mut self, simple_name: &str) -> String {
+        let count = self.counts.entry(simple_name.to_owned()).or_default();
+        *count += 1;
+        format!("{count}{simple_name}")
     }
 }
 
@@ -94,6 +102,7 @@ impl Parser {
             path: Vec::new(),
             surroundings: Vec::new(),
             name_count: 0,
+            local_classes: Vec::new(),
         }
     }
 
@@ -354,7 +363,10 @@ impl Parser {
         }
         self.expect("{")?;
         let mut class = Class {
+            simple_name: name.clone(),
             name,
+            is_inner: false,
+            environment: String::new(),
             position,
             form,
             type_parameters,
@@ -365,12 +377,13 @@ impl Parser {
             interfaces,
             fields: Vec::new(),
             static_blocks: Vec::new(),
+            instance_blocks: Vec::new(),
             constructors: Vec::new(),
             methods: Vec::new(),
             nested: Vec::new(),
         };
         self.path.push(class.name.clone());
-        self.surroundings.push(Surroundings::default());
+        self.enter_class();
         if is_enum {
             self.enum_constants(&mut class)?;
         }
@@ -460,6 +473,7 @@ impl Parser {
             position: class.position,
             base: BaseType::Class(vec![class.name.clone()]),
             arguments: None,
+            outer: None,
             dimensions: 0,
         };
         if let Some(surroundings) = self.surroundings.last_mut() {
@@ -548,9 +562,19 @@ impl Parser {
         let name = self
             .surroundings
             .last_mut()
-            .map(Surroundings::next_name)
+            .map(|surroundings| surroundings.next_name(""))
             .unwrap_or_default();
+        let is_inner = matches!(
+            form,
+            ClassForm::Anonymous {
+                is_static: false,
+                ..
+            }
+        );
         let mut body = Class {
+            simple_name: String::new(),
+            environment: String::new(),
+            is_inner,
             name: name.clone(),
             position,
             form,
@@ -562,12 +586,13 @@ impl Parser {
             interfaces: Vec::new(),
             fields: Vec::new(),
             static_blocks: Vec::new(),
+            instance_blocks: Vec::new(),
             constructors: Vec::new(),
             methods: Vec::new(),
             nested: Vec::new(),
         };
         self.path.push(name);
-        self.surroundings.push(Surroundings::default());
+        self.enter_class();
         self.nested(|parser| parser.members(&mut body))?;
         self.path.pop();
         let surroundings = self.surroundings.pop().unwrap_or_default();
@@ -593,16 +618,15 @@ impl Parser {
             {
                 return start.unsupported("generic constructors");
             }
-            TokenKind::Keyword("class") if !modifiers.is_static && !class.is_interface => {
-                return position.unsupported("inner classes (add `static`)");
-            }
             _ if is_record
                 || matches!(
                     self.peek(),
                     TokenKind::Keyword("class" | "interface" | "enum")
                 ) =>
             {
-                let nested = self.nested(|parser| parser.class_after_modifiers(&modifiers))?;
+                let mut nested = self.nested(|parser| parser.class_after_modifiers(&modifiers))?;
+                nested.is_inner = matches!(nested.form, ClassForm::Plain)
+                    && !(nested.is_interface || modifiers.is_static || class.is_interface);
                 class.nested.push(nested);
                 return Ok(());
             }
@@ -617,14 +641,17 @@ impl Parser {
                 {
                     return position.syntax("an initializer block cannot have this modifier");
                 }
-                if !modifiers.is_static {
-                    return position.unsupported("initializer blocks without `static`");
-                }
-                class.static_blocks.push(StaticBlock {
+                let field_count = class.fields.len();
+                let block = Block {
                     position,
-                    field_count: class.fields.len(),
+                    field_count,
                     body: self.block()?,
-                });
+                };
+                if modifiers.is_static {
+                    class.static_blocks.push(block);
+                } else {
+                    class.instance_blocks.push(block);
+                }
                 return Ok(());
             }
             TokenKind::Identifier(name)
@@ -834,26 +861,52 @@ impl Parser {
                 self.bump();
                 BaseType::Basic(JavaType::String)
             }
-            TokenKind::Identifier(_) => BaseType::Class(self.qualified_name()?),
+            TokenKind::Identifier(_) => {
+                let path = self.qualified_name()?;
+                BaseType::Class(self.with_unique_name(path))
+            }
             _ => match self.primitive_type() {
                 Some(ty) => BaseType::Basic(ty),
                 None => return self.expected("a type"),
             },
         };
-        let arguments = if self.is_symbol("<") {
-            Some(self.nested(Self::type_arguments)?)
-        } else {
-            None
-        };
-        if arguments.is_some() && self.is_symbol(".") {
-            return position.unsupported("members of types with arguments");
+        let mut arguments = self.optional_arguments()?;
+        let mut outer = None;
+        let mut base = base;
+        if arguments.is_some()
+            && self.is_symbol(".")
+            && matches!(self.kind_at(1), TokenKind::Identifier(_))
+            && let BaseType::Class(path) = &mut base
+        {
+            self.bump();
+            outer = Some(Box::new(TypeName {
+                position,
+                base: BaseType::Class(path.clone()),
+                arguments,
+                outer: None,
+                dimensions: 0,
+            }));
+            path.push(self.identifier()?);
+            arguments = self.optional_arguments()?;
+            if self.is_symbol(".") {
+                return position.unsupported("types this deep in generic classes");
+            }
         }
         Ok(TypeName {
             position,
             base,
             arguments,
+            outer,
             dimensions: 0,
         })
+    }
+
+    fn optional_arguments(&mut self) -> Result<Option<Vec<TypeArgument>>> {
+        if self.is_symbol("<") {
+            self.nested(Self::type_arguments).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Reads the type variables that a class or method declares, if there are any.
@@ -865,6 +918,9 @@ impl Parser {
         loop {
             let position = self.position();
             let name = self.identifier()?;
+            if self.local_classes.iter().any(|(other, _)| *other == name) {
+                return position.unsupported("hiding the name of a class within a method");
+            }
             let mut bounds = Vec::new();
             if self.eat_keyword("extends") {
                 bounds.push(self.base_type()?);
@@ -946,6 +1002,19 @@ impl Parser {
         }
     }
 
+    /// Like `after_type_arguments`, but includes the name of an inner class after them.
+    fn after_inner_type(&self, start: usize) -> Option<usize> {
+        let end = self.after_type_arguments(start)?;
+        let is_inner = end > start
+            && self.is_symbol_at(end, ".")
+            && matches!(self.kind_at(end + 1), TokenKind::Identifier(_));
+        if is_inner {
+            self.after_type_arguments(end + 2)
+        } else {
+            Some(end)
+        }
+    }
+
     /// Reads any number of `[]` after a type or name.
     fn brackets(&mut self, ty: &mut TypeName) {
         while self.is_symbol("[") && self.is_symbol_at(1, "]") {
@@ -975,7 +1044,7 @@ impl Parser {
             }
             offset += 1;
         }
-        let Some(mut offset) = self.after_type_arguments(offset) else {
+        let Some(mut offset) = self.after_inner_type(offset) else {
             return false;
         };
         while self.is_symbol_at(offset, "[") && self.is_symbol_at(offset + 1, "]") {
@@ -1064,6 +1133,7 @@ impl Parser {
 
     fn block(&mut self) -> Result<Vec<Statement>> {
         self.expect("{")?;
+        let outer = self.local_classes.len();
         let mut statements = Vec::new();
         while !self.eat("}") {
             if *self.peek() == TokenKind::End {
@@ -1071,10 +1141,127 @@ impl Parser {
             }
             statements.push(self.block_statement()?);
         }
+        self.local_classes.truncate(outer);
         Ok(statements)
     }
 
+    /// Parses the rest of `outer.new Inner(...)`, from the dot. This is a function of its own to
+    /// keep the stack small for nested expressions.
+    fn qualified_new(&mut self, position: Position, outer: Expression) -> Result<Expression> {
+        self.expect(".")?;
+        self.bump();
+        let ty = self.base_type()?;
+        self.expect("(")?;
+        let arguments = self.arguments()?;
+        if self.is_symbol("{") {
+            return position.unsupported("anonymous classes that belong to another object");
+        }
+        let kind = ExpressionKind::QualifiedNew {
+            outer: Box::new(outer),
+            ty,
+            arguments,
+        };
+        self.build(position, kind)
+    }
+
+    /// Parses the names that an expression begins with.
+    fn names(&mut self) -> Result<Vec<String>> {
+        let names = self.qualified_name()?;
+        if names.len() == 1 && self.is_symbol("(") {
+            return Ok(names);
+        }
+        Ok(self.with_unique_name(names))
+    }
+
+    /// Replaces the name of a class within a method by its unique name. That begins with a
+    /// digit, which `MethodChecker` ignores where the name turns out to be a variable.
+    fn with_unique_name(&self, mut path: Vec<String>) -> Vec<String> {
+        let mut classes = self.local_classes.iter().rev();
+        if let Some(first) = path.first_mut()
+            && let Some((_, unique)) = classes.find(|(name, _)| name == first)
+        {
+            first.clone_from(unique);
+        }
+        path
+    }
+
+    /// Finds the name of a class that is declared here, within a method.
+    fn local_class_name(&self) -> Option<String> {
+        let mut offset = 0;
+        while matches!(
+            self.kind_at(offset),
+            TokenKind::Keyword("final" | "abstract" | "static" | "strictfp")
+        ) {
+            offset += 1;
+        }
+        let is_record = matches!(self.kind_at(offset), TokenKind::Identifier(name) if name == "record")
+            && (self.is_symbol_at(offset + 2, "(") || self.is_symbol_at(offset + 2, "<"));
+        let is_class = matches!(
+            self.kind_at(offset),
+            TokenKind::Keyword("class" | "interface" | "enum")
+        );
+        match self.kind_at(offset + 1) {
+            TokenKind::Identifier(name) if is_record || is_class => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    fn enter_class(&mut self) {
+        self.surroundings.push(Surroundings {
+            first_local_class: self.local_classes.len(),
+            ..Surroundings::default()
+        });
+    }
+
+    /// Checks that a name is not that of a class within a method that is visible here. In a class
+    /// there it could hide the other one, but unique names do not tell them apart.
+    fn check_not_local_class(&self, position: Position, name: &str) -> Result<()> {
+        let is_same = |(other, _): &(String, String)| other == name;
+        let first = self
+            .surroundings
+            .last()
+            .map_or(0, |class| class.first_local_class);
+        match self.local_classes.iter().rposition(is_same) {
+            Some(index) if index >= first => {
+                position.semantic(format!("class `{name}` is already defined"))
+            }
+            Some(_) => position.unsupported("hiding the name of a class within a method"),
+            None => Ok(()),
+        }
+    }
+
+    /// Parses the declaration of a class within a method.
+    fn local_class(&mut self, simple_name: String) -> Result<Statement> {
+        let position = self.position();
+        let modifiers = self.modifiers()?;
+        if modifiers.is_static {
+            return position.syntax("a class within a method cannot be `static`");
+        }
+        self.check_not_local_class(position, &simple_name)?;
+        let (name, method, is_static) = match self.surroundings.last_mut() {
+            Some(outer) => (outer.next_name(&simple_name), outer.method, outer.is_static),
+            None => return position.unsupported("classes here"),
+        };
+        // It is visible within itself.
+        self.local_classes.push((simple_name, name.clone()));
+        let mut class = self.nested(|parser| parser.class_after_modifiers(&modifiers))?;
+        class.name.clone_from(&name);
+        if matches!(class.form, ClassForm::Plain) && !class.is_interface {
+            class.form = ClassForm::Local { method, is_static };
+            class.is_inner = !is_static;
+            class.environment = format!("$environment.{name}");
+        }
+        if let Some(surroundings) = self.surroundings.last_mut() {
+            surroundings.classes.push(class);
+        }
+        let kind = StatementKind::Class(name);
+        Ok(Statement { position, kind })
+    }
+
     fn block_statement(&mut self) -> Result<Statement> {
+        if let Some(name) = self.local_class_name() {
+            return self.local_class(name);
+        }
         match self.declaration()? {
             Some(declaration) => {
                 self.expect(";")?;
@@ -1133,12 +1320,15 @@ impl Parser {
             let body = if is_arrow {
                 vec![self.arrow_body(is_expression)?]
             } else {
+                // Unlike variables, classes are not visible in the cases below.
+                let outer_classes = self.local_classes.len();
                 let mut body = Vec::new();
                 while !self.is_symbol("}")
                     && !matches!(self.peek(), TokenKind::Keyword("case" | "default"))
                 {
                     body.push(self.block_statement()?);
                 }
+                self.local_classes.truncate(outer_classes);
                 body
             };
             self.is_in_label = outer;
@@ -1181,7 +1371,7 @@ impl Parser {
         {
             offset += 2;
         }
-        let Some(mut offset) = self.after_type_arguments(offset) else {
+        let Some(mut offset) = self.after_inner_type(offset) else {
             return false;
         };
         while self.is_symbol_at(offset, "[") && self.is_symbol_at(offset + 1, "]") {
@@ -1194,9 +1384,6 @@ impl Parser {
     fn declaration(&mut self) -> Result<Option<Statement>> {
         if self.is_yield() {
             return Ok(None);
-        }
-        if self.is_record() {
-            return self.position().unsupported("local classes");
         }
         let position = self.position();
         let is_final = self.eat_keyword("final");
@@ -1624,7 +1811,8 @@ impl Parser {
             | ExpressionKind::MethodCall { .. }
             | ExpressionKind::SuperCall { .. }
             | ExpressionKind::New(..)
-            | ExpressionKind::NewAnonymous { .. } => Ok(expression),
+            | ExpressionKind::NewAnonymous { .. }
+            | ExpressionKind::QualifiedNew { .. } => Ok(expression),
             _ => expression.position.syntax("not a statement"),
         }
     }
@@ -1658,6 +1846,11 @@ impl Parser {
             }
             ExpressionKind::MethodCall {
                 receiver,
+                arguments,
+                ..
+            }
+            | ExpressionKind::QualifiedNew {
+                outer: receiver,
                 arguments,
                 ..
             } => height(&arguments.iter().chain([&**receiver]).collect::<Vec<_>>()),
@@ -1891,6 +2084,8 @@ impl Parser {
                 self.bump();
                 self.bump();
                 expression = self.build(position, ExpressionKind::OuterThis(path))?;
+            } else if self.is_symbol(".") && matches!(self.kind_at(1), TokenKind::Keyword("new")) {
+                expression = self.qualified_new(position, expression)?;
             } else if self.eat(".") {
                 let position = self.position();
                 let type_arguments = self.explicit_arguments()?;
@@ -2114,7 +2309,7 @@ impl Parser {
                 Ok(expression)
             }
             TokenKind::Identifier(_) => {
-                let mut names = self.qualified_name()?;
+                let mut names = self.names()?;
                 let kind = if self.eat("(") {
                     let name = names.pop().unwrap_or_default();
                     ExpressionKind::Call {

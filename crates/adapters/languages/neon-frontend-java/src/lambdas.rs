@@ -1,4 +1,4 @@
-//! Checks lambda expressions, method references and anonymous classes, and how they use the
+//! Checks lambda expressions, method references and classes within methods, and how they use the
 //! variables around them.
 
 use std::cell::RefCell;
@@ -14,13 +14,13 @@ use crate::ast::{
 };
 use crate::calls::Given;
 use crate::check::{MethodChecker, Name, Receiver, Result};
-use crate::classes::{Class, ClassIndex, Code, LambdaClass, Method};
+use crate::classes::{Class, ClassIndex, Classes, Code, LambdaClass, Method, OBJECT_CLASS};
 use crate::error::Position;
 use crate::generics::{Context, Side, member_type};
 use crate::types::{ClassType, JavaType, OBJECT, intern_types};
-use crate::values::{as_type, convert, expression, sequence};
+use crate::values::{as_type, constant, convert, expression, sequence};
 
-/// A variable of the code around a lambda expression or anonymous class.
+/// A variable of the code around a lambda expression or a class within a method.
 #[derive(Clone)]
 pub(crate) struct Outer {
     /// What it is there.
@@ -35,18 +35,16 @@ pub(crate) struct Outer {
     pub(crate) crosses_class: bool,
 }
 
-/// The connection to the code around a lambda expression or anonymous class.
+/// The connection to the code around a lambda expression or a class within a method.
 #[derive(Default)]
 pub(crate) struct Surrounding {
     pub(crate) outers: Vec<Outer>,
-    /// The objects of the classes around this one, as positions in `outers`.
-    objects: Vec<(ClassIndex, usize)>,
     /// The position of `this` in `outers`, if it is that of the code around.
     this: Option<usize>,
-    /// The variable that holds the object with the copies.
+    /// The variable that holds the object with the copies, for a lambda expression.
     closure: Option<LocalId>,
-    /// The position of the first field for copies.
-    first_field: u32,
+    /// For code of a class within a method, that class and the number of the type for the copies.
+    environment: Option<(ClassIndex, usize)>,
     /// What the fields hold, as positions in `outers`. The methods of a class share this.
     captured: Rc<RefCell<Vec<usize>>>,
     /// The variables for the fields that this code uses, by their positions.
@@ -131,6 +129,7 @@ fn is_statement(expression: &Expression) -> bool {
             | ExpressionKind::SuperCall { .. }
             | ExpressionKind::New(..)
             | ExpressionKind::NewAnonymous { .. }
+            | ExpressionKind::QualifiedNew { .. }
     )
 }
 
@@ -175,30 +174,17 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             };
             inner.scope.push((name, entry));
         }
-        let object = |source, ty| Outer {
-            source,
-            name: "this".to_owned(),
-            ty,
-            constant: None,
-            is_assigned: true,
-            is_changed: false,
-            crosses_class,
-        };
-        if self.this.is_some() {
-            let ty = self.classes.class_type(self.class);
-            surrounding.outers.push(object(Name::This, ty));
-            let index = surrounding.outers.len() - 1;
-            if crosses_class {
-                surrounding.objects.push((self.class, index));
-            } else {
-                surrounding.this = Some(index);
-            }
-        }
-        for &(class, index) in &self.surrounding.objects {
-            let ty = self.surrounding.outers[index].ty;
-            surrounding.outers.push(object(Name::Outer(index), ty));
-            let index = surrounding.outers.len() - 1;
-            surrounding.objects.push((class, index));
+        if self.this.is_some() && !crosses_class {
+            surrounding.outers.push(Outer {
+                source: Name::This,
+                name: "this".to_owned(),
+                ty: self.classes.class_type(self.class),
+                constant: None,
+                is_assigned: true,
+                is_changed: false,
+                crosses_class,
+            });
+            surrounding.this = Some(surrounding.outers.len() - 1);
         }
         if !crosses_class {
             inner.pending = self.pending;
@@ -226,7 +212,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         if outer.is_changed {
             return position.semantic(format!(
-                "variable `{}` changes, so it cannot be used in a lambda expression or anonymous class",
+                "variable `{}` changes, so it cannot be used in a lambda expression or a class within the method",
+                outer.name
+            ));
+        }
+        if self.surrounding.environment.is_some()
+            && self.object.is_none()
+            && outer.constant.is_none()
+        {
+            return position.semantic(format!(
+                "static code cannot use the variable `{}`",
                 outer.name
             ));
         }
@@ -249,19 +244,32 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Creates the statements that load the copies which this code uses, for its start.
-    pub(crate) fn load_captured(&self) -> Vec<hir::Statement> {
-        let Some(closure) = self.surrounding.closure.or(self.this) else {
-            return Vec::new();
+    pub(crate) fn load_captured(&mut self) -> Vec<hir::Statement> {
+        let mut statements = Vec::new();
+        let loaded = std::mem::take(&mut self.surrounding.loaded);
+        if loaded.is_empty() {
+            return statements;
+        }
+        let object = match (self.surrounding.closure, self.surrounding.environment) {
+            (Some(closure), _) => Some(self.local(closure).1),
+            (None, Some((class, number))) => {
+                let ty = self.classes.lambda_type(number);
+                let environment = self.own_environment(class);
+                environment.map(|value| self.hold(ty, as_type(value, ty), &mut statements))
+            }
+            _ => None,
         };
-        let object = self.local(closure).1;
-        let load = |&(field, local): &(usize, LocalId)| {
+        let Some(object) = object else {
+            return statements;
+        };
+        for (field, local) in loaded {
             let ty = self.locals[local.0].ty;
-            let field = u32::try_from(field).unwrap_or(u32::MAX);
-            let field = FieldIndex::from_raw(self.surrounding.first_field.saturating_add(field));
+            let field = FieldIndex::from_raw(u32::try_from(field).unwrap_or(u32::MAX));
             let kind = hir::ExpressionKind::GetField(Box::new(object.clone()), field);
-            hir::Statement::Declare(local, Some(expression(ty.nir(), kind)))
-        };
-        self.surrounding.loaded.iter().map(load).collect()
+            let value = expression(ty.nir(), kind);
+            statements.push(hir::Statement::Declare(local, Some(value)));
+        }
+        statements
     }
 
     /// Returns the values to copy into a new object of an inner function or class.
@@ -294,13 +302,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     fn closure_object(
         &mut self,
         ty: JavaType,
-        first_field: u32,
         values: Vec<(JavaType, hir::Expression)>,
         statements: &mut Vec<hir::Statement>,
     ) -> hir::Expression {
         let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
         let object = self.hold(ty, object, statements);
-        for (index, (ty, value)) in (first_field..).zip(values) {
+        for (index, (ty, value)) in (0..).zip(values) {
             let field = FieldIndex::from_raw(index);
             let kind =
                 hir::ExpressionKind::SetField(Box::new(object.clone()), field, Box::new(value));
@@ -309,39 +316,206 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         object
     }
 
-    /// Returns the object of a class around this one, if there is one and it is not `this`.
-    pub(crate) fn outer_object(
-        &mut self,
+    /// Goes from an object of a class to the one of the class around it, if it has one.
+    fn step_out(
+        &self,
         class: ClassIndex,
+        object: hir::Expression,
+    ) -> Option<(ClassIndex, hir::Expression)> {
+        let info = &self.classes.list[class.0];
+        let (field, outer) = (info.outer_field?, info.outer?);
+        let object = as_type(object, self.classes.raw_type(class));
+        let kind = hir::ExpressionKind::GetField(Box::new(object), field);
+        Some((outer, expression(self.classes.raw_type(outer).nir(), kind)))
+    }
+
+    /// Goes outwards from an object until there is one of a class or its subclasses.
+    fn find_outwards(
+        &self,
+        mut class: ClassIndex,
+        mut object: hir::Expression,
+        wanted: ClassIndex,
+    ) -> Option<(ClassIndex, hir::Expression)> {
+        while !self.classes.is_subclass(class, wanted) {
+            (class, object) = self.step_out(class, object)?;
+        }
+        Some((class, object))
+    }
+
+    /// Returns the object of a class around this one, if there is one and it is not `this`.
+    pub(crate) fn outer_object(&self, class: ClassIndex) -> Option<(JavaType, hir::Expression)> {
+        let object = self.local(self.object?).1;
+        let (outer, object) = self.step_out(self.class, object)?;
+        let (found, object) = self.find_outwards(outer, object, class)?;
+        Some((self.classes.class_type(found), object))
+    }
+
+    /// Returns the copies of variables that an object around this code has, for a class within a
+    /// method.
+    fn own_environment(&self, class: ClassIndex) -> Option<hir::Expression> {
+        let object = self.local(self.object?).1;
+        let (_, object) = self.find_outwards(self.class, object, class)?;
+        let field = self.classes.list[class.0].environment_field?;
+        let object = as_type(object, self.classes.raw_type(class));
+        let kind = hir::ExpressionKind::GetField(Box::new(object), field);
+        Some(expression(OBJECT.nir(), kind))
+    }
+
+    /// Whether a class between this code and the method around it has a field of a name, which
+    /// hides the variables there.
+    pub(crate) fn has_own_field(&self, name: &str) -> bool {
+        let last = self.surrounding.environment.map(|(class, _)| class);
+        let mut current = Some(self.class);
+        while let Some(class) = current {
+            if self.classes.find_field(class, name).is_some() {
+                return true;
+            }
+            if last.is_none_or(|last| last == class) {
+                return false;
+            }
+            current = self.classes.list[class.0].outer;
+        }
+        false
+    }
+
+    /// Fills the hidden fields of a new object: the one around it for inner classes, and the
+    /// variables that classes within methods use. Both can be given.
+    pub(crate) fn link(
+        &mut self,
         position: Position,
-    ) -> Result<Option<(JavaType, hir::Expression)>> {
-        let mut objects = self.surrounding.objects.iter();
-        let found = objects.find(|(other, _)| self.classes.is_subclass(*other, class));
-        let Some(&(_, index)) = found else {
-            return Ok(None);
+        class: ClassIndex,
+        object: &hir::Expression,
+        (mut given_outer, mut given_environment): (
+            Option<hir::Expression>,
+            Option<hir::Expression>,
+        ),
+        statements: &mut Vec<hir::Statement>,
+    ) -> Result<()> {
+        let classes = self.classes;
+        let created = class;
+        let mut current = Some(class);
+        // Superclasses can be inner classes as well, perhaps of other classes.
+        let mut last: Option<(ClassIndex, hir::Expression)> = None;
+        while let Some(class) = current {
+            let info = &classes.list[class.0];
+            let mut set = |field, ty: JavaType, value| {
+                let object = as_type(object.clone(), classes.raw_type(class));
+                let value = Box::new(as_type(value, ty));
+                let kind = hir::ExpressionKind::SetField(Box::new(object), field, value);
+                statements.push(hir::Statement::Expression(expression(ty.nir(), kind)));
+            };
+            if let (Some(field), Some(outer)) = (info.outer_field, info.outer) {
+                let given = given_outer.take();
+                let found = if class != created {
+                    // The class around a superclass is found from the subclass, not from here.
+                    let last = last.take();
+                    last.and_then(|(class, object)| self.find_outwards(class, object, outer))
+                        .map(|(_, value)| value)
+                } else if let Some(this) =
+                    self.this.filter(|_| classes.is_subclass(self.class, outer))
+                {
+                    Some(self.local(this).1)
+                } else if info.source.is_in_method() && outer == self.class {
+                    // Before the superclass is initialized, the class cannot use this object
+                    // itself, but those around it.
+                    self.object.map(|object| self.local(object).1)
+                } else {
+                    self.outer_object(outer).map(|(_, value)| value)
+                };
+                let Some(value) = given.or(found) else {
+                    return position.semantic(format!(
+                        "`{}` needs an object of `{}`, but there is none here",
+                        info.name, classes.list[outer.0].name
+                    ));
+                };
+                set(field, classes.raw_type(outer), value.clone());
+                last = Some((outer, value));
+            }
+            if let Some(field) = info.environment_field {
+                let value = match given_environment.take() {
+                    Some(value) => value,
+                    None => self.environment_of(class, position)?,
+                };
+                set(field, OBJECT, value);
+            }
+            current = info.superclass;
+        }
+        Ok(())
+    }
+
+    /// Returns the variables that a class within a method uses, for creating another object of it.
+    fn environment_of(&mut self, class: ClassIndex, position: Position) -> Result<hir::Expression> {
+        if let Some(environment) = self.own_environment(class) {
+            return Ok(environment);
+        }
+        match self.visible(&self.classes.list[class.0].source.environment) {
+            Some(Name::Local(local)) => Ok(self.local(local).1),
+            Some(Name::Outer(outer)) => {
+                let local = self.capture(outer, position)?;
+                Ok(self.local(local).1)
+            }
+            _ => position.unsupported("using a class within a method here"),
+        }
+    }
+
+    /// Checks `outer.new Inner(...)`.
+    pub(crate) fn qualified_new(
+        &mut self,
+        position: Position,
+        outer: &'a Expression,
+        name: &ast::TypeName,
+        arguments: &'a [Expression],
+    ) -> Result<(JavaType, hir::Expression)> {
+        let (ty, value) = self.expression(outer)?;
+        let classes = self.classes;
+        let mut statements = Vec::new();
+        let (JavaType::Class(outer_type), ast::BaseType::Class(path)) = (ty, &name.base) else {
+            return position.semantic(format!("{ty} has no inner classes"));
         };
-        let local = self.capture(index, position)?;
-        Ok(Some(self.local(local)))
+        let found = classes.find_member(ClassIndex(outer_type.index as usize), &path[0]);
+        let Some(class) = found.filter(|class| classes.list[class.0].outer_field.is_some()) else {
+            return position.semantic(format!("{ty} has no inner class `{}`", path.join(".")));
+        };
+        let info = &classes.list[class.0];
+        let own_count = info.source.type_parameters.len();
+        let mut type_arguments = Vec::new();
+        for argument in name.arguments.iter().flatten() {
+            let ast::TypeArgument::Type(name) = argument else {
+                return position.semantic("a wildcard cannot be used here");
+            };
+            type_arguments.push(self.resolve(name)?);
+        }
+        let number = info.outer.and_then(|outer| u32::try_from(outer.0).ok());
+        if let Some(found) = number.and_then(|number| ty.as_super(number)) {
+            type_arguments.extend(found.arguments);
+        }
+        let is_diamond = name.arguments.as_ref().is_some_and(Vec::is_empty) && own_count > 0;
+        let mut inner_type = classes.raw_type(class);
+        if let JavaType::Class(inner) = &mut inner_type
+            && type_arguments.len() == info.parameters.len()
+        {
+            inner.arguments = intern_types(&type_arguments);
+        }
+        let value = self.hold(ty, value, &mut statements);
+        statements.push(self.check_null(&value)?);
+        let given = Given::Sources(arguments);
+        let inferred_for = is_diamond.then_some(Context::Unknown);
+        let (ty, value) = self.create(position, inner_type, given, inferred_for, Some(value))?;
+        Ok((ty, sequence(statements, value)))
     }
 
     /// Returns the object that has a field which is used by its name alone, if that is not the
     /// one of this code.
-    pub(crate) fn object_with_field(
-        &mut self,
-        name: &str,
-        position: Position,
-    ) -> Result<Option<(JavaType, hir::Expression)>> {
+    pub(crate) fn object_with_field(&self, name: &str) -> Option<(JavaType, hir::Expression)> {
         if self.visible(name).is_some() {
-            return Ok(None);
+            return None;
         }
-        let Some((class, field)) = self.find_visible_field(name) else {
-            return Ok(None);
-        };
+        let (class, field) = self.find_visible_field(name)?;
         let is_own = self.this.is_some() && self.classes.is_subclass(self.class, class);
         if is_own || self.classes.list[class.0].fields[field].member.is_none() {
-            return Ok(None);
+            return None;
         }
-        self.outer_object(class, position)
+        self.outer_object(class)
     }
 
     /// Checks `Outer.this`.
@@ -357,12 +531,18 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if class == self.class {
             return Ok((self.classes.class_type(class), self.this(position)?));
         }
-        let mut objects = self.surrounding.objects.iter();
-        let Some(&(_, index)) = objects.find(|(other, _)| *other == class) else {
-            return position.semantic(format!("there is no object of `{}` here", path.join(".")));
-        };
-        let local = self.capture(index, position)?;
-        Ok(self.local(local))
+        let mut current = self.class;
+        let mut object = self.object.map(|object| self.local(object).1);
+        while let Some(value) = object.take() {
+            if current == class {
+                return Ok((self.classes.class_type(class), value));
+            }
+            if let Some((outer, value)) = self.step_out(current, value) {
+                current = outer;
+                object = Some(value);
+            }
+        }
+        position.semantic(format!("there is no object of `{}` here", path.join(".")))
     }
 
     // Functional interfaces
@@ -529,6 +709,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let parameter_count = inner.hir_locals.len();
         if let Some(this) = inner.surrounding.this {
             inner.this = Some(inner.capture(this, position)?);
+            inner.object = inner.this;
         }
         inner.returned = method.result.map(JavaType::erased);
         let arguments = arguments.into_iter().zip(&method.parameters);
@@ -601,7 +782,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 },
             },
         );
-        let object = self.closure_object(ty, 0, values, &mut statements);
+        let object = self.closure_object(ty, values, &mut statements);
         let object = as_type(object, self.classes.raw_type(function.interface));
         let mut object = sequence(statements, object);
         object.location = self.location(position);
@@ -893,7 +1074,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let is_raw = matches!(ty, JavaType::Class(class) if class.arguments.is_empty()
                 && !self.classes.list[class.index as usize].parameters.is_empty());
             let given = Given::Values(types, values);
-            let (ty, value) = self.create(position, ty, given, is_raw.then_some(expected))?;
+            let (ty, value) = self.create(position, ty, given, is_raw.then_some(expected), None)?;
             return Ok((Some(ty), value));
         };
 
@@ -951,8 +1132,97 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     // Anonymous classes
 
-    /// Checks the creation of an object with a class body, whose methods are checked here since
-    /// they can use the variables around it.
+    /// Checks the methods of a class within a method, which can use the variables around it.
+    /// Returns an object with copies of those that it uses, or null.
+    fn declare_class(&mut self, position: Position, class: ClassIndex) -> Result<hir::Expression> {
+        let classes = self.classes;
+        let info = &classes.list[class.0];
+        let outers = self.inner(class).surrounding.outers;
+        // The initial values of fields are checked for each constructor.
+        let known = info.captured.borrow().clone();
+        let (captured, number) = if let Some(known) = known {
+            known
+        } else {
+            let number = classes.new_lambda(self.class, OBJECT_CLASS);
+            let captured = Rc::new(RefCell::new(Vec::new()));
+            for class in classes.with_inner_classes(class) {
+                let info = &classes.list[class.0];
+                let prepare = |checker: &Self| {
+                    let mut inner = checker.inner(class);
+                    inner.surrounding.environment = Some((class_in_method(classes, class), number));
+                    inner.surrounding.captured = Rc::clone(&captured);
+                    inner
+                };
+                let methods = info.source.methods.iter();
+                for method in methods.filter(|method| method.body.is_some()) {
+                    if let Some(index) = classes.method_function(class, method) {
+                        let mut inner = prepare(self);
+                        inner.method_name = &method.name;
+                        classes.keep(index, inner.method(method)?);
+                    }
+                }
+                let has_constructors = if info.source.is_anonymous() {
+                    classes.initializes_fields(class)
+                } else {
+                    classes.needs_constructor(class)
+                };
+                let count = info.constructors.len();
+                for position in (0..count).filter(|_| has_constructors) {
+                    let index = classes.constructor_function(class, position);
+                    let source = info.source.constructors.get(position);
+                    let mut inner = prepare(self);
+                    inner.method_name = "new";
+                    classes.keep(index, inner.constructor(source)?);
+                }
+            }
+            let captured = captured.borrow().clone();
+            let types = captured.iter().map(|&index: &usize| outers[index].ty);
+            classes.finish_lambda(
+                number,
+                LambdaClass {
+                    class: self.class,
+                    interface: OBJECT_CLASS,
+                    method: (OBJECT_CLASS, 0),
+                    fields: types.collect(),
+                    function: None,
+                    trace_name: String::new(),
+                },
+            );
+            *info.captured.borrow_mut() = Some((captured.clone(), number));
+            (captured, number)
+        };
+        if captured.is_empty() {
+            return Ok(constant(OBJECT.zero()));
+        }
+        let values = self.captured_values(&outers, &captured, position)?;
+        let mut statements = Vec::new();
+        let object = self.closure_object(classes.lambda_type(number), values, &mut statements);
+        Ok(sequence(statements, as_type(object, OBJECT)))
+    }
+
+    /// Checks the declaration of a class within a method.
+    pub(crate) fn local_class(
+        &mut self,
+        position: Position,
+        name: &str,
+    ) -> Result<Vec<hir::Statement>> {
+        let classes = self.classes;
+        let Some(class) = classes.find_nested(self.class, name) else {
+            return position.unsupported("classes here");
+        };
+        let source = classes.list[class.0].source;
+        // Others cannot use variables, so they are like classes outside of the method.
+        if !source.is_in_method() {
+            return Ok(Vec::new());
+        }
+        let environment = self.declare_class(position, class)?;
+        let local = self.new_local("environment", OBJECT, true);
+        self.assign(local);
+        self.scope.push((&source.environment, Name::Local(local)));
+        Ok(vec![hir::Statement::Declare(local, Some(environment))])
+    }
+
+    /// Checks the creation of an object with a class body.
     pub(crate) fn anonymous(
         &mut self,
         position: Position,
@@ -972,47 +1242,20 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if superclass_is_interface(info) && !arguments.is_empty() {
             return position.semantic("the constructor of an interface takes no arguments");
         }
-        let first_field = info.member_count;
-        let outers = self.inner(class).surrounding.outers;
-        // The initial values of fields are checked for each constructor.
-        let known = info.captured.borrow().clone();
-        let captured = match known {
-            Some((captured, _)) => captured,
-            None => {
-                let captured = Rc::new(RefCell::new(Vec::new()));
-                let prepare = |checker: &Self| {
-                    let mut inner = checker.inner(class);
-                    inner.surrounding.first_field = first_field;
-                    inner.surrounding.captured = Rc::clone(&captured);
-                    inner
-                };
-                for method in &info.source.methods {
-                    if let Some(index) = classes.method_function(class, method) {
-                        let mut inner = prepare(self);
-                        inner.method_name = &method.name;
-                        classes.keep(index, inner.method(method)?);
-                    }
-                }
-                if classes.initializes_fields(class) {
-                    let index = classes.constructor_function(class);
-                    classes.keep(index, prepare(self).constructor(None)?);
-                }
-                let captured = captured.borrow().clone();
-                let types = captured.iter().map(|&index: &usize| outers[index].ty);
-                *info.captured.borrow_mut() = Some((captured.clone(), types.collect()));
-                captured
-            }
-        };
+        let mut statements = Vec::new();
+        let environment = self.declare_class(position, class)?;
+        let environment = self.hold(OBJECT, environment, &mut statements);
 
         let superclass = info.supertypes[0];
-        let mut statements = Vec::new();
         if let Some(superclass) = info.superclass {
             statements.extend(self.initialization(superclass));
         }
         classes.note_created(class);
         let ty = classes.raw_type(class);
-        let values = self.captured_values(&outers, &captured, position)?;
-        let object = self.closure_object(ty, first_field, values, &mut statements);
+        let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
+        let object = self.hold(ty, object, &mut statements);
+        let given = (None, Some(environment));
+        self.link(position, class, &object, given, &mut statements)?;
         let base = as_type(object.clone(), superclass);
         let given = Given::Sources(arguments);
         let (_, call) = self.construct(position, superclass, base, given, None)?;
@@ -1024,4 +1267,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         Ok((ty, sequence(statements, object)))
     }
+}
+
+/// The class within a method that a class is, or is an inner class of.
+fn class_in_method(classes: &Classes<'_>, mut class: ClassIndex) -> ClassIndex {
+    while !classes.list[class.0].source.is_in_method() {
+        match classes.list[class.0].outer {
+            Some(outer) => class = outer,
+            None => break,
+        }
+    }
+    class
 }

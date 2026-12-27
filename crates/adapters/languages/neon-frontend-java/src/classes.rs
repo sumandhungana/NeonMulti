@@ -9,6 +9,7 @@ use neon_hir::{self as hir, FunctionIndex, GlobalIndex};
 use neon_nir::{Constant, FieldIndex, HeapType, HeapTypeKind};
 
 use crate::ast;
+use crate::check::without_number;
 use crate::check::{MethodChecker, check_bounds};
 use crate::error::{JavaError, Position};
 use crate::generics::{self, Side};
@@ -103,9 +104,13 @@ pub(crate) struct Class<'a> {
     pub(crate) parameters: Vec<JavaType>,
     /// Those of each method.
     method_variables: Vec<Vec<JavaType>>,
-    /// The variables around an anonymous class that it uses, once they are known: their
-    /// positions among those that are visible, and their types.
-    pub(crate) captured: RefCell<Option<(Vec<usize>, Vec<JavaType>)>>,
+    /// The variables around a class within a method that it uses, once they are known: their
+    /// positions among those that are visible, and the number of the type for their copies.
+    pub(crate) captured: RefCell<Option<(Vec<usize>, usize)>>,
+    /// The field for the object of the class around it, if it is an inner class.
+    pub(crate) outer_field: Option<FieldIndex>,
+    /// The field for the copies of variables, if it is a class within a method.
+    pub(crate) environment_field: Option<FieldIndex>,
     /// The types of the superclass, first, and the interfaces.
     pub(crate) supertypes: Vec<JavaType>,
     /// All superclasses and interfaces, direct or not.
@@ -216,6 +221,16 @@ impl<'a> Classes<'a> {
         for index in 0..classes.list.len() {
             let parameters = &classes.list[index].source.type_parameters;
             let variables = classes.declare_variables(parameters, ClassIndex(index), &[])?;
+            // Inner classes share the variables of the class around them.
+            let class = &classes.list[index];
+            let outer = class.outer.filter(|_| {
+                class.source.is_inner && matches!(class.source.form, ast::ClassForm::Plain)
+            });
+            let outer = outer.map(|outer| classes.list[outer.0].parameters.clone());
+            let variables = variables
+                .into_iter()
+                .chain(outer.into_iter().flatten())
+                .collect();
             classes.list[index].parameters = variables;
         }
         for index in 0..classes.list.len() {
@@ -232,6 +247,11 @@ impl<'a> Classes<'a> {
             let (parameters, variables) = (&class.source.type_parameters, &class.parameters);
             classes.resolve_bounds(parameters, variables, ClassIndex(index), variables)?;
         }
+        // Names of supertypes can be those of classes that others inherit, so all must be known
+        // before the names have their final meaning. Errors are reported then.
+        for index in 0..classes.list.len() {
+            let _ = classes.add_supertypes(ClassIndex(index));
+        }
         for index in 0..classes.list.len() {
             classes.add_supertypes(ClassIndex(index))?;
         }
@@ -240,6 +260,9 @@ impl<'a> Classes<'a> {
             classes.collect_ancestors(ClassIndex(index), &mut ancestors)?;
             ancestors.sort_unstable();
             classes.list[index].ancestors = ancestors;
+        }
+        for index in (0..classes.list.len()).map(ClassIndex) {
+            classes.check_surrounding_classes(index)?;
         }
         for class in &classes.list {
             generics::add_class(&class.parameters, &class.supertypes);
@@ -273,6 +296,45 @@ impl<'a> Classes<'a> {
         Ok(classes)
     }
 
+    /// Checks that a class does not extend one within itself, and that there is an object around
+    /// it if its superclass needs one.
+    fn check_surrounding_classes(&self, class: ClassIndex) -> Result<(), JavaError> {
+        let info = &self.list[class.0];
+        let position = info.source.position;
+        for &supertype in info.superclass.iter().chain(&info.interfaces) {
+            let mut around = self.list[supertype.0].outer;
+            while let Some(outer) = around {
+                if outer == class {
+                    return position.semantic(format!(
+                        "class `{}` extends a class within itself",
+                        info.source.simple_name
+                    ));
+                }
+                around = self.list[outer.0].outer;
+            }
+        }
+        let superclass = info.superclass.map(|class| &self.list[class.0]);
+        let Some(needed) = superclass
+            .filter(|superclass| superclass.source.is_inner)
+            .and_then(|superclass| superclass.outer)
+        else {
+            return Ok(());
+        };
+        let mut current = info;
+        while current.source.is_inner
+            && let Some(outer) = current.outer
+        {
+            if self.is_subclass(outer, needed) {
+                return Ok(());
+            }
+            current = &self.list[outer.0];
+        }
+        position.semantic(format!(
+            "the superclass of `{}` needs an object of `{}`, but there is none here",
+            info.name, self.list[needed.0].name
+        ))
+    }
+
     /// Adds a class and those nested in it, without their members.
     fn add(
         &mut self,
@@ -284,10 +346,10 @@ impl<'a> Classes<'a> {
         let mut surrounding = outer;
         while let Some(index) = surrounding {
             let class = &self.list[index.0];
-            if class.source.name == source.name {
+            if class.source.simple_name == source.simple_name && !source.simple_name.is_empty() {
                 return source.position.semantic(format!(
                     "class `{}` has the name of a class around it",
-                    source.name
+                    source.simple_name
                 ));
             }
             surrounding = class.outer;
@@ -309,6 +371,8 @@ impl<'a> Classes<'a> {
             parameters: Vec::new(),
             method_variables: Vec::new(),
             captured: RefCell::new(None),
+            outer_field: None,
+            environment_field: None,
             supertypes: Vec::new(),
             ancestors: Vec::new(),
             member_count: 0,
@@ -404,8 +468,11 @@ impl<'a> Classes<'a> {
         if !is_static {
             visible.extend(&info.parameters);
         }
-        if let (ast::ClassForm::Anonymous { method, is_static }, Some(outer)) =
-            (&info.source.form, info.outer)
+        if let (
+            ast::ClassForm::Anonymous { method, is_static }
+            | ast::ClassForm::Local { method, is_static },
+            Some(outer),
+        ) = (&info.source.form, info.outer)
         {
             let variables = method.and_then(|index| self.list[outer.0].method_variables.get(index));
             let own = variables.map_or(&[][..], |variables| variables);
@@ -436,7 +503,9 @@ impl<'a> Classes<'a> {
             },
         };
         let mut superclass = match source.form {
-            ast::ClassForm::Plain => (index.0 != 0).then_some(OBJECT_CLASS),
+            ast::ClassForm::Plain | ast::ClassForm::Local { .. } => {
+                (index.0 != 0).then_some(OBJECT_CLASS)
+            }
             ast::ClassForm::Enum => self.in_library("Enum"),
             ast::ClassForm::Record(_) => self.in_library("Record"),
             ast::ClassForm::ConstantBody => self.list[index.0].outer,
@@ -519,7 +588,7 @@ impl<'a> Classes<'a> {
                     let source = self.list[index.0].source;
                     return source
                         .position
-                        .semantic(format!("class `{}` extends itself", source.name));
+                        .semantic(format!("class `{}` extends itself", source.simple_name));
                 }
                 let number = u32::try_from(supertype.0).unwrap_or(u32::MAX);
                 if !ancestors.contains(&number) {
@@ -543,6 +612,13 @@ impl<'a> Classes<'a> {
         let mut fields: Vec<Field<'a>> = Vec::new();
         let superclass = self.list[index.0].superclass;
         let mut members = superclass.map_or(0, |class| self.list[class.0].member_count);
+        let mut hidden_field = |is_needed: bool| {
+            let field = is_needed.then(|| FieldIndex::from_raw(members));
+            members += u32::from(is_needed);
+            field
+        };
+        let outer_field = hidden_field(source.is_inner);
+        let environment_field = hidden_field(source.is_in_method());
         for field in &source.fields {
             if fields.iter().any(|other| other.source.name == field.name) {
                 return field
@@ -657,6 +733,8 @@ impl<'a> Classes<'a> {
         }
         let class = &mut self.list[index.0];
         class.member_count = members;
+        class.outer_field = outer_field;
+        class.environment_field = environment_field;
         class.fields = fields;
         class.methods = methods;
         class.constructors = constructors;
@@ -800,6 +878,76 @@ impl<'a> Classes<'a> {
         variables: &[JavaType],
     ) -> Result<JavaType, JavaError> {
         let ty = self.raw_type(class);
+        let count = self.list[class.0].source.type_parameters.len();
+        // An inner class also needs the type arguments of the class around it.
+        let outer_arguments =
+            if let (Some(outer_name), Some(outer)) = (&name.outer, self.list[class.0].outer) {
+                let own = Some(Vec::new());
+                match self.with_own_arguments(outer_name, outer, from, variables, own)? {
+                    JavaType::Class(outer) if self.list[class.0].source.is_inner => {
+                        Some(outer.arguments.to_vec())
+                    }
+                    _ => {
+                        return name
+                            .position
+                            .semantic("this class does not depend on type arguments of another");
+                    }
+                }
+            } else if self.list[class.0].parameters.len() > count {
+                self.outer_arguments(class, from, variables)
+            } else {
+                Some(Vec::new())
+            };
+        let (None, JavaType::Class(raw)) = (&name.arguments, ty) else {
+            return self.with_own_arguments(name, class, from, variables, outer_arguments);
+        };
+        Ok(match outer_arguments {
+            Some(arguments) if count == 0 => JavaType::Class(ClassType {
+                arguments: types::intern_types(&arguments),
+                ..raw
+            }),
+            _ => ty,
+        })
+    }
+
+    /// The type arguments that the class around an inner class has for code in class `from`.
+    fn outer_arguments(
+        &self,
+        class: ClassIndex,
+        from: ClassIndex,
+        variables: &[JavaType],
+    ) -> Option<Vec<JavaType>> {
+        let outer = self.list[class.0].outer?;
+        let mut surrounding = Some(from);
+        while let Some(current) = surrounding {
+            if current == outer {
+                let parameters = &self.list[outer.0].parameters;
+                let is_visible = |ty| variables.contains(ty);
+                return parameters
+                    .iter()
+                    .all(is_visible)
+                    .then(|| parameters.clone());
+            }
+            let number = u32::try_from(outer.0).ok()?;
+            if self.is_subclass(current, outer)
+                && let Some(found) = self.class_type(current).as_super(number)
+            {
+                return (!found.arguments.is_empty()).then(|| found.arguments.to_vec());
+            }
+            surrounding = self.list[current.0].outer;
+        }
+        None
+    }
+
+    fn with_own_arguments(
+        &self,
+        name: &ast::TypeName,
+        class: ClassIndex,
+        from: ClassIndex,
+        variables: &[JavaType],
+        outer_arguments: Option<Vec<JavaType>>,
+    ) -> Result<JavaType, JavaError> {
+        let ty = self.raw_type(class);
         let (Some(names), JavaType::Class(raw)) = (&name.arguments, ty) else {
             return Ok(ty);
         };
@@ -833,6 +981,10 @@ impl<'a> Classes<'a> {
                 None => ty,
             });
         }
+        let Some(outer_arguments) = outer_arguments else {
+            return Ok(ty);
+        };
+        arguments.extend(outer_arguments);
         Ok(JavaType::Class(ClassType {
             arguments: types::intern_types(&arguments),
             ..raw
@@ -870,7 +1022,8 @@ impl<'a> Classes<'a> {
                 name: format!("captured{index}"),
                 ty: ty.nir(),
             });
-            let supertypes = vec![OBJECT, self.raw_type(lambda.interface)];
+            let mut supertypes = vec![OBJECT, self.raw_type(lambda.interface)];
+            supertypes.dedup();
             Some((ty, HeapTypeKind::Object(fields.collect()), supertypes))
         });
         types::heap_types(
@@ -950,9 +1103,9 @@ impl<'a> Classes<'a> {
         }
     }
 
-    /// The function that initializes the fields of an anonymous class.
-    pub(crate) fn constructor_function(&self, class: ClassIndex) -> FunctionIndex {
-        match self.callee(class, &self.list[class.0].constructors[0]) {
+    /// The function for one of the constructors of a class.
+    pub(crate) fn constructor_function(&self, class: ClassIndex, index: usize) -> FunctionIndex {
+        match self.callee(class, &self.list[class.0].constructors[index]) {
             Callee::Function(function) => function,
             _ => self.request(class, Code::Constructor(None)),
         }
@@ -1018,6 +1171,19 @@ impl<'a> Classes<'a> {
         }
         let mut members = Vec::new();
         for class in chain.into_iter().rev() {
+            let info = &self.list[class.0];
+            if let (Some(field), Some(outer)) = (info.outer_field, info.outer) {
+                members.push(neon_nir::Field {
+                    name: format!("outer.{}", field.as_u32()),
+                    ty: self.raw_type(outer).nir(),
+                });
+            }
+            if let Some(field) = info.environment_field {
+                members.push(neon_nir::Field {
+                    name: format!("environment.{}", field.as_u32()),
+                    ty: OBJECT.nir(),
+                });
+            }
             for field in &self.list[class.0].fields {
                 let Some(position) = field.member else {
                     continue;
@@ -1033,12 +1199,6 @@ impl<'a> Classes<'a> {
                     },
                     ty: field.ty.nir(),
                 });
-            }
-            if let Some((_, types)) = &*self.list[class.0].captured.borrow() {
-                members.extend(types.iter().enumerate().map(|(index, ty)| neon_nir::Field {
-                    name: format!("captured.{index}"),
-                    ty: ty.nir(),
-                }));
             }
         }
         members
@@ -1425,7 +1585,8 @@ impl<'a> Classes<'a> {
     pub(crate) fn initializes_fields(&self, class: ClassIndex) -> bool {
         let is_initialized =
             |field: &Field<'_>| field.member.is_some() && field.source.value.is_some();
-        self.list[class.0].fields.iter().any(is_initialized)
+        let info = &self.list[class.0];
+        !info.source.instance_blocks.is_empty() || info.fields.iter().any(is_initialized)
     }
 
     /// The class of a type, if it is an enum.
@@ -1437,15 +1598,39 @@ impl<'a> Classes<'a> {
         self.list[class.0].source.is_enum().then_some(class)
     }
 
+    /// Whether a class is declared within a method, or is an inner class of such a one, so that it
+    /// can use the variables there.
+    pub(crate) fn is_in_method(&self, class: ClassIndex) -> bool {
+        let info = &self.list[class.0];
+        info.source.is_in_method()
+            || info.source.is_inner && info.outer.is_some_and(|outer| self.is_in_method(outer))
+    }
+
+    /// Lists a class within a method and the inner classes in it that can use the variables there
+    /// as well.
+    pub(crate) fn with_inner_classes(&self, class: ClassIndex) -> Vec<ClassIndex> {
+        let mut classes = vec![class];
+        let mut next = 0;
+        while let Some(&outer) = classes.get(next) {
+            let is_inner = |class: &Class<'_>| {
+                class.outer == Some(outer) && class.source.is_inner && !class.source.is_in_method()
+            };
+            let inner = (0..self.list.len()).filter(|&index| is_inner(&self.list[index]));
+            classes.extend(inner.map(ClassIndex));
+            next += 1;
+        }
+        classes
+    }
+
     /// Requests all methods and constructors of the program, so that all of them are
     /// checked. Constructors that nobody wrote have nothing to check on their own.
     fn request_program(&self) {
         for (index, class) in self.list.iter().enumerate() {
-            // Anonymous classes are compiled along with the code around them.
-            if class.is_library || class.source.is_anonymous() {
+            let index = ClassIndex(index);
+            // Classes within methods are compiled along with the code around them.
+            if class.is_library || self.is_in_method(index) {
                 continue;
             }
-            let index = ClassIndex(index);
             let has_constructor = if class.source.is_constant_body() {
                 self.initializes_fields(index)
             } else {
@@ -1592,10 +1777,17 @@ impl<'a> Classes<'a> {
         let mut surrounding = Some(from);
         while let Some(index) = surrounding {
             let class = &self.list[index.0];
-            if class.source.name == name {
+            if class.source.simple_name == name {
                 return Some(index);
             }
-            if let Some(nested) = self.find_nested(index, name) {
+            if let Some(nested) = self.find_member(index, name) {
+                return Some(nested);
+            }
+            // A class within a method is hidden by those of the classes between.
+            let simple_name = without_number(name);
+            if simple_name != name
+                && let Some(nested) = self.find_member(index, simple_name)
+            {
                 return Some(nested);
             }
             surrounding = class.outer;
@@ -1613,6 +1805,26 @@ impl<'a> Classes<'a> {
         self.list.iter().position(is_match).map(ClassIndex)
     }
 
+    /// Finds a class within another one or its supertypes, which can be cyclic while they are not
+    /// checked yet.
+    pub(crate) fn find_member(&self, class: ClassIndex, name: &str) -> Option<ClassIndex> {
+        let mut classes = vec![class];
+        let mut next = 0;
+        while let Some(&class) = classes.get(next) {
+            if let Some(nested) = self.find_nested(class, name) {
+                return Some(nested);
+            }
+            let info = &self.list[class.0];
+            for &supertype in info.superclass.iter().chain(&info.interfaces) {
+                if supertype != OBJECT_CLASS && !classes.contains(&supertype) {
+                    classes.push(supertype);
+                }
+            }
+            next += 1;
+        }
+        None
+    }
+
     /// Finds the class that names separated by dots begin with, and how many of the
     /// names belong to it. Fields take precedence over nested classes.
     pub(crate) fn find_path(
@@ -1628,7 +1840,7 @@ impl<'a> Classes<'a> {
             if self.find_field(class, name).is_some() {
                 break;
             }
-            let Some(nested) = self.find_nested(class, name) else {
+            let Some(nested) = self.find_member(class, name) else {
                 break;
             };
             class = nested;
@@ -1798,6 +2010,7 @@ fn may_be_constant(expression: &ast::Expression) -> bool {
         | ast::ExpressionKind::EnumConstant { .. }
         | ast::ExpressionKind::NewAnonymous { .. }
         | ast::ExpressionKind::OuterThis(_)
+        | ast::ExpressionKind::QualifiedNew { .. }
         | ast::ExpressionKind::Lambda(_)
         | ast::ExpressionKind::MethodReference(_)
         | ast::ExpressionKind::Switch(_) => false,

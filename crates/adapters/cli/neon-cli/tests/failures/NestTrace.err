@@ -1,0 +1,7 @@
+Exception in thread "main" java.lang.ArithmeticException: / by zero
+	at NestTrace$In$1$1Lo.<init>(NestTrace.java:3)
+	at NestTrace$In$1.g(NestTrace.java:3)
+	at NestTrace$In.f(NestTrace.java:3)
+	at NestTrace$1Start.lambda$new$0(NestTrace.java:5)
+	at NestTrace$1Start.<init>(NestTrace.java:5)
+	at NestTrace.main(NestTrace.java:6)

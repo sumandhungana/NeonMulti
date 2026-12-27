@@ -112,7 +112,7 @@ fn compile_all(
             let function = match code {
                 // The code around these compiles them.
                 Code::Lambda(_) => None,
-                Code::Method(_) | Code::Constructor(_) if info.source.is_anonymous() => None,
+                Code::Method(_) | Code::Constructor(_) if classes.is_in_method(class) => None,
                 Code::Method(method) => {
                     let is_program = !info.is_library && info.outer.is_none();
                     if is_program && method.is_main() && start_function.is_none() {
@@ -190,6 +190,12 @@ fn call_stack(classes: &Classes<'_>) -> [GlobalIndex; 2] {
     })
 }
 
+/// The name of a variable. The parser gives numbers to names that are also those of classes
+/// within methods.
+pub(crate) fn without_number(name: &str) -> &str {
+    name.trim_start_matches(|c: char| c.is_ascii_digit())
+}
+
 /// Checks that type arguments are within the bounds of the variables they replace.
 pub(crate) fn check_bounds(ty: JavaType, position: Position) -> Result<()> {
     match ty {
@@ -236,7 +242,10 @@ fn check_array(mut ty: JavaType, position: Position) -> Result<()> {
 /// Checks that final fields have a value if there is no constructor to assign it.
 fn check_final_fields(class: &Class<'_>) -> Result<()> {
     // The constructors of a record always assign its components.
-    if !class.source.constructors.is_empty() || class.source.record().is_some() {
+    if !class.source.constructors.is_empty()
+        || class.source.record().is_some()
+        || !class.source.instance_blocks.is_empty()
+    {
         return Ok(());
     }
     let is_blank =
@@ -336,7 +345,7 @@ pub(crate) struct Local {
     pub(crate) constant: Option<hir::ExpressionKind>,
     /// Whether it was assigned when it already had a value.
     pub(crate) is_changed: bool,
-    /// Whether a lambda expression or anonymous class has a copy, so that it must not change.
+    /// Whether a lambda expression or a class within a method has a copy, so that it must not change.
     pub(crate) is_captured: bool,
 }
 
@@ -370,7 +379,7 @@ pub(crate) enum Place {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Name {
     Local(LocalId),
-    /// A variable of the code around a lambda expression or anonymous class, by its position
+    /// A variable of the code around a lambda expression or a class within a method, by its position
     /// there.
     Outer(usize),
     /// The object that the code around belongs to.
@@ -429,12 +438,14 @@ pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) class: ClassIndex,
     /// The variable that holds the object, if the code belongs to one.
     pub(crate) this: Option<LocalId>,
+    /// The same, also where the object cannot be used yet. The objects around it can.
+    pub(crate) object: Option<LocalId>,
     pub(crate) is_constructor: bool,
     /// Whether the code belongs to the creation of an object, including the initial
     /// values of its fields.
     pub(crate) is_creating: bool,
-    /// Whether the code is a block that initializes the class.
-    pub(crate) is_static_block: bool,
+    /// Whether the code is a block among the members of the class.
+    pub(crate) is_block: bool,
     pub(crate) blanks: Vec<Blank>,
     /// Variables of `instanceof` patterns that still have to be declared in HIR.
     pub(crate) pattern_variables: Vec<LocalId>,
@@ -465,7 +476,7 @@ pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) assigned_blanks: Vec<LocalId>,
     /// The variable for the result of a `return` that has to run `finally` first.
     pub(crate) return_value: Option<LocalId>,
-    /// The connection to the code around a lambda expression or anonymous class.
+    /// The connection to the code around a lambda expression or a class within a method.
     pub(crate) surrounding: Surrounding,
     /// The type that callers get, if it is more general than that of the result.
     pub(crate) returned: Option<JavaType>,
@@ -481,9 +492,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             classes,
             class,
             this: None,
+            object: None,
             is_constructor: false,
             is_creating: false,
-            is_static_block: false,
+            is_block: false,
             blanks: Vec::new(),
             pattern_variables: Vec::new(),
             pending: None,
@@ -579,18 +591,23 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok(body)
     }
 
-    fn static_block(&mut self, block: &'a ast::StaticBlock) -> Result<hir::Statement> {
+    fn static_block(&mut self, block: &'a ast::Block) -> Result<hir::Statement> {
+        self.member_block(block, true)
+    }
+
+    /// Checks a block that initializes the class or an object.
+    fn member_block(&mut self, block: &'a ast::Block, is_static: bool) -> Result<hir::Statement> {
         self.pending = Some(Pending {
             first: block.field_count,
-            is_static: true,
+            is_static,
         });
-        self.is_static_block = true;
+        self.is_block = true;
         let body = self.block(&block.body)?;
-        self.is_static_block = false;
+        self.is_block = false;
         if self.state.is_none() {
             return block
                 .position
-                .semantic("a static block must be able to reach its end");
+                .semantic("an initializer block must be able to reach its end");
         }
         Ok(hir::Statement::Block(body))
     }
@@ -654,6 +671,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let this = self.new_local("this", ty, true);
         self.assign(this);
         self.this = Some(this);
+        self.object = Some(this);
         expression(ty.nir(), hir::ExpressionKind::Local(this))
     }
 
@@ -769,7 +787,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         let throws = source.map_or(&[][..], |source| &source.throws);
         self.check_thrown(&self.classes.resolve_exceptions(throws, self.class)?)?;
-        body.splice(0..0, self.load_captured());
+        let captured = self.load_captured();
+        body.splice(0..0, captured);
         Ok(hir::Function {
             name: format!("{}.<init>({types})", class.name),
             parameter_count,
@@ -788,7 +807,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let scope = std::mem::replace(&mut self.scope, outside);
         let classes = self.classes;
         let mut body = Vec::new();
-        for (index, field) in classes.list[self.class.0].fields.iter().enumerate() {
+        let class = &classes.list[self.class.0];
+        let mut blocks = class.source.instance_blocks.iter().peekable();
+        for (index, field) in class.fields.iter().enumerate() {
+            while let Some(block) = blocks.next_if(|block| block.field_count <= index) {
+                body.push(self.member_block(block, false)?);
+            }
             let (Some(member), Some(value)) = (field.member, &field.source.value) else {
                 continue;
             };
@@ -799,6 +823,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let value = Box::new(self.assigned_expression(value, field.ty)?);
             let kind = hir::ExpressionKind::SetField(Box::new(this.clone()), member, value);
             body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
+        }
+        for block in blocks {
+            body.push(self.member_block(block, false)?);
         }
         self.pending = None;
         self.scope = scope;
@@ -831,7 +858,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .classes
             .resolve_exceptions(&method.throws, self.class)?;
         self.check_thrown(&throws)?;
-        body.splice(0..0, self.load_captured());
+        let captured = self.load_captured();
+        body.splice(0..0, captured);
         Ok(hir::Function {
             name: format!(
                 "{}.{}({types})",
@@ -889,12 +917,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Finds a name among the variables that are visible here.
     pub(crate) fn visible(&self, name: &str) -> Option<Name> {
+        let name = without_number(name);
         let is_visible = |entry: &Name| match entry {
             Name::Local(local) => !self.locals[local.0].is_pattern || self.is_certain(*local),
             // Members of the class hide variables from outside of it.
             Name::Outer(outer) => {
-                !self.surrounding.outers[*outer].crosses_class
-                    || self.classes.find_field(self.class, name).is_none()
+                !self.surrounding.outers[*outer].crosses_class || !self.has_own_field(name)
             }
             Name::This | Name::BeingDeclared => true,
         };
@@ -1109,6 +1137,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 arguments,
                 class,
             } => self.anonymous(position, ty, arguments, class)?,
+            ExpressionKind::QualifiedNew {
+                outer,
+                ty,
+                arguments,
+            } => self.qualified_new(position, outer, ty, arguments)?,
             ExpressionKind::OuterThis(path) => self.outer_this(path, position)?,
             ExpressionKind::Lambda(_) | ExpressionKind::MethodReference(_) => {
                 return position

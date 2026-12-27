@@ -18,6 +18,8 @@ pub(crate) struct TypeName {
     pub(crate) base: BaseType,
     /// The type arguments, or an empty list for `<>`.
     pub(crate) arguments: Option<Vec<TypeArgument>>,
+    /// The class around it if that has type arguments, as in `Outer<A>.Inner`.
+    pub(crate) outer: Option<Box<TypeName>>,
     /// How many `[]` follow.
     pub(crate) dimensions: usize,
 }
@@ -49,7 +51,15 @@ pub(crate) enum BaseType {
 
 #[derive(Debug)]
 pub(crate) struct Class {
+    /// The name, unique in the class around it: for classes within methods, it begins with a
+    /// number, which is all there is for anonymous ones.
     pub(crate) name: String,
+    /// The name that the program uses, or nothing.
+    pub(crate) simple_name: String,
+    /// Whether objects belong to one of the class around it.
+    pub(crate) is_inner: bool,
+    /// The name of the variable for what a class within a method uses from there.
+    pub(crate) environment: String,
     pub(crate) position: Position,
     pub(crate) form: ClassForm,
     pub(crate) type_parameters: Vec<TypeParameter>,
@@ -59,7 +69,9 @@ pub(crate) struct Class {
     pub(crate) superclass: Option<TypeName>,
     pub(crate) interfaces: Vec<TypeName>,
     pub(crate) fields: Vec<Field>,
-    pub(crate) static_blocks: Vec<StaticBlock>,
+    pub(crate) static_blocks: Vec<Block>,
+    /// Code that runs when an object is created.
+    pub(crate) instance_blocks: Vec<Block>,
     pub(crate) constructors: Vec<Constructor>,
     pub(crate) methods: Vec<Method>,
     pub(crate) nested: Vec<Class>,
@@ -75,6 +87,13 @@ pub(crate) enum ClassForm {
     /// The body of an enum constant, which is a subclass of the enum around it.
     ConstantBody,
     Record(Box<Record>),
+    /// A class that is declared within a method.
+    Local {
+        /// The position of the method around it, if there is one.
+        method: Option<usize>,
+        /// Whether there is no object of the class around it.
+        is_static: bool,
+    },
     /// The body after `new T(...)`. The type is the superclass, even if it is an interface.
     Anonymous {
         /// The position of the method around it, if there is one.
@@ -92,9 +111,9 @@ pub(crate) struct Record {
     pub(crate) constructor: Constructor,
 }
 
-/// Code between braces after `static`, which runs when the class is initialized.
+/// Code between braces among the members of a class.
 #[derive(Debug)]
-pub(crate) struct StaticBlock {
+pub(crate) struct Block {
     pub(crate) position: Position,
     /// How many of the class's fields are declared before it.
     pub(crate) field_count: usize,
@@ -127,6 +146,14 @@ impl Class {
 
     pub(crate) const fn is_anonymous(&self) -> bool {
         matches!(self.form, ClassForm::Anonymous { .. })
+    }
+
+    /// Whether the class is declared within a method and can use its variables.
+    pub(crate) const fn is_in_method(&self) -> bool {
+        matches!(
+            self.form,
+            ClassForm::Anonymous { .. } | ClassForm::Local { .. }
+        )
     }
 
     pub(crate) const fn is_constant_body(&self) -> bool {
@@ -195,6 +222,8 @@ pub(crate) struct Statement {
 #[derive(Debug)]
 pub(crate) enum StatementKind {
     Empty,
+    /// The declaration of a class, given its unique name.
+    Class(String),
     Declare {
         /// `None` for `var`.
         ty: Option<TypeName>,
@@ -337,7 +366,13 @@ pub(crate) enum ExpressionKind {
         arguments: Vec<Expression>,
         class: String,
     },
-    /// The object around that of an anonymous class, as in `Outer.this`.
+    /// `outer.new Inner(...)`
+    QualifiedNew {
+        outer: Box<Expression>,
+        ty: TypeName,
+        arguments: Vec<Expression>,
+    },
+    /// The object around that of an inner class, as in `Outer.this`.
     OuterThis(Vec<String>),
     Lambda(Box<Lambda>),
     MethodReference(Box<MethodReference>),

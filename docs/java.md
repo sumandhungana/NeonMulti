@@ -11,8 +11,10 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 ## What works
 
-- Classes with fields, constructors, methods and `this`; `static` nested classes; any
+- Classes with fields, constructors, methods, `this` and blocks that initialize objects; any
   number of classes per file; overloading and recursion.
+- `static` nested classes; inner classes, with `outer.new Inner()` and `Outer.this`; classes,
+  records, enums and interfaces within methods.
 - Inheritance, abstract classes, interfaces with `default`, `static` and `private`
   methods, `super`, `@Override` and Java's rules for overriding.
 - Enums with fields, constructors, methods and bodies for constants; `values`, `valueOf`,
@@ -100,11 +102,10 @@ Everything else is reported as "not supported yet" with its position.
 - A `HashMap` with very many colliding keys can have another order than in Java, which
   then uses trees. `Stack` extends `ArrayList` instead of `Vector`.
 - Programs with many collections take two to four seconds to compile.
-- Inner classes without `static`, local classes, and anonymous classes with `<>` are
-  missing.
+- Anonymous classes with `<>` or after `outer.new`, and `outer.super(...)`, are missing.
+  A class within a method cannot hide another one there that has the same name.
 - Each evaluation of a lambda expression creates an object, also where Java reuses one.
-- Generic constructors and the types of members of generic classes, as in `A<B>.C`, are
-  missing. A few calls need explicit type arguments that Java can infer.
+- Generic constructors, and types such as `A<B>.C.D`, are missing. A few calls need explicit type arguments that Java can infer.
 - An object of a wrong class in a generic one, which takes an unchecked conversion, can be
   noticed when it is read as an `Object`, where Java does not mind.
 - An `Object` cannot be compared to a number with `==` without a cast.
@@ -113,7 +114,7 @@ Everything else is reported as "not supported yet" with its position.
 - `toUpperCase` and `toLowerCase` know a newer version of Unicode than Java 21 does. This
   affects 24 rare characters.
 - `Double.parseDouble` does not accept hexadecimal numbers.
-- Initializer blocks without `static`, and `getDeclaringClass` of enums, are missing.
+- `getDeclaringClass` of enums is missing.
 - `Enum` and `Record` can be used as types, but not `Comparable`.
 - Output is always UTF-8. Java may use another encoding on Windows.
 - Stack traces leave out the methods of the Java library. A `NoClassDefFoundError` for a
@@ -143,7 +144,7 @@ Everything else is reported as "not supported yet" with its position.
 | J6c (done) | Lambdas, method references, anonymous classes | J6b |
 | J6d (done) | Core collections, and `for` over them | J5 and J6b |
 | J7a (done) | Formatting, regular expressions, input, resources, random numbers | J6 |
-| J7b | Inner classes without `static`, and local classes | J6c |
+| J7b (done) | Inner classes without `static`, local classes, initializer blocks | J6c |
 | J7c | Streams | J6 |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run

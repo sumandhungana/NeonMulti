@@ -121,6 +121,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         Ok(match &statement.kind {
             StatementKind::Empty => Vec::new(),
+            StatementKind::Class(name) => self.local_class(position, name)?,
             StatementKind::Declare {
                 ty,
                 is_final,
@@ -230,7 +231,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 if self.targets.iter().any(is_expression) {
                     return position.semantic("cannot jump out of a switch expression");
                 }
-                if self.is_static_block {
+                if self.is_block {
                     return position.semantic("`return` outside of a method");
                 }
                 let value = match (value, self.result) {

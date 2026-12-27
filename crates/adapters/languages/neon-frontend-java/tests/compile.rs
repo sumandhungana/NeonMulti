@@ -913,15 +913,8 @@ fn reports_unsupported_features_instead_of_guessing() {
         ),
         ("@Test class T {}", "the annotation `@Test`"),
         ("sealed class T {}", "sealed classes"),
-        ("class T { { } }", "initializer blocks without `static`"),
         ("class T { <A> T(A a) {} }", "generic constructors"),
         ("class T { static native void f(); }", "`native`"),
-        ("class T { class U {} }", "inner classes"),
-        (
-            "class T { void f() { record U(int a) {} } }",
-            "local classes",
-        ),
-        ("class T { void f() { enum U { A } } }", "local classes"),
         (
             "enum T { A; void f() { A.getDeclaringClass(); } }",
             "the method `T.getDeclaringClass`",
@@ -1661,6 +1654,201 @@ fn rejects_invalid_uses_of_collections() {
 }
 
 #[test]
+fn accepts_inner_classes() {
+    assert_accepted(&[
+        "class T { class U {} static class V { U u = new T().new U(); } }",
+        "class T { class U { static int n = 1; static int f() { return n; } } int g() { return U.f(); } }",
+        "class T { void f() { int x = 1; class L { int g() { return x; } } int y = new L().g(); } }",
+        "class T { void f() { interface I { int g(); } enum E { A } record R(E e) {} I i = () -> 1; } }",
+        "class T { { x = 1; } int x; T() { x = 2; } }",
+        "class T { final int x; { x = 1; } }",
+        "class T<A> { class U { A a; } A f(T<A>.U u) { return u.a; } String g(T<String> t) { return t.new U().a; } }",
+        "class T { static class A { class B {} } static class C extends A { B b = new B(); } }",
+        "class T { void f() { class L {} { class M extends L {} new M(); } } void g() { class L {} new L(); } }",
+        "class T { void f() { int L = 1; class L {} int y = L; new L(); } }",
+        "class T { class U {} static void f(T t) { T.U u = t.new U(); } }",
+        "class T { class U {} class W extends U { class X extends U {} } void f() { class V extends U {} new U() {}; new V(); } }",
+        "class T { T(int a) {} T() { this(new Object() { int g() { return 3; } }.hashCode()); } }",
+        "class T { class U {} static class V extends T { class W extends U {} } }",
+        "class T { static class A { class B {} } static class C { class D extends A { class E extends B {} } } }",
+        "class T { void f(int i) { switch (i) { case 1: class L {} case 2: class M {} } } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_inner_classes() {
+    for (source, kind, about) in [
+        (
+            "class T { class U {} static U f() { return new U(); } }",
+            Semantic,
+            "`T.U` needs an object of `T`",
+        ),
+        (
+            "class T { static class U {} void f(T t) { t.new U(); } }",
+            Semantic,
+            "T has no inner class `U`",
+        ),
+        (
+            "class T { void f(String s) { s.new U(); } }",
+            Semantic,
+            "String has no inner classes",
+        ),
+        (
+            "class T { void f(int s) { s.new U(); } }",
+            Semantic,
+            "int has no inner classes",
+        ),
+        (
+            "class T { int x; class U { static int f() { return x; } } }",
+            Semantic,
+            "field `x` needs an object",
+        ),
+        (
+            "class T { int x; class U { static int f() { return T.this.x; } } }",
+            Semantic,
+            "there is no object of `T` here",
+        ),
+        (
+            "class T { void f() { int x = 1; x++; class L { int g() { return x; } } } }",
+            Semantic,
+            "variable `x` changes",
+        ),
+        (
+            "class T { void f() { int x = 1; class L { int g() { return x; } } x = 2; } }",
+            Semantic,
+            "variable `x` cannot change",
+        ),
+        (
+            "class T { void f() { int x; class L { int g() { return x; } } } }",
+            Semantic,
+            "`x` might not have been assigned",
+        ),
+        (
+            "class T { void f() { int x = 1; class L { void g() { x = 2; } } } }",
+            Semantic,
+            "cannot assign the final variable `x`",
+        ),
+        (
+            "class T { void f() { int x = 1; class L { static int g() { return x; } } } }",
+            Semantic,
+            "static code cannot use the variable `x`",
+        ),
+        (
+            "class T { void f() { int x = 1; record R(int a) { int g() { return x; } } } }",
+            Semantic,
+            "variable `x` is not defined",
+        ),
+        (
+            "class T { int x; void f() { record R(int a) { int g() { return x; } } } }",
+            Semantic,
+            "field `x` needs an object",
+        ),
+        (
+            "class T { void f() { { class L {} } new L(); } }",
+            Unsupported,
+            "the class `L`",
+        ),
+        (
+            "class T { void f(int i) { switch (i) { case 1: class L {} case 2: new L(); } } }",
+            Unsupported,
+            "the class `L`",
+        ),
+        (
+            "class T { void f() { class L {} { class L {} } } }",
+            Semantic,
+            "class `L` is already defined",
+        ),
+        (
+            "class T { void f() { class L {} new Object() { void g() { class L {} } }; } }",
+            Unsupported,
+            "hiding the name of a class within a method",
+        ),
+        (
+            "class T { void f() { class L {} class M<L> {} } }",
+            Unsupported,
+            "hiding the name of a class within a method",
+        ),
+        (
+            "class T { void f() { class T {} } }",
+            Semantic,
+            "has the name of a class around it",
+        ),
+        (
+            "class T { void f() { static class L {} } }",
+            Syntax,
+            "cannot be `static`",
+        ),
+        (
+            "class T { void f() { if (true) class L {} } }",
+            Syntax,
+            "expected an expression",
+        ),
+        (
+            "class T { { return; } }",
+            Semantic,
+            "`return` outside of a method",
+        ),
+        (
+            "class T { { throw new RuntimeException(); } }",
+            Semantic,
+            "must be able to reach its end",
+        ),
+        (
+            "class T { final int x; { } }",
+            Semantic,
+            "final field `x` might not have been assigned",
+        ),
+        (
+            "class T { final int x; { x = 1; } T() { x = 2; } }",
+            Semantic,
+            "cannot assign the final variable `x`",
+        ),
+        (
+            "class T { { int y = x; } int x = 1; }",
+            Semantic,
+            "field `x` is used before",
+        ),
+        (
+            "class T { interface I { { } } }",
+            Syntax,
+            "not allowed here",
+        ),
+        (
+            "class T { class U {} static class W extends U {} }",
+            Semantic,
+            "the superclass of `T.W` needs an object of `T`",
+        ),
+        (
+            "class T { T(int a) {} class U {} T() { this(new U().hashCode()); } }",
+            Semantic,
+            "`T.U` needs an object of `T`",
+        ),
+        (
+            "class T { static class V {} T<String>.V x; }",
+            Semantic,
+            "does not take type arguments",
+        ),
+        (
+            "class A extends A.B { class B {} }",
+            Semantic,
+            "class `A` extends a class within itself",
+        ),
+        (
+            "class T { void f() { class L extends L {} } }",
+            Semantic,
+            "class `L` extends itself",
+        ),
+        (
+            "class T { void f() { abstract class L {} new L(); } }",
+            Semantic,
+            "is abstract",
+        ),
+    ] {
+        assert_rejected(compile_file(source), kind, about);
+    }
+}
+
+#[test]
 fn accepts_text_and_resources() {
     assert_accepted(&[
         "class T { void f() throws Exception { try (Scanner a = new Scanner(\"x\"); var b = new BufferedReader(new StringReader(\"y\"));) { a.next(); } try (Scanner c = new Scanner(\"\")) { } catch (RuntimeException e) { } finally { } Scanner d = new Scanner(\"\"); try (d) { } } }",
@@ -2027,7 +2215,7 @@ fn resolves_methods_across_classes() {
 #[test]
 fn deep_nesting_is_handled_or_rejected_but_never_crashes() {
     // The stack that `compile` asks for, with some room for the test itself.
-    let thread = std::thread::Builder::new().stack_size(4 << 20);
+    let thread = std::thread::Builder::new().stack_size(5 << 20);
     thread.spawn(check_deep_nesting).unwrap().join().unwrap();
 }
 
@@ -2089,6 +2277,12 @@ fn damaged_source_never_panics() {
         "class L { int n; Runnable f(int a) { Function<Integer, Function<Integer, L>> g = x -> (final var y) -> { n += x + y + a; return this; }; \
         Supplier<int[]> s = () -> new int[a]; IntFunction<L[]> m = L[]::new; return n > 1 ? L::new : new Runnable() { int k = a; public void run() \
         { g.apply(k).apply(1).f(L.this.n).run(); Comparator<L> c = Comparator.comparing((L l) -> l.n).thenComparing(this::h); } int h(L l) { return k; } }; } }",
+    );
+    check_damaged(
+        "class O<T> { int n; T t; { n = 1; } class I { T v = t; class J extends I { int k = n; } { n++; } } O<T>.I i = new I(); static { class S {} new S(); } \
+        int f(O<String> o, int a) { abstract class L { final int b; L(int b) { this.b = b + a; } abstract int g(); } class M extends L { M() { super(a); } \
+        int g() { class K { int h() { return a + b + n; } } return new K().h() + O.this.n; } } record R(int x) {} enum E { A } interface F { int m(); } \
+        F q = () -> new M().g(); O<String>.I s = o.new I(); return q.m() + s.v.length() + new R(1).x() + E.A.ordinal(); } }",
     );
     let source = "package p; import java.util.*; /* c */ public class T { static int f(final int a) \
         { int x = 0x1F, y; a: for (int i = 0; i < 9; i++) { if (i == 3) continue a; x += i / a; } \

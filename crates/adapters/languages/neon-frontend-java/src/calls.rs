@@ -251,7 +251,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     let is_own = self.classes.is_subclass(self.class, class);
                     let (ty, receiver) = match self.this {
                         Some(this) if is_own => (ty, Receiver::This(self.local(this).1)),
-                        _ => match self.outer_object(class, position)? {
+                        _ => match self.outer_object(class) {
                             Some((ty, object)) if !is_own => (ty, Receiver::Object(object)),
                             _ => (ty, Receiver::None),
                         },
@@ -986,7 +986,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let info = classes.method(method);
         let lambdas = classes.lambdas.borrow().clone();
         for (number, lambda) in lambdas.into_iter().enumerate() {
-            if !classes.is_subclass(lambda.interface, self.class) {
+            if lambda.function.is_none() || !classes.is_subclass(lambda.interface, self.class) {
                 continue;
             }
             let Some(found) = classes.overriding(lambda.interface, method) else {
@@ -1338,17 +1338,19 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return position.semantic(format!("`{ty}` does not take type arguments"));
         }
         let given = Given::Sources(arguments);
-        self.create(position, ty, given, is_diamond.then_some(expected))
+        self.create(position, ty, given, is_diamond.then_some(expected), None)
     }
 
     /// Creates an object with checked or unchecked arguments. The type arguments are inferred
-    /// if `inferred_for` is given.
+    /// if `inferred_for` is given. An inner class belongs to `outer`, or an object around this
+    /// code.
     pub(crate) fn create(
         &mut self,
         position: Position,
         ty: JavaType,
         given: Given<'a>,
         inferred_for: Option<Context>,
+        outer: Option<hir::Expression>,
     ) -> Result<(JavaType, hir::Expression)> {
         let JavaType::Class(class) = ty else {
             if matches!(ty, JavaType::Variable(_)) {
@@ -1377,6 +1379,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let mut statements: Vec<_> = self.initialization(class).into_iter().collect();
         let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
         let object = self.hold(ty, object, &mut statements);
+        self.link(position, class, &object, (outer, None), &mut statements)?;
         let (ty, call) = self.construct(position, ty, object.clone(), given, inferred_for)?;
         statements.extend(call.map(hir::Statement::Expression));
         Ok((ty, sequence(statements, object)))

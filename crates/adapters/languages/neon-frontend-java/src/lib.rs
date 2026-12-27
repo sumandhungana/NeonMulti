@@ -69,7 +69,7 @@ impl Frontend for Java {
 /// The program starts with the first class that has a `main` method, as with
 /// `java File.java`; it has no entry functions if there is none.
 ///
-/// Nesting is limited, but code at the limit needs up to 3 MB of stack in
+/// Nesting is limited, but code at the limit needs up to 5 MB of stack in
 /// unoptimized builds. `neon-compiler` provides that.
 ///
 /// # Errors

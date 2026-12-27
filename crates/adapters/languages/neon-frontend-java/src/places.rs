@@ -5,7 +5,9 @@ use neon_hir::LocalId;
 use neon_nir::{FieldIndex, IntPredicate, Type};
 
 use crate::ast::{Expression, ExpressionKind};
-use crate::check::{Blank, MethodChecker, Name, Place, Result, Variable, call_statement};
+use crate::check::{
+    Blank, MethodChecker, Name, Place, Result, Variable, call_statement, without_number,
+};
 use crate::classes::ClassIndex;
 use crate::error::Position;
 use crate::generics::{Side, member_type};
@@ -142,6 +144,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Finds a field that can be used by its name alone, in this class or one around
     /// it.
     pub(crate) fn find_visible_field(&self, name: &str) -> Option<(ClassIndex, usize)> {
+        let name = without_number(name);
         let mut surrounding = Some(self.class);
         while let Some(class) = surrounding {
             if let Some(found) = self.classes.find_field(class, name) {
@@ -185,7 +188,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         path: &[String],
         position: Position,
     ) -> Result<(JavaType, hir::Expression)> {
-        if let Some((mut ty, mut value)) = self.object_with_field(&path[0], position)? {
+        if let Some((mut ty, mut value)) = self.object_with_field(&path[0]) {
             for name in path {
                 (ty, value) = self.member(position, ty, value, name)?;
             }
@@ -416,7 +419,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
             },
             ExpressionKind::Name(path) => {
-                if let Some((ty, object)) = self.object_with_field(&path[0], position)? {
+                if let Some((ty, object)) = self.object_with_field(&path[0]) {
                     let (ty, object, name) = match path.split_last() {
                         Some((name, first)) if !first.is_empty() => {
                             let (ty, object) = self.named(first, position)?;
@@ -691,7 +694,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             Variable::Local(local) => {
                 if self.locals[local.0].is_captured {
                     return position.semantic(format!(
-                        "variable `{}` cannot change, since a lambda expression or anonymous class uses it",
+                        "variable `{}` cannot change, since a lambda expression or a class within the method uses it",
                         self.hir_locals[local.0].name
                     ));
                 }

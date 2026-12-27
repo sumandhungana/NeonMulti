@@ -194,7 +194,7 @@ fn misused_enums_end_java_programs_like_exceptions() {
 #[ignore = "needs clang and the runtime library"]
 fn stack_traces_are_those_of_java() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/failures");
-    for name in ["Trace", "Init", "LambdaTrace"] {
+    for name in ["Trace", "Init", "LambdaTrace", "NestTrace"] {
         let program = directory.join(format!("{name}.java"));
         let expected = fs::read(program.with_extension("err")).expect("output exists");
         let output = neon(&["run", program.to_str().expect("path is Unicode")]);
