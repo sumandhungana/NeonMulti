@@ -105,9 +105,30 @@ pub(crate) fn array_get(
     index: hir::Expression,
     ty: JavaType,
 ) -> hir::Expression {
-    let index = Box::new(convert(index, JavaType::Int, JavaType::Long));
-    let kind = hir::ExpressionKind::ArrayGet(Box::new(array), index);
-    expression(ty.nir(), kind)
+    array_element(array, convert(index, JavaType::Int, JavaType::Long), ty)
+}
+
+/// Reads an element at an `i64` index that is known to be valid.
+pub(crate) fn array_element(
+    array: hir::Expression,
+    index: hir::Expression,
+    ty: JavaType,
+) -> hir::Expression {
+    let kind = hir::ExpressionKind::ArrayGet(Box::new(array), Box::new(index));
+    as_type(expression(ty.stored().nir(), kind), ty)
+}
+
+/// Creates a statement that assigns an element at an `i64` index that is known to be valid.
+/// The array must be able to hold the value.
+pub(crate) fn array_set(
+    array: hir::Expression,
+    index: hir::Expression,
+    value: hir::Expression,
+    ty: JavaType,
+) -> hir::Statement {
+    let value = Box::new(as_type(value, ty.stored()));
+    let kind = hir::ExpressionKind::ArraySet(Box::new(array), Box::new(index), value);
+    hir::Statement::Expression(expression(ty.stored().nir(), kind))
 }
 
 /// Converts between types that are the same, both numeric, or both references. The
@@ -121,7 +142,10 @@ pub(crate) fn convert(value: hir::Expression, from: JavaType, to: JavaType) -> h
             sequence(vec![hir::Statement::Expression(value)], null)
         };
     }
-    if from.is_reference() && from != to {
+    if from.is_reference() {
+        if from.nir() == to.nir() {
+            return value;
+        }
         let location = value.location;
         let kind = hir::ExpressionKind::Cast(Box::new(value));
         return hir::Expression {
@@ -167,10 +191,6 @@ pub(crate) fn assignable(
     if from.widens_to(to) || narrows((from, integer_value(&value)), to) {
         Ok(convert(value, from, to))
     } else {
-        let elements = from.element().zip(to.element());
-        if elements.is_some_and(|(from, to)| from.is_reference() && from.widens_to(to)) {
-            return position.unsupported(format!("converting {from} to {to}"));
-        }
         position.semantic(format!("cannot convert {from} to {to} implicitly"))
     }
 }
@@ -412,9 +432,13 @@ pub(crate) fn print_value(ty: JavaType, value: hir::Expression) -> hir::Statemen
         }
         JavaType::Char => (&runtime::PRINT_UTF16, convert(value, ty, JavaType::Int)),
         JavaType::Float => (&runtime::JAVA_PRINT_F32, value),
-        JavaType::String | JavaType::Class(_) | JavaType::Array(..) | JavaType::Null => {
-            (&runtime::JAVA_PRINT_STRING, value)
-        }
+        JavaType::String
+        | JavaType::Class(_)
+        | JavaType::Variable(_)
+        | JavaType::Wildcard(..)
+        | JavaType::Loose(_)
+        | JavaType::Array(..)
+        | JavaType::Null => (&runtime::JAVA_PRINT_STRING, value),
         JavaType::Double => (&runtime::JAVA_PRINT_F64, value),
         JavaType::Byte | JavaType::Short | JavaType::Int | JavaType::Long => {
             (&runtime::PRINT_I64, convert(value, ty, JavaType::Long))

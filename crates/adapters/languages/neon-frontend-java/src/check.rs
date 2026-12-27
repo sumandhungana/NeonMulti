@@ -19,11 +19,12 @@ use crate::classes::{Class, ClassIndex, Classes, Code, Initializer, OBJECT_CLASS
 use crate::error::{JavaError, Position};
 use crate::exceptions::Thrown;
 use crate::fold::{fold, integer_value};
+use crate::generics::{Context, is_within_bounds, pair, parameters};
 use crate::statements::{Expected, JumpTarget, State, merge};
-use crate::types::{JavaType, LONG};
+use crate::types::{JavaType, LONG, Scalar};
 use crate::values::{
-    add_pieces, array_get, as_type, compare, conditional_type, constant, convert, expression,
-    runtime_statement, sequence, string, type_index, unary,
+    add_pieces, array_get, array_set, as_type, compare, conditional_type, constant, convert,
+    expression, runtime_statement, sequence, string, type_index, unary,
 };
 use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
@@ -52,6 +53,8 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
     let mut functions = Vec::new();
     let mut start_function = None;
     let mut describe_function = None;
+    let mut store_function = None;
+    let mut name_function = None;
     let mut has_library_code = false;
     // Compiling a function can request others.
     loop {
@@ -74,11 +77,19 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
             Code::Constructor(constructor) => checker.constructor(constructor)?,
             Code::Initializer => checker.initializer()?,
             Code::Dispatch(class, index) => checker.dispatcher((class, index)),
-            Code::TypeName => checker.type_name(),
+            // The code of these depends on all other functions.
+            Code::TypeName => {
+                name_function = Some((index, class));
+                checker.type_name(&[])
+            }
             // Its code depends on all other functions.
+            Code::CheckStore => {
+                store_function = Some((index, class));
+                checker.store_check(&[JavaType::Array(Scalar::STRING, 1)])
+            }
             Code::Describe => {
                 describe_function = Some((index, class));
-                checker.type_name()
+                checker.type_name(&[])
             }
         };
         function.is_traced = !info.is_library
@@ -87,6 +98,14 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
                 Code::Method(_) | Code::Constructor(_) | Code::Initializer
             );
         functions.push(function);
+    }
+    if let Some((index, class)) = name_function {
+        let checker = MethodChecker::new(&classes, class);
+        functions[index] = checker.type_name(&classes.arrays.borrow());
+    }
+    if let Some((index, class)) = store_function {
+        let checker = MethodChecker::new(&classes, class);
+        functions[index] = checker.store_check(&classes.arrays.borrow());
     }
     if let Some((index, class)) = describe_function {
         let checker = MethodChecker::new(&classes, class);
@@ -130,6 +149,49 @@ fn call_stack(classes: &Classes<'_>) -> [GlobalIndex; 2] {
             .and_then(|(class, field)| classes.list[class.0].fields[field].global)
             .expect("the library has the fields that the compiler uses")
     })
+}
+
+/// Checks that type arguments are within the bounds of the variables they replace.
+pub(crate) fn check_bounds(ty: JavaType, position: Position) -> Result<()> {
+    match ty {
+        JavaType::Class(class) => {
+            let variables = parameters(class.index);
+            let map = pair(variables, class.arguments);
+            for (&variable, &argument) in variables.iter().zip(class.arguments) {
+                if let JavaType::Wildcard(..) = argument {
+                    continue;
+                }
+                if !is_within_bounds(variable, argument, &map) {
+                    return position.semantic(format!(
+                        "`{argument}` is not within the bounds of the type variable `{variable}`"
+                    ));
+                }
+                check_bounds(argument, position)?;
+            }
+            Ok(())
+        }
+        JavaType::Array(..) => match ty.element() {
+            Some(element) => check_bounds(element, position),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Checks that arrays of a type can be created: they have to know the class of their elements.
+fn check_array(mut ty: JavaType, position: Position) -> Result<()> {
+    while let Some(element) = ty.element() {
+        ty = element;
+    }
+    let is_unknown = match ty {
+        JavaType::Variable(_) => true,
+        JavaType::Class(class) => class.arguments.iter().any(|&ty| ty != JavaType::any()),
+        _ => false,
+    };
+    if is_unknown {
+        return position.semantic(format!("cannot create arrays of the generic type {ty}"));
+    }
+    Ok(())
 }
 
 /// Checks that final fields have a value if there is no constructor to assign it.
@@ -255,8 +317,8 @@ pub(crate) enum Place {
         /// The name to show if the variable is final.
         final_name: Option<String>,
     },
-    /// A field of an object other than `this`.
-    Member(hir::Expression, FieldIndex),
+    /// A field of an object other than `this`, with the type that its class declares.
+    Member(hir::Expression, FieldIndex, JavaType),
     /// An array and an index.
     Element(hir::Expression, hir::Expression),
 }
@@ -328,6 +390,10 @@ pub(crate) struct MethodChecker<'c, 'a> {
     /// Whether this only looks for constants, so that no code may be requested.
     pub(crate) is_probing: bool,
     pub(crate) result: Option<JavaType>,
+    /// The type variables that the code can use.
+    pub(crate) variables: Vec<JavaType>,
+    /// What is known about the type of the call or object creation that is checked next.
+    pub(crate) expected: Context,
     pub(crate) locals: Vec<Local>,
     pub(crate) hir_locals: Vec<hir::Local>,
     /// The visible local names.
@@ -361,6 +427,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             pending: None,
             is_probing: false,
             result: None,
+            variables: Vec::new(),
+            expected: Context::Unknown,
             locals: Vec::new(),
             hir_locals: Vec::new(),
             scope: Vec::new(),
@@ -540,7 +608,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     pub(crate) fn resolve(&self, name: &ast::TypeName) -> Result<JavaType> {
-        self.classes.resolve(name, self.class)
+        let ty = self.classes.resolve(name, self.class, &self.variables)?;
+        check_bounds(ty, name.position)?;
+        Ok(ty)
     }
 
     /// Creates the function that initializes an object, which it takes as its first
@@ -551,6 +621,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     ) -> Result<hir::Function> {
         let class = &self.classes.list[self.class.0];
         self.is_creating = true;
+        self.variables.clone_from(&class.parameters);
         let this = self.declare_this();
         let mut types = String::new();
         if let Some(source) = source {
@@ -604,12 +675,17 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if target == Some(OBJECT_CLASS) && !arguments.is_empty() {
             return position.semantic("the constructor of `Object` takes no arguments");
         }
-        if let Some(target) = target {
+        if target.is_some() {
             // The object cannot be used yet.
             let object = self.this.take();
             let from = self.classes.class_type(self.class);
-            let value = convert(this.clone(), from, self.classes.class_type(target));
-            let call = self.construct(position, target, value, arguments)?;
+            let to = if is_delegated {
+                from
+            } else {
+                class.supertypes.first().copied().unwrap_or(from)
+            };
+            let value = convert(this.clone(), from, to);
+            let (_, call) = self.construct(position, to, value, arguments, None)?;
             self.this = object;
             body.extend(call.into_iter().map(hir::Statement::Expression));
             self.declare_pattern_variables(&mut body);
@@ -661,6 +737,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     pub(crate) fn method(mut self, method: &'a Method) -> Result<hir::Function> {
+        self.variables = self.classes.variables_of(self.class, method);
         if !method.is_static {
             self.declare_this();
         }
@@ -796,6 +873,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         lengths: &'a [Expression],
     ) -> Result<(JavaType, hir::Expression)> {
         let ty = self.resolve(name)?;
+        check_array(ty, name.position)?;
         let mut statements = Vec::new();
         let mut held = Vec::new();
         for length in lengths {
@@ -820,6 +898,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let Some((length, inner)) = lengths.split_first() else {
             return constant(ty.zero());
         };
+        self.classes.note_array(ty.erased());
         let length = Box::new(convert(length.clone(), JavaType::Int, JavaType::Long));
         let kind = hir::ExpressionKind::NewArray(ty.heap_type(), length);
         let array = expression(ty.nir(), kind);
@@ -831,12 +910,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let id = self.new_target_id();
         let value = self.allocate(element, inner);
         let filling = self.for_each_index(id, &array, |index| {
-            let kind = hir::ExpressionKind::ArraySet(
-                Box::new(array.clone()),
-                Box::new(index),
-                Box::new(value),
-            );
-            vec![hir::Statement::Expression(expression(element.nir(), kind))]
+            vec![array_set(array.clone(), index, value, element)]
         });
         statements.extend(filling);
         sequence(statements, array)
@@ -887,16 +961,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let Some(element) = ty.element() else {
             return position.semantic(format!("{ty} is not an array"));
         };
+        self.classes.note_array(ty.erased());
         let length = i64::try_from(elements.len()).unwrap_or(i64::MAX);
         let length = Box::new(constant(Constant::I64(length)));
         let kind = hir::ExpressionKind::NewArray(ty.heap_type(), length);
         let mut statements = Vec::new();
         let array = self.hold(ty, expression(ty.nir(), kind), &mut statements);
         for (index, value) in (0..).zip(elements) {
-            let value = Box::new(self.assigned_expression(value, element)?);
-            let index = Box::new(constant(Constant::I64(index)));
-            let kind = hir::ExpressionKind::ArraySet(Box::new(array.clone()), index, value);
-            statements.push(hir::Statement::Expression(expression(element.nir(), kind)));
+            let value = self.assigned_expression(value, element)?;
+            let index = constant(Constant::I64(index));
+            statements.push(array_set(array.clone(), index, value, element));
         }
         Ok(sequence(statements, array))
     }
@@ -925,8 +999,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             ExpressionKind::This => (self.classes.class_type(self.class), self.this(position)?),
             ExpressionKind::Super => {
                 let this = self.this(position)?;
-                let superclass = self.classes.list[self.class.0].superclass;
-                let ty = self.classes.class_type(superclass.unwrap_or(self.class));
+                let supertypes = &self.classes.list[self.class.0].supertypes;
+                let own = self.classes.class_type(self.class);
+                let ty = supertypes.first().copied().unwrap_or(own);
                 (ty, as_type(this, ty))
             }
             ExpressionKind::New(name, arguments) => self.new_object(position, name, arguments)?,
@@ -947,6 +1022,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             ExpressionKind::NewArray(name, lengths) => self.new_array(name, lengths)?,
             ExpressionKind::Elements(Some(name), elements) => {
                 let ty = self.resolve(name)?;
+                check_array(ty, name.position)?;
                 (ty, self.elements(ty, elements, position)?)
             }
             ExpressionKind::Elements(None, _) => {
@@ -1083,8 +1159,21 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 self.assignable(value, from, ty, source.position)
             };
         }
+        self.expect(source, Context::Type(ty));
         let (from, value) = self.expression(source)?;
         self.assignable(value, from, ty, source.position)
+    }
+
+    /// Sets what is known about the type of an expression, if it can use that.
+    fn expect(&mut self, source: &Expression, expected: Context) {
+        if matches!(
+            source.kind,
+            ExpressionKind::Call { .. }
+                | ExpressionKind::MethodCall { .. }
+                | ExpressionKind::New(..)
+        ) {
+            self.expected = expected;
+        }
     }
 
     /// Checks `?:`. If its results are neither all numbers nor all boolean, each is converted
@@ -1097,6 +1186,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let ExpressionKind::Conditional(condition, then_value, else_value) = &source.kind else {
             if let (ExpressionKind::Switch(_), Some(ty)) = (&source.kind, expected) {
                 return Ok((ty, self.assigned_expression(source, ty)?, true));
+            }
+            if let Some(expected) = expected {
+                self.expect(source, Context::Type(expected));
             }
             let (ty, value) = self.expression(source)?;
             return Ok((ty, value, false));

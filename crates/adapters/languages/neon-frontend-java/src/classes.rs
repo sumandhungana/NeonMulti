@@ -9,9 +9,10 @@ use neon_hir::{self as hir, FunctionIndex, GlobalIndex};
 use neon_nir::{Constant, FieldIndex, HeapType, HeapTypeKind};
 
 use crate::ast;
-use crate::check::MethodChecker;
+use crate::check::{MethodChecker, check_bounds};
 use crate::error::{JavaError, Position};
-use crate::types::{self, ClassType, JavaType};
+use crate::generics::{self, Side};
+use crate::types::{self, ClassType, JavaType, OBJECT, VariableType};
 
 /// The position of a class in [`Classes::list`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,11 +55,15 @@ pub(crate) enum Code<'a> {
     TypeName,
     /// A method that returns the names of functions for stack traces.
     Describe,
+    /// A method that checks whether an array can hold an object.
+    CheckStore,
 }
 
 /// A method or constructor.
 pub(crate) struct Method<'a> {
     pub(crate) name: &'a str,
+    /// The type variables.
+    pub(crate) variables: Vec<JavaType>,
     pub(crate) parameters: Vec<JavaType>,
     pub(crate) result: Option<JavaType>,
     pub(crate) is_private: bool,
@@ -92,6 +97,10 @@ pub(crate) struct Class<'a> {
     /// The class this one extends. `None` only for `Object`.
     pub(crate) superclass: Option<ClassIndex>,
     interfaces: Vec<ClassIndex>,
+    /// The type variables.
+    pub(crate) parameters: Vec<JavaType>,
+    /// The types of the superclass, first, and the interfaces.
+    pub(crate) supertypes: Vec<JavaType>,
     /// All superclasses and interfaces, direct or not.
     ancestors: Vec<u32>,
     /// How many fields objects have, including those of superclasses.
@@ -126,6 +135,8 @@ pub(crate) struct Classes<'a> {
     package: String,
     /// The functions that choose between overriding methods.
     dispatchers: RefCell<HashMap<(ClassIndex, ClassIndex, usize), FunctionIndex>>,
+    /// The types of the arrays that the program creates.
+    pub(crate) arrays: RefCell<Vec<JavaType>>,
     /// What to compile, in the order of the functions' indices.
     pub(crate) functions: RefCell<Vec<(ClassIndex, Code<'a>)>>,
 }
@@ -145,8 +156,16 @@ impl<'a> Classes<'a> {
                 .map(|name| format!("{name}."))
                 .collect(),
             dispatchers: RefCell::new(HashMap::new()),
+            // The runtime creates these.
+            arrays: RefCell::new(
+                [JavaType::Char, JavaType::String]
+                    .into_iter()
+                    .filter_map(JavaType::array)
+                    .collect(),
+            ),
             functions: RefCell::new(Vec::new()),
         };
+        generics::reset();
         // `Object`, the first class of the library, must be the first of all.
         for (file, is_library) in [(library, true), (program, false)] {
             for source in &file.classes {
@@ -165,6 +184,16 @@ impl<'a> Classes<'a> {
             }
         }
         for index in 0..classes.list.len() {
+            let parameters = &classes.list[index].source.type_parameters;
+            let variables = classes.declare_variables(parameters, ClassIndex(index), &[])?;
+            classes.list[index].parameters = variables;
+        }
+        for index in 0..classes.list.len() {
+            let class = &classes.list[index];
+            let (parameters, variables) = (&class.source.type_parameters, &class.parameters);
+            classes.resolve_bounds(parameters, variables, ClassIndex(index), variables)?;
+        }
+        for index in 0..classes.list.len() {
             classes.add_supertypes(ClassIndex(index))?;
         }
         for index in 0..classes.list.len() {
@@ -173,6 +202,20 @@ impl<'a> Classes<'a> {
             ancestors.sort_unstable();
             classes.list[index].ancestors = ancestors;
         }
+        for class in &classes.list {
+            generics::add_class(&class.parameters, &class.supertypes);
+        }
+        if let Some(comparable) = classes.in_library("Comparable") {
+            let JavaType::Class(comparable) = classes.raw_type(comparable) else {
+                return Ok(classes);
+            };
+            let arguments = types::intern_types(&[JavaType::String]);
+            let comparable = JavaType::Class(ClassType {
+                arguments,
+                ..comparable
+            });
+            generics::set_string_supertypes(&[OBJECT, comparable]);
+        }
         // Fields of superclasses come first, and those have fewer ancestors.
         let mut order: Vec<usize> = (0..classes.list.len()).collect();
         order.sort_by_key(|&index| classes.list[index].ancestors.len());
@@ -180,6 +223,7 @@ impl<'a> Classes<'a> {
             classes.add_members(ClassIndex(index))?;
         }
         for index in (0..classes.list.len()).map(ClassIndex) {
+            classes.check_declared_types(index)?;
             classes.check_overrides(index)?;
         }
         classes.evaluate_constants();
@@ -221,6 +265,8 @@ impl<'a> Classes<'a> {
             constructors: Vec::new(),
             superclass: None,
             interfaces: Vec::new(),
+            parameters: Vec::new(),
+            supertypes: Vec::new(),
             ancestors: Vec::new(),
             member_count: 0,
             initializer: None,
@@ -238,6 +284,90 @@ impl<'a> Classes<'a> {
             self.add(nested, Some(index), is_library)?;
         }
         Ok(())
+    }
+
+    /// Creates the type variables that a class or method declares, without their bounds.
+    fn declare_variables(
+        &self,
+        parameters: &[ast::TypeParameter],
+        from: ClassIndex,
+        outer: &[JavaType],
+    ) -> Result<Vec<JavaType>, JavaError> {
+        let mut variables: Vec<JavaType> = Vec::new();
+        for parameter in parameters {
+            if parameters
+                .iter()
+                .take(variables.len())
+                .any(|other| other.name == parameter.name)
+            {
+                return parameter.position.semantic(format!(
+                    "type variable `{}` is already defined",
+                    parameter.name
+                ));
+            }
+            let erasure = match parameter.bounds.first() {
+                None => OBJECT,
+                Some(bound) => {
+                    let bound = ast::TypeName {
+                        arguments: None,
+                        ..bound.clone()
+                    };
+                    let known: Vec<_> = variables.iter().chain(outer).copied().collect();
+                    self.resolve(&bound, from, &known)?.erased()
+                }
+            };
+            if !erasure.is_reference() {
+                return parameter
+                    .position
+                    .semantic(format!("`{erasure}` cannot be a bound"));
+            }
+            let id = generics::new_variable();
+            let variable = VariableType::new(id, &parameter.name, erasure);
+            variables.push(JavaType::Variable(variable));
+        }
+        Ok(variables)
+    }
+
+    /// Finds the bounds of type variables, which can refer to all that are visible.
+    fn resolve_bounds(
+        &self,
+        parameters: &[ast::TypeParameter],
+        variables: &[JavaType],
+        from: ClassIndex,
+        visible: &[JavaType],
+    ) -> Result<(), JavaError> {
+        for (parameter, variable) in parameters.iter().zip(variables) {
+            let bounds: Result<Vec<_>, _> = parameter
+                .bounds
+                .iter()
+                .map(|bound| self.resolve(bound, from, visible))
+                .collect();
+            if let JavaType::Variable(variable) = variable {
+                generics::set_bounds(variable.id, &bounds?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The type variables that code of a class can use, given those of the method.
+    fn visible_variables(
+        &self,
+        class: ClassIndex,
+        is_static: bool,
+        own: &[JavaType],
+    ) -> Vec<JavaType> {
+        let inherited = &self.list[class.0].parameters[..];
+        let inherited = if is_static { &[] } else { inherited };
+        own.iter().chain(inherited).copied().collect()
+    }
+
+    /// The type variables that the code of a method can use.
+    pub(crate) fn variables_of(&self, class: ClassIndex, method: &ast::Method) -> Vec<JavaType> {
+        let info = &self.list[class.0];
+        let mut sources = info.source.methods.iter();
+        let index = sources.position(|other| std::ptr::eq(other, method));
+        let own = index.map_or(&[][..], |index| &info.methods[index].variables);
+        self.visible_variables(class, method.is_static, own)
     }
 
     /// Finds the classes that a class extends and implements.
@@ -285,9 +415,28 @@ impl<'a> Classes<'a> {
             }
             interfaces.push(class);
         }
+        let variables = &self.list[index.0].parameters;
+        let mut supertypes = Vec::new();
+        match (&source.superclass, superclass) {
+            (Some(name), _) => supertypes.push(self.resolve(name, index, variables)?),
+            (None, Some(class)) if source.is_enum() => {
+                if let JavaType::Class(superclass) = self.raw_type(class) {
+                    supertypes.push(JavaType::Class(ClassType {
+                        arguments: types::intern_types(&[self.raw_type(index)]),
+                        ..superclass
+                    }));
+                }
+            }
+            (None, Some(class)) => supertypes.push(self.raw_type(class)),
+            (None, None) => {}
+        }
+        for name in &source.interfaces {
+            supertypes.push(self.resolve(name, index, variables)?);
+        }
         let class = &mut self.list[index.0];
         class.superclass = superclass;
         class.interfaces = interfaces;
+        class.supertypes = supertypes;
         Ok(())
     }
 
@@ -338,7 +487,11 @@ impl<'a> Classes<'a> {
             members += u32::from(member.is_some());
             fields.push(Field {
                 source: field,
-                ty: self.resolve(&field.ty, index)?,
+                ty: self.resolve(
+                    &field.ty,
+                    index,
+                    &self.visible_variables(index, field.is_static, &[]),
+                )?,
                 constant: None,
                 initial: None,
                 global: None,
@@ -355,7 +508,9 @@ impl<'a> Classes<'a> {
                     _ if method.is_abstract => Target::Function(Cell::new(None)),
                     ("units", _) => Target::Intrinsic(Intrinsic::Units),
                     ("unit", _) => Target::Intrinsic(Intrinsic::Unit),
-                    ("type_name" | "describe", _) => Target::Function(Cell::new(None)),
+                    ("type_name" | "describe" | "check_store", _) => {
+                        Target::Function(Cell::new(None))
+                    }
                     (_, Some(function)) => Target::Runtime(function),
                     _ => return method.position.unsupported("this native method"),
                 }
@@ -370,16 +525,23 @@ impl<'a> Classes<'a> {
                 Code::TypeName
             } else if method.body.is_none() && method.name == "describe" && is_library {
                 Code::Describe
+            } else if method.body.is_none() && method.name == "check_store" && is_library {
+                Code::CheckStore
             } else {
                 Code::Method(method)
             };
+            let outer = self.visible_variables(index, method.is_static, &[]);
+            let variables = self.declare_variables(&method.type_parameters, index, &outer)?;
+            let visible = self.visible_variables(index, method.is_static, &variables);
+            self.resolve_bounds(&method.type_parameters, &variables, index, &visible)?;
             let result = match &method.result {
-                Some(result) => Some(self.resolve(result, index)?),
+                Some(result) => Some(self.resolve(result, index, &visible)?),
                 None => None,
             };
             methods.push(Method {
                 name: &method.name,
-                parameters: self.resolve_parameters(&method.parameters, index)?,
+                variables,
+                parameters: self.resolve_parameters(&method.parameters, index, &visible)?,
                 result,
                 is_private: method.is_private,
                 is_static: method.is_static,
@@ -414,6 +576,7 @@ impl<'a> Classes<'a> {
         if constructors.is_empty() {
             constructors.push(Method {
                 name: &source.name,
+                variables: Vec::new(),
                 parameters: Vec::new(),
                 result: None,
                 is_private: false,
@@ -442,7 +605,12 @@ impl<'a> Classes<'a> {
     ) -> Result<Method<'a>, JavaError> {
         Ok(Method {
             name: &self.list[class.0].source.name,
-            parameters: self.resolve_parameters(&source.parameters, class)?,
+            variables: Vec::new(),
+            parameters: self.resolve_parameters(
+                &source.parameters,
+                class,
+                &self.list[class.0].parameters,
+            )?,
             result: None,
             is_private: source.is_private,
             is_static: false,
@@ -465,7 +633,7 @@ impl<'a> Classes<'a> {
         names: &[ast::TypeName],
         from: ClassIndex,
     ) -> Result<Vec<ClassIndex>, JavaError> {
-        let resolve = |name| match self.resolve(name, from)? {
+        let resolve = |name| match self.resolve(name, from, &[])? {
             JavaType::Class(class) if JavaType::Class(class).widens_to(self.throwable()) => {
                 Ok(ClassIndex(class.index as usize))
             }
@@ -500,23 +668,41 @@ impl<'a> Classes<'a> {
         &self,
         parameters: &[ast::Parameter],
         from: ClassIndex,
+        variables: &[JavaType],
     ) -> Result<Vec<JavaType>, JavaError> {
         parameters
             .iter()
-            .map(|parameter| self.resolve(&parameter.ty, from))
+            .map(|parameter| self.resolve(&parameter.ty, from, variables))
             .collect()
     }
 
-    /// Finds the type that a name in class `from` refers to.
+    /// Finds the type that a name in class `from` refers to, given the type variables that
+    /// can be used there.
     pub(crate) fn resolve(
         &self,
         name: &ast::TypeName,
         from: ClassIndex,
+        variables: &[JavaType],
     ) -> Result<JavaType, JavaError> {
-        let mut ty = match &name.base {
-            ast::BaseType::Basic(ty) => *ty,
-            ast::BaseType::Class(path) => match self.find_path(path, from) {
-                Some((class, count)) if count == path.len() => self.class_type(class),
+        let position = name.position;
+        let is_named = |ty: &&JavaType| {
+            matches!((ty, &name.base), (JavaType::Variable(variable), ast::BaseType::Class(path))
+                if *path == [variable.name])
+        };
+        let variable = variables.iter().find(is_named);
+        let mut ty = match (&name.base, variable) {
+            (_, Some(variable)) => *variable,
+            (ast::BaseType::Class(_), None)
+                if self.list[from.0].parameters.iter().any(|ty| is_named(&ty)) =>
+            {
+                return position
+                    .semantic("a static member cannot use the type variables of its class");
+            }
+            (ast::BaseType::Basic(ty), None) => *ty,
+            (ast::BaseType::Class(path), None) => match self.find_path(path, from) {
+                Some((class, count)) if count == path.len() => {
+                    self.with_arguments(name, class, from, variables)?
+                }
                 _ => {
                     return name
                         .position
@@ -524,6 +710,9 @@ impl<'a> Classes<'a> {
                 }
             },
         };
+        if name.arguments.is_some() && !matches!(ty, JavaType::Class(_)) {
+            return position.semantic(format!("`{ty}` does not take type arguments"));
+        }
         for _ in 0..name.dimensions {
             ty = match ty.array() {
                 Some(array) => array,
@@ -537,19 +726,77 @@ impl<'a> Classes<'a> {
         Ok(ty)
     }
 
+    /// The type of a class with the type arguments that a name has.
+    fn with_arguments(
+        &self,
+        name: &ast::TypeName,
+        class: ClassIndex,
+        from: ClassIndex,
+        variables: &[JavaType],
+    ) -> Result<JavaType, JavaError> {
+        let ty = self.raw_type(class);
+        let (Some(names), JavaType::Class(raw)) = (&name.arguments, ty) else {
+            return Ok(ty);
+        };
+        let count = self.list[class.0].source.type_parameters.len();
+        if names.len() != count {
+            return name.position.semantic(if count == 0 {
+                format!("`{ty}` does not take type arguments")
+            } else {
+                format!("`{ty}` needs {count} type arguments")
+            });
+        }
+        let mut arguments = Vec::new();
+        for argument in names {
+            let (name, wildcard) = match argument {
+                ast::TypeArgument::Any => {
+                    arguments.push(JavaType::any());
+                    continue;
+                }
+                ast::TypeArgument::Type(name) => (name, None),
+                ast::TypeArgument::Extends(name) => (name, Some(false)),
+                ast::TypeArgument::Super(name) => (name, Some(true)),
+            };
+            let ty = self.resolve(name, from, variables)?;
+            if !ty.is_reference() {
+                return name
+                    .position
+                    .semantic(format!("`{ty}` cannot be a type argument"));
+            }
+            arguments.push(match wildcard {
+                Some(is_super) => JavaType::wildcard(ty, is_super),
+                None => ty,
+            });
+        }
+        Ok(JavaType::Class(ClassType {
+            arguments: types::intern_types(&arguments),
+            ..raw
+        }))
+    }
+
+    /// The type of a class for code within it, where its type variables are the arguments.
     pub(crate) fn class_type(&self, class: ClassIndex) -> JavaType {
+        self.type_with(class, &self.list[class.0].parameters)
+    }
+
+    /// The type of a class without type arguments.
+    pub(crate) fn raw_type(&self, class: ClassIndex) -> JavaType {
+        self.type_with(class, &[])
+    }
+
+    fn type_with(&self, class: ClassIndex, arguments: &[JavaType]) -> JavaType {
         let index = u32::try_from(class.0).unwrap_or(u32::MAX);
         let info = &self.list[class.0];
         let is_final = info.source.is_final;
         let is_interface = info.source.is_interface;
-        let ty = ClassType::new(index, &info.name, &info.ancestors, is_interface, is_final);
+        let ty = ClassType::new(index, &info.name, arguments, is_interface, is_final);
         JavaType::Class(ty)
     }
 
     /// Describes the objects of all classes.
     pub(crate) fn heap_types(&self) -> Vec<HeapType> {
         types::heap_types(self.list.iter().enumerate().filter_map(|(index, class)| {
-            let JavaType::Class(ty) = self.class_type(ClassIndex(index)) else {
+            let JavaType::Class(ty) = self.raw_type(ClassIndex(index)) else {
                 return None;
             };
             let kind = if class.source.is_interface {
@@ -558,7 +805,7 @@ impl<'a> Classes<'a> {
                 HeapTypeKind::Object(self.members(ClassIndex(index)))
             };
             let supertypes = class.superclass.iter().chain(&class.interfaces);
-            let supertypes = supertypes.map(|&class| self.class_type(class).heap_type());
+            let supertypes = supertypes.map(|&class| self.raw_type(class));
             Some((ty, kind, supertypes.collect()))
         }))
     }
@@ -624,14 +871,19 @@ impl<'a> Classes<'a> {
             order.sort_by_key(|&other| (other != class, other.0 == 0));
         }
 
+        let viewer = class;
         let mut found: Vec<(ClassIndex, usize)> = Vec::new();
         for declaring in order {
             let info = &self.list[declaring.0];
             for (index, method) in info.methods.iter().enumerate() {
+                if method.name != name {
+                    continue;
+                }
+                let signature = self.signature(viewer, (declaring, index));
                 let is_inherited = declaring == class
                     || !(method.is_private || (method.is_static && info.source.is_interface));
                 let is_overridden = |&(class, index): &(ClassIndex, usize)| {
-                    self.list[class.0].methods[index].parameters == method.parameters
+                    self.signature(viewer, (class, index)) == signature
                 };
                 if method.name == name && is_inherited && !found.iter().any(is_overridden) {
                     found.push((declaring, index));
@@ -639,6 +891,17 @@ impl<'a> Classes<'a> {
             }
         }
         found
+    }
+
+    /// The parameter types of a method as a subclass sees it, which decide whether methods
+    /// override each other.
+    fn signature(&self, class: ClassIndex, method: (ClassIndex, usize)) -> Vec<JavaType> {
+        let declaring = u32::try_from(method.0.0).unwrap_or(u32::MAX);
+        let ty = self.class_type(class);
+        let view = |&parameter: &JavaType| {
+            generics::member_type(ty, declaring, parameter, Side::Out).erased()
+        };
+        self.method(method).parameters.iter().map(view).collect()
     }
 
     pub(crate) fn method(&self, (class, index): (ClassIndex, usize)) -> &Method<'a> {
@@ -649,12 +912,12 @@ impl<'a> Classes<'a> {
     pub(crate) fn implementation(
         &self,
         class: ClassIndex,
-        method: &Method<'_>,
+        method: (ClassIndex, usize),
     ) -> Option<(ClassIndex, usize)> {
-        let candidates = self.methods(class, method.name);
-        let is_same = |&candidate: &(ClassIndex, usize)| {
-            self.method(candidate).parameters == method.parameters
-        };
+        let candidates = self.methods(class, self.method(method).name);
+        let signature = self.signature(class, method);
+        let is_same =
+            |&candidate: &(ClassIndex, usize)| self.signature(class, candidate) == signature;
         let found = candidates.into_iter().find(is_same)?;
         let result = self.method(found);
         let is_unique = !self.list[found.0.0].source.is_interface
@@ -668,17 +931,18 @@ impl<'a> Classes<'a> {
         &self,
         class: ClassIndex,
         found: (ClassIndex, usize),
-        method: &Method<'_>,
+        method: (ClassIndex, usize),
     ) -> bool {
+        let signature = self.signature(class, method);
         let declares = |&interface: &ClassIndex| {
             let info = &self.list[interface.0];
-            let is_same = |other: &Method<'_>| {
-                other.name == method.name
-                    && other.parameters == method.parameters
+            let is_same = |(index, other): (usize, &Method<'_>)| {
+                other.name == self.method(method).name
+                    && self.signature(class, (interface, index)) == signature
                     && !other.is_static
                     && !other.is_private
             };
-            info.source.is_interface && info.methods.iter().any(is_same)
+            info.source.is_interface && info.methods.iter().enumerate().any(is_same)
         };
         let ancestors = self.list[class.0].ancestors.iter();
         let declaring: Vec<_> = ancestors
@@ -695,6 +959,31 @@ impl<'a> Classes<'a> {
         })
     }
 
+    /// Checks the type arguments in the declarations of a class and its members.
+    fn check_declared_types(&self, index: ClassIndex) -> Result<(), JavaError> {
+        let class = &self.list[index.0];
+        if class.is_library {
+            return Ok(());
+        }
+        for &ty in &class.supertypes {
+            check_bounds(ty, class.source.position)?;
+        }
+        for field in &class.fields {
+            check_bounds(field.ty, field.source.ty.position)?;
+        }
+        for (method, source) in class.methods.iter().zip(&class.source.methods) {
+            for &ty in method.parameters.iter().chain(&method.result) {
+                check_bounds(ty, source.position)?;
+            }
+        }
+        for (method, source) in class.constructors.iter().zip(&class.source.constructors) {
+            for &ty in &method.parameters {
+                check_bounds(ty, source.position)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the rules for methods that override others, and that a class which is
     /// not abstract implements all abstract methods.
     fn check_overrides(&self, index: ClassIndex) -> Result<(), JavaError> {
@@ -705,24 +994,36 @@ impl<'a> Classes<'a> {
                 .iter()
                 .map(|&ancestor| ClassIndex(ancestor as usize))
         };
-        for (method, source) in class.methods.iter().zip(&class.source.methods) {
+        let own_type = self.class_type(index);
+        for (own, (method, source)) in class.methods.iter().zip(&class.source.methods).enumerate() {
+            let signature = self.signature(index, (index, own));
             let mut is_overriding = false;
             for (inherited, inherited_source) in ancestors().flat_map(|ancestor| {
                 let info = &self.list[ancestor.0];
-                info.methods.iter().map(move |method| (method, info))
+                let methods = info.methods.iter().enumerate();
+                methods.map(move |(position, method)| (method, (ancestor, position)))
             }) {
+                let (declaring, _) = inherited_source;
                 let is_same = inherited.name == method.name
-                    && inherited.parameters == method.parameters
+                    && self.signature(index, inherited_source) == signature
                     && !inherited.is_private
                     && !(method.is_private && method.is_static);
                 if !is_same || class.is_library {
                     continue;
                 }
                 is_overriding = true;
-                let widens = match (method.result, inherited.result) {
+                // The variables of both methods correspond by position.
+                let variables = generics::pair(&inherited.variables, &method.variables);
+                let declaring_number = u32::try_from(declaring.0).unwrap_or(u32::MAX);
+                let inherited_result = inherited.result.map(|ty| {
+                    generics::member_type(own_type, declaring_number, ty, Side::Out)
+                        .substitute(&variables, Side::Out)
+                });
+                let widens = match (method.result, inherited_result) {
                     (Some(result), Some(inherited)) => {
                         result == inherited
                             || (result.is_reference() && result.widens_to(inherited))
+                            || result.erased() == inherited.erased()
                     }
                     (result, inherited) => result == inherited,
                 };
@@ -736,7 +1037,7 @@ impl<'a> Classes<'a> {
                 {
                     return source.position.semantic(format!(
                         "method `{}` cannot throw `{}`, because the one in `{}` does not",
-                        method.name, self.list[class.0].name, inherited_source.name
+                        method.name, self.list[class.0].name, self.list[declaring.0].name
                     ));
                 }
                 let problem = if inherited.is_static != method.is_static {
@@ -768,19 +1069,25 @@ impl<'a> Classes<'a> {
                 ));
             }
         }
-        for method in ancestors().flat_map(|ancestor| &self.list[ancestor.0].methods) {
+        let inherited = || {
+            ancestors().flat_map(|ancestor| {
+                let methods = 0..self.list[ancestor.0].methods.len();
+                methods.map(move |position| (ancestor, position))
+            })
+        };
+        for position in inherited() {
+            let method = self.method(position);
             let is_default = !method.is_abstract && !method.is_static && !method.is_private;
+            if !is_default {
+                continue;
+            }
+            let signature = self.signature(index, position);
             let candidates = self.methods(index, method.name).into_iter();
-            let found = candidates
-                .filter(|&candidate| self.method(candidate).parameters == method.parameters)
-                .find(|&(declaring, _)| declaring != index);
-            let is_own = class
-                .methods
-                .iter()
-                .any(|own| own.name == method.name && own.parameters == method.parameters);
-            if let Some(found) = found.filter(|_| is_default && !is_own)
+            let mut same =
+                candidates.filter(|&candidate| self.signature(index, candidate) == signature);
+            if let Some(found) = same.next().filter(|&(declaring, _)| declaring != index)
                 && self.list[found.0.0].source.is_interface
-                && self.has_other_default(index, found, method)
+                && self.has_other_default(index, found, position)
             {
                 return class.source.position.semantic(format!(
                     "`{}` inherits different methods `{}` and must override them",
@@ -791,8 +1098,9 @@ impl<'a> Classes<'a> {
         if class.source.is_abstract {
             return Ok(());
         }
-        for method in ancestors().flat_map(|ancestor| &self.list[ancestor.0].methods) {
-            if method.is_abstract && self.implementation(index, method).is_none() {
+        for position in inherited() {
+            let method = self.method(position);
+            if method.is_abstract && self.implementation(index, position).is_none() {
                 return class.source.position.semantic(format!(
                     "class `{}` must be abstract or implement the method `{}`",
                     class.source.name, method.name
@@ -846,6 +1154,31 @@ impl<'a> Classes<'a> {
             _ => "java.lang.",
         };
         format!("{package}{}", info.name.replace('.', "$"))
+    }
+
+    /// The name of a class or array type at run time.
+    pub(crate) fn name_of(&self, ty: JavaType) -> String {
+        match ty {
+            JavaType::Class(class) => self.runtime_name(ClassIndex(class.index as usize)),
+            JavaType::String => "java.lang.String".to_owned(),
+            JavaType::Array(..) => {
+                let element = ty.element().unwrap_or(ty);
+                let code = match element {
+                    JavaType::Boolean => "Z",
+                    JavaType::Byte => "B",
+                    JavaType::Short => "S",
+                    JavaType::Char => "C",
+                    JavaType::Int => "I",
+                    JavaType::Long => "J",
+                    JavaType::Float => "F",
+                    JavaType::Double => "D",
+                    JavaType::Array(..) => return format!("[{}", self.name_of(element)),
+                    _ => return format!("[L{};", self.name_of(element)),
+                };
+                format!("[{code}")
+            }
+            _ => ty.to_string(),
+        }
     }
 
     /// Whether creating an object of a class involves running a constructor.
@@ -993,6 +1326,14 @@ impl<'a> Classes<'a> {
         }))
     }
 
+    /// Remembers that the program creates arrays of a type.
+    pub(crate) fn note_array(&self, ty: JavaType) {
+        let mut arrays = self.arrays.borrow_mut();
+        if !arrays.contains(&ty) {
+            arrays.push(ty);
+        }
+    }
+
     fn request(&self, class: ClassIndex, code: Code<'a>) -> FunctionIndex {
         let mut functions = self.functions.borrow_mut();
         functions.push((class, code));
@@ -1111,8 +1452,10 @@ fn require_new(methods: &[Method<'_>], position: Position) -> Result<(), JavaErr
     let Some((last, others)) = methods.split_last() else {
         return Ok(());
     };
-    let is_same =
-        |other: &Method<'_>| other.name == last.name && other.parameters == last.parameters;
+    let erased = |method: &Method<'_>| -> Vec<JavaType> {
+        method.parameters.iter().map(|ty| ty.erased()).collect()
+    };
+    let is_same = |other: &Method<'_>| other.name == last.name && erased(other) == erased(last);
     if others.iter().any(is_same) {
         return position.semantic(format!(
             "method `{}` is already defined with the same parameter types",

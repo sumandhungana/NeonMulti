@@ -2,13 +2,18 @@
 
 use neon_hir as hir;
 use neon_hir::LocalId;
+use neon_nir::{FieldIndex, IntPredicate, Type};
 
 use crate::ast::{Expression, ExpressionKind};
 use crate::check::{Blank, MethodChecker, Name, Place, Result, Variable, call_statement};
 use crate::classes::ClassIndex;
 use crate::error::Position;
-use crate::types::JavaType;
-use crate::values::{array_get, array_length, convert, expression, sequence};
+use crate::generics::{Side, member_type};
+use crate::types::{JavaType, OBJECT};
+use crate::values::{
+    array_get, array_length, array_set, as_type, compare, constant, convert, expression, sequence,
+    type_index,
+};
 impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Prepares the final fields that the constructor has to assign.
     pub(crate) fn declare_blank_fields(&mut self) {
@@ -191,6 +196,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         name: &str,
     ) -> Result<(JavaType, hir::Expression)> {
         let mut statements = Vec::new();
+        let ty = self.with_field(ty, name);
         if let JavaType::Class(class) = ty {
             let (declaring, index) =
                 self.accessible_field(ClassIndex(class.index as usize), name, position)?;
@@ -203,11 +209,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 statements.push(hir::Statement::Expression(value));
                 return Ok((ty, sequence(statements, self.initialized(variable, field))));
             };
-            let field = field.ty;
+            let declared = field.ty;
+            let field = self.field_type(ty, declaring, declared, Side::Out);
             let object = self.hold(ty, value, &mut statements);
             statements.push(self.check_null(&object)?);
             let kind = hir::ExpressionKind::GetField(Box::new(object), member);
-            return Ok((field, sequence(statements, expression(field.nir(), kind))));
+            let value = self.refine(expression(declared.nir(), kind), declared, field);
+            return Ok((field, sequence(statements, value)));
         }
         if ty.element().is_none() || name != "length" {
             return position.semantic(format!("{ty} has no field `{name}`"));
@@ -216,6 +224,55 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         statements.push(self.check_null(&array)?);
         let length = array_length(array);
         Ok((JavaType::Int, sequence(statements, length)))
+    }
+
+    /// The type to look for a field in: the type itself or, for a type variable, the first bound
+    /// that has the field.
+    fn with_field(&self, ty: JavaType, name: &str) -> JavaType {
+        let bounds = ty.bounds();
+        let has_field = |ty: &JavaType| match ty {
+            JavaType::Class(class) => {
+                let class = ClassIndex(class.index as usize);
+                self.classes.find_field(class, name).is_some()
+            }
+            _ => false,
+        };
+        let mut found = bounds.iter().map(|&bound| self.with_field(bound, name));
+        found.find(has_field).unwrap_or(ty)
+    }
+
+    /// The type of a field for an object of a type, given the one that its class declares.
+    fn field_type(
+        &self,
+        object: JavaType,
+        declaring: ClassIndex,
+        declared: JavaType,
+        side: Side,
+    ) -> JavaType {
+        let number = u32::try_from(declaring.0).unwrap_or(u32::MAX);
+        member_type(object, number, declared, side)
+    }
+
+    /// Creates the assignment of an object's field, whose class declares it as `declared`. It
+    /// produces the new value.
+    fn set_field(
+        &mut self,
+        object: hir::Expression,
+        member: FieldIndex,
+        declared: JavaType,
+        ty: JavaType,
+        value: hir::Expression,
+    ) -> hir::Expression {
+        let kind = |value| hir::ExpressionKind::SetField(Box::new(object), member, Box::new(value));
+        if declared.nir() == ty.nir() {
+            return expression(ty.nir(), kind(value));
+        }
+        let mut statements = Vec::new();
+        let value = self.hold(ty, value, &mut statements);
+        let stored = as_type(value.clone(), declared);
+        let assignment = expression(declared.nir(), kind(stored));
+        statements.push(hir::Statement::Expression(assignment));
+        sequence(statements, value)
     }
 
     /// The position of a field if an expression is `this.name`. Such fields follow
@@ -235,7 +292,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Checks that a variable has a value and returns an expression for it, which
     /// expects its class to be initialized.
     pub(crate) fn read(
-        &self,
+        &mut self,
         variable: Variable,
         path: &[String],
         position: Position,
@@ -265,7 +322,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let name = path.join(".");
             return position.semantic(format!("field `{name}` is used before it is initialized"));
         }
-        let ty = field.ty;
+        let declared = field.ty;
+        let ty = match variable {
+            Variable::Member(..) => {
+                let own = self.classes.class_type(self.class);
+                self.field_type(own, class, declared, Side::Out)
+            }
+            _ => declared,
+        };
         if let Some(value) = &field.constant {
             return Ok((ty, expression(ty.nir(), value.clone())));
         }
@@ -285,7 +349,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             // Only seen while looking for constants, which ignores errors.
             (None, None) => return position.semantic("this field is not constant"),
         };
-        Ok((ty, expression(ty.nir(), kind)))
+        let value = self.refine(expression(declared.nir(), kind), declared, ty);
+        Ok((ty, value))
     }
 
     /// Checks that code which creates the constants of an enum does not use its static
@@ -355,7 +420,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             Variable::Static(class, index) | Variable::Member(class, index) => {
                 let field = &self.classes.list[class.0].fields[index];
-                (field.source.is_final, field.ty)
+                let own = self.classes.class_type(self.class);
+                let ty = if field.member.is_some() {
+                    self.field_type(own, class, field.ty, Side::In)
+                } else {
+                    field.ty
+                };
+                (field.source.is_final, ty)
             }
         };
         Ok((
@@ -376,6 +447,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         name: &str,
         before: &mut Vec<hir::Statement>,
     ) -> Result<(Place, JavaType)> {
+        let ty = self.with_field(ty, name);
         let JavaType::Class(class) = ty else {
             return position.semantic(if ty.element().is_some() && name == "length" {
                 "the length of an array cannot be assigned".to_owned()
@@ -389,7 +461,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return position.semantic(format!("cannot assign the final variable `{name}`"));
         }
         let field = &self.classes.list[declaring.0].fields[index];
-        let field_type = field.ty;
+        let declared = field.ty;
         let Some(member) = field.member else {
             before.push(hir::Statement::Expression(object));
             let variable = Variable::Static(declaring, index);
@@ -397,10 +469,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 variable,
                 final_name: None,
             };
-            return Ok((place, field_type));
+            return Ok((place, declared));
         };
         let object = self.hold(ty, object, before);
-        Ok((Place::Member(object, member), field_type))
+        let field_type = self.field_type(ty, declaring, declared, Side::In);
+        Ok((Place::Member(object, member, declared), field_type))
     }
 
     /// Checks an array and an index and holds both in variables. Returns the type of
@@ -441,7 +514,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         value: hir::Expression,
         position: Position,
     ) -> Result<hir::Expression> {
-        let kind = match place {
+        match place {
             Place::Variable {
                 variable,
                 final_name,
@@ -449,17 +522,47 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 if let Some(name) = final_name {
                     self.assign_blank(variable, &name, position)?;
                 }
-                return self.store(variable, ty, value, false, position);
+                self.store(variable, ty, value, false, position)
             }
-            Place::Member(object, member) => {
-                hir::ExpressionKind::SetField(Box::new(object), member, Box::new(value))
+            Place::Member(object, member, declared) => {
+                Ok(self.set_field(object, member, declared, ty, value))
             }
             Place::Element(array, index) => {
-                let index = Box::new(convert(index, JavaType::Int, JavaType::Long));
-                hir::ExpressionKind::ArraySet(Box::new(array), index, Box::new(value))
+                let mut statements = Vec::new();
+                let value = self.hold(ty, value, &mut statements);
+                statements.extend(self.check_store(&array, &value, ty));
+                let index = convert(index, JavaType::Int, JavaType::Long);
+                statements.push(array_set(array, index, value.clone(), ty));
+                Ok(sequence(statements, value))
             }
-        };
-        Ok(expression(ty.nir(), kind))
+        }
+    }
+
+    /// Creates a statement that throws if an array cannot hold a value, because it was created
+    /// for a subclass of its static element type `ty`.
+    fn check_store(
+        &self,
+        array: &hir::Expression,
+        value: &hir::Expression,
+        ty: JavaType,
+    ) -> Option<hir::Statement> {
+        if !ty.has_subtypes() {
+            return None;
+        }
+        let kind = hir::ExpressionKind::TypeOf(Box::new(array.clone()));
+        let index = expression(Type::I32, kind);
+        let is_other = compare(IntPredicate::Ne, index, type_index(ty.array()?));
+        let null = constant(ty.zero());
+        let is_object = compare(IntPredicate::Ne, value.clone(), null);
+        let condition = hir::ExpressionKind::And(Box::new(is_other), Box::new(is_object));
+        let arguments = [array, value].map(|value| as_type(value.clone(), OBJECT));
+        let types = [OBJECT; 2];
+        let check = self.library_call("$Type", "check_store", &types, arguments.into());
+        Some(hir::Statement::If {
+            condition: expression(Type::Bool, condition),
+            then_body: vec![hir::Statement::Expression(check)],
+            else_body: Vec::new(),
+        })
     }
 
     /// Checks an assignment without an operator.
@@ -484,7 +587,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
             }
             Place::Variable { .. } => {}
-            Place::Member(object, _) => {
+            Place::Member(object, ..) => {
                 value = self.hold(ty, value, &mut before);
                 before.push(self.check_null(object)?);
             }
@@ -529,10 +632,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let stored = self.store(variable, ty, value, is_exchange, position)?;
                 return Ok((ty, sequence(before, self.initialized(variable, stored))));
             }
-            Place::Member(object, member) => {
+            Place::Member(object, member, declared) => {
                 before.push(self.check_null(object)?);
                 let kind = hir::ExpressionKind::GetField(Box::new(object.clone()), *member);
-                expression(ty.nir(), kind)
+                let declared = *declared;
+                self.refine(expression(declared.nir(), kind), declared, ty)
             }
             Place::Element(array, index) => {
                 before.extend(self.check_element(array, index)?);
@@ -582,19 +686,21 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             Variable::Member(class, index) => {
                 let this = Box::new(self.this(position)?);
+                let declared = self.classes.list[class.0].fields[index].ty;
                 let Some(member) = self.classes.list[class.0].fields[index].member else {
                     return Ok(*value);
                 };
                 if is_exchange {
                     let mut statements = Vec::new();
                     let previous = hir::ExpressionKind::GetField(this.clone(), member);
-                    let previous = expression(ty.nir(), previous);
+                    let previous = expression(declared.nir(), previous);
+                    let previous = self.refine(previous, declared, ty);
                     let previous = self.hold(ty, previous, &mut statements);
-                    let kind = hir::ExpressionKind::SetField(this, member, value);
-                    statements.push(hir::Statement::Expression(expression(ty.nir(), kind)));
+                    let assignment = self.set_field(*this, member, declared, ty, *value);
+                    statements.push(hir::Statement::Expression(assignment));
                     return Ok(sequence(statements, previous));
                 }
-                hir::ExpressionKind::SetField(this, member, value)
+                return Ok(self.set_field(*this, member, declared, ty, *value));
             }
         };
         Ok(expression(ty.nir(), kind))

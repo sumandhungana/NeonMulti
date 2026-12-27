@@ -27,6 +27,8 @@ To install and use it, see [getting-started.md](getting-started.md).
   and `printStackTrace`; the common exceptions of `java.lang`, and `IOException`,
   `UncheckedIOException`, `FileNotFoundException`, `NoSuchElementException`,
   `InputMismatchException`, `ConcurrentModificationException` and `EmptyStackException`.
+- Generic classes, interfaces, records and methods, with bounds, wildcards, raw types, `<>`
+  and inferred type arguments; `Comparable`.
 - Automatic conversion between primitive types and their classes, as in `Object o = 1`,
   with the same shared objects for small numbers as in Java; the values, comparisons and
   hash codes of `Integer`, `Double` and the others, and `Number`.
@@ -42,7 +44,7 @@ To install and use it, see [getting-started.md](getting-started.md).
   `replace`, `repeat`, `concat`, `toUpperCase`, `toLowerCase`, `toCharArray` and
   `String.valueOf`; `new String` of a string or `char[]`.
 - Arrays of primitive types, strings and objects, with up to 8 dimensions: `new`, `{...}`,
-  `length`, and `for` over their elements.
+  `length`, `for` over their elements, and their use as arrays of a superclass.
 - Program arguments: `neon run Main.java first second`.
 - All eight primitive types, `var` and `final`, every operator on them, implicit
   and explicit conversions, constant expressions.
@@ -68,8 +70,11 @@ Everything else is reported as "not supported yet" with its position.
 - **Memory is never freed.** Programs that keep creating strings or arrays run out of
   it eventually; see [ADR 11](adr/0011-allocate-without-freeing.md).
 - A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
-  not name the modules of the classes. Arrays are only called `array` in messages.
-- Arrays of a class cannot be converted to arrays of its superclass.
+  not name the modules of the classes.
+- Generic constructors and the types of members of generic classes, as in `A<B>.C`, are
+  missing. A few calls need explicit type arguments that Java can infer.
+- An object of a wrong class in a generic one, which takes an unchecked conversion, can be
+  noticed when it is read as an `Object`, where Java does not mind.
 - An `Object` cannot be compared to a number with `==` without a cast.
 - Text joined from constant floating-point numbers, as in `"v" + 1.5`, is not a constant
   expression. It cannot be a `case` label, and `==` can differ.
@@ -102,7 +107,7 @@ Everything else is reported as "not supported yet" with its position.
 | J4c (done) | Enums, records, `static` blocks, varargs | - |
 | J5 (done) | `throw`, `try`, `catch`, stack traces | Exceptions in HIR |
 | J6a (done) | Numbers and other primitive values as objects | J4 |
-| J6b | Generic classes and methods | J6a |
+| J6b (done) | Generic classes and methods | J6a |
 | J6c | Lambdas, method references, anonymous classes | J6b |
 | J6d | Core collections, and `for` over them | J5 and J6b |
 

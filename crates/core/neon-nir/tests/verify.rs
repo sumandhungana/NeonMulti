@@ -494,6 +494,20 @@ fn checks_constant_arrays() {
 }
 
 #[test]
+fn arrays_only_extend_arrays_with_the_same_elements() {
+    let mut module = Module::new("m");
+    let id = HeapTypeId::from_raw;
+    module.add_heap_type(HeapType::array("A", I32));
+    module.add_heap_type(HeapType::array("B", I32).extends([id(0)]));
+    module.add_heap_type(HeapType::array("C", Type::I64).extends([id(0)]));
+    module.add_heap_type(HeapType::opaque("D").extends([id(0)]));
+    assert_eq!(
+        errors_in(&module),
+        [E::InvalidSupertype(id(0)), E::InvalidSupertype(id(0))]
+    );
+}
+
+#[test]
 fn rejects_invalid_supertypes() {
     let mut module = Module::new("m");
     let id = HeapTypeId::from_raw;

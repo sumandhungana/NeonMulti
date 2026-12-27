@@ -56,7 +56,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             match piece {
                 Piece::Text(units) if units.is_empty() => {}
                 Piece::Text(units) => calls.push(print_text(&units)),
-                Piece::Value(mut ty, mut value) => {
+                Piece::Value(ty, mut value) => {
+                    let mut ty = ty.erased();
                     if matches!(ty, JavaType::Class(_)) {
                         value = self.text_of(ty, value, position)?;
                         ty = JavaType::String;
@@ -159,6 +160,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         value: hir::Expression,
         position: Position,
     ) -> Result<hir::Expression> {
+        let ty = ty.erased();
         let (function, value) = match ty {
             JavaType::Float => (&runtime::JAVA_TEXT_F32, value),
             JavaType::Double => (&runtime::JAVA_TEXT_F64, value),

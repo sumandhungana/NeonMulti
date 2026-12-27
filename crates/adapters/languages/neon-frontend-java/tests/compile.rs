@@ -857,10 +857,6 @@ fn compiles_calls_to_a_choice_only_where_there_is_one() {
 fn reports_unsupported_features_instead_of_guessing() {
     for (statements, about) in [
         ("Thread s = null;", "the class `Thread`"),
-        (
-            "Object[] o = new String[1];",
-            "converting String[] to Object[]",
-        ),
         ("b = \"\" instanceof T(int x);", "record patterns"),
         (
             "int[] a = {}; System.out.println(a);",
@@ -874,6 +870,10 @@ fn reports_unsupported_features_instead_of_guessing() {
         ("\"a\".split(\",\");", "the method `String.split`"),
         ("i = $String.units(\"\");", "the method `$String.units`"),
         ("new Thread();", "the class `Thread`"),
+        (
+            "java.util.List<String> s = null;",
+            "the class `java.util.List`",
+        ),
         ("new T() { };", "anonymous classes"),
         ("new String(i, l);", "`new String(int, long)`"),
         (
@@ -882,7 +882,6 @@ fn reports_unsupported_features_instead_of_guessing() {
         ),
         ("new T().getClass();", "the method `T.getClass`"),
         ("int[][][][][][][][][] a;", "this many dimensions"),
-        ("java.util.List<String> s = null;", "generic types"),
         ("d = Math.random();", "the method `Math.random`"),
         (
             "i = Integer.parseInt(1);",
@@ -915,13 +914,12 @@ fn reports_unsupported_features_instead_of_guessing() {
             "class T { void f() throws java.sql.SQLException {} }",
             "the class `java.sql.SQLException`",
         ),
-        ("class T implements Comparable<T> {}", "generic types"),
         ("@Test class T {}", "the annotation `@Test`"),
         ("sealed class T {}", "sealed classes"),
         ("class T { { } }", "initializer blocks without `static`"),
+        ("class T { <A> T(A a) {} }", "generic constructors"),
         ("class T { static native void f(); }", "`native`"),
         ("class T { class U {} }", "inner classes"),
-        ("record T<A>(A a) {}", "generic classes"),
         (
             "class T { void f() { record U(int a) {} } }",
             "local classes",
@@ -942,15 +940,6 @@ fn reports_unsupported_features_instead_of_guessing() {
         (
             "class T { boolean f(Object o) { return o == 1; } }",
             "comparing Object to int",
-        ),
-        // Java would pass the array on, not put it into another one.
-        (
-            "class T { static void f(Object... s) { f(new String[1]); } }",
-            "the method `T.f(String[])`",
-        ),
-        (
-            "class T { static void f(Object s) {} static void f(Object[] s) { f(new String[1]); } }",
-            "the method `T.f(String[])`",
         ),
         ("import org.example.Thing; class T {}", "imports"),
         (
@@ -1274,6 +1263,169 @@ fn rejects_invalid_boxing() {
         ("i = b ? 1 : \"a\";", "cannot convert Object to int"),
     ] {
         assert_rejected(compile_body(statements), Semantic, about);
+    }
+}
+
+#[test]
+fn accepts_generics() {
+    assert_accepted(&[
+        "class T<A, C extends A> { A a; C c; A f() { return c; } <D extends C> A g(D d) { return d; } }",
+        "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { B<String> b = new B<>(); String f() { b.set(null); return b.get() + b.x.length(); } B<B<String>> n = new B<B<String>>(b); int g() { return n.get().get().length() >> 1 >>> 1; } }",
+        "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B<?> a, B<? extends Number> b, B<? super Integer> c) { Object o = a.get(); Number n = b.x; c.set(1); o = c.get(); a.set(null); a = b; b = new B<Integer>(); c = new B<Object>(); } }",
+        "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { B<Number> f() { B<Number> b = new B<>(1); b = B.of(1); b = B.<Number>of(1); return true ? new B<>(2) : B.of(2.5); } void g(B<Number> b) { g(new B<>(1)); g(B.of(1)); g(new B<>()); } }",
+        "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B b) { B<String> s = b; b.set(1); b = s; Object o = b.get(); String[] a = {\"a\"}; } boolean g(Object o) { return o instanceof B<?> b && b.get() == null || o instanceof B; } }",
+        "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class C<Z> extends B<Z[]> { Z first() { return x[0]; } } class D extends C<Integer> { int f() { return first() + get()[1] + x.length; } @Override Integer[] get() { return super.get(); } }",
+        "class T<A> { A[] a; @SuppressWarnings(\"unchecked\") T(int n) { a = (A[]) new Object[n]; } static <X> X id(X x) { return x; } int f() { int i = id(1) + T.<Integer>id(2); long l = id(3); return i; } A last(A... all) { return all[all.length - 1]; } }",
+        "interface I<A> { A f(A a); } class T implements I<String> { public String f(String s) { return s; } } class U<Q> implements I<Q> { public Q f(Q q) { return q; } } class V { I<String> i = new T(), j = new U<>(); I<Integer>[] k = new I[2]; }",
+        "class T implements Comparable<T> { public int compareTo(T t) { return 0; } static <A extends Comparable<A>> A max(A a, A b) { return a.compareTo(b) > 0 ? a : b; } T f() { return max(this, max(this, null)); } int g() { return max(1, 2) + max(\"a\", \"b\").length(); } }",
+        "interface M { <R> R pick(R a, R b); } class T implements M { public <S> S pick(S a, S b) { return a; } Object f() { return pick(1, \"a\"); } String g() { return pick(\"a\", null); } }",
+        "class T { static <A extends RuntimeException> void f(A a) { throw a; } static <A, C extends A> A up(C c) { return c; } Object o = up(\"a\"); Number n = up(1); }",
+        "record P<A extends Comparable<A>, C>(A a, C c) { P { a.compareTo(a); } <D> P<A, D> with(D d) { return new P<>(a, d); } } class T { int f(P<String, Integer> p) { return p.a().length() + p.c() + p.with('c').c(); } }",
+        "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { boolean f(B<Integer> a) { int i = 1; i += a.get(); a.x++; a.x += 2; return i < a.x && a.get() > i || a.x == 3; } void g(B<Integer> a) { for (int i = a.x; i < a.get(); i++) { } } }",
+        "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f() { super.toString(); } static Object g(B<? extends B<? extends Number>> b) { return b.get().get().intValue(); } static void h() { g(new B<B<Integer>>()); } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_generics() {
+    for (source, about) in [
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { B<String> b = new B<Integer>(); }",
+            "cannot convert B<Integer> to B<String>",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { B<Object> b = new B<String>(); }",
+            "cannot convert B<String> to B<Object>",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B<String> b) { b.set(1); } }",
+            "no accessible method",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { int f(B<String> b) { return b.get(); } }",
+            "cannot convert String to int",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B<? extends Number> b) { b.set(1); } }",
+            "no accessible method",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { Integer f(B<? super Integer> b) { return b.get(); } }",
+            "cannot convert Object to Integer",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B<?> b) { b.x = 1; } }",
+            "cannot convert int to",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { B<int> b; }",
+            "cannot be a type argument",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { B<String, String> b; }",
+            "needs 1 type arguments",
+        ),
+        ("class T { T<String> t; }", "does not take type arguments"),
+        (
+            "class T { String<String> t; }",
+            "does not take type arguments",
+        ),
+        (
+            "class T<A> { static A a; }",
+            "cannot use the type variables",
+        ),
+        (
+            "class T<A> { static A f() { return null; } }",
+            "cannot use the type variables",
+        ),
+        (
+            "class T<A> { A f() { return new A(); } }",
+            "cannot create objects of the variable",
+        ),
+        (
+            "class T<A> { A[] f() { return new A[1]; } }",
+            "cannot create arrays of the generic type",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { Object o = new B<String>[1]; }",
+            "cannot create arrays of the generic type",
+        ),
+        ("class T<A, A> { }", "already defined"),
+        (
+            "class T<A extends Number> { T<String> t; }",
+            "not within the bounds",
+        ),
+        (
+            "class T<A extends Number> { void f() { new T<String>(); } }",
+            "not within the bounds",
+        ),
+        (
+            "class T { static <A extends Number> void f(A a) { f(\"a\"); } }",
+            "no accessible method",
+        ),
+        (
+            "class T { static <A extends Comparable<A>> void f(A a) { f(new Object()); } }",
+            "no accessible method",
+        ),
+        (
+            "class T { static <A> A f(A a) { return 1; } }",
+            "cannot convert int to A",
+        ),
+        (
+            "class T { static <A> int f(A a) { return a.length(); } }",
+            "has no method `length`",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { boolean f(Object o) { return o instanceof B<String>; } }",
+            "cannot safely be tested",
+        ),
+        (
+            "class T<A> { boolean f(Object o) { return o instanceof A; } }",
+            "cannot safely be tested",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B<String> a) {} void f(B<Integer> a) {} }",
+            "already defined",
+        ),
+        (
+            "interface I<A> { void f(A a); } class T implements I<String> { public void f(Object... o) {} }",
+            "implement the method `f`",
+        ),
+        (
+            "interface I<A> { A f(); } class T implements I<String> { public Integer f() { return 1; } }",
+            "result types",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { B<Integer> f(B<String> b) { return (B<Integer>) b; } }",
+            "cannot convert B<String> to B<Integer>",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { void f(B<Number> b) { f(B.of(\"a\")); } }",
+            "no accessible method",
+        ),
+        (
+            "class B<X> { X x; B() {} B(X x) { this.x = x; } X get() { return x; } void set(X x) { this.x = x; } static <Y> B<Y> of(Y y) { return new B<>(y); } } class T { Object o = new B<?>(); }",
+            "which has a wildcard",
+        ),
+        (
+            "class T { Object o = new T<>(); }",
+            "does not take type arguments",
+        ),
+        (
+            "class T { static <A> A f() { return null; } int g() { return T.<String>f(); } }",
+            "cannot convert String to int",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    for (source, about) in [
+        ("class T<> { }", "expected a name"),
+        ("class T<A { }", "expected `>`"),
+        ("enum T<A> { X }", "cannot have type parameters"),
+        ("class T { <A> int x; }", "expected `(`"),
+        ("class T { T<String x; }", "expected `>`"),
+    ] {
+        assert_rejected(compile_file(source), Syntax, about);
     }
 }
 
@@ -1637,6 +1789,11 @@ fn damaged_source_never_panics() {
         a: while (n > 0) { try { if (n == 1) break; if (n == 2) continue a; if (n == 3) return n; throw new X(null); } \
         catch (final X | IllegalStateException e) { throw e; } catch (Error e) { n--; } finally { n -= 2; } } \
         try { f(1); } finally { n = 0; } throw new IOException(\"\" + n); } }",
+    );
+    check_damaged(
+        "class G<A extends Comparable<? super A>, B> implements I<A> { A[] a; B b; <C extends A> G<C, B> f(G<? extends A, ?> g, C c) { \
+        G<G<A, B>, I<A>[]> n = null; A x = (A) g.a[0]; if (x.compareTo(c) < 1 >> 2) return new G<>(); return G.<G<C, B>>id(null); } \
+        static <T> T id(T t) { return t; } public int compareTo(I<A> i) { return b == i ? 1 : 0; } } interface I<T> extends Comparable<I<T>> { }",
     );
     let source = "package p; import java.util.*; /* c */ public class T { static int f(final int a) \
         { int x = 0x1F, y; a: for (int i = 0; i < 9; i++) { if (i == 3) continue a; x += i / a; } \

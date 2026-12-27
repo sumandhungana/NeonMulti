@@ -16,8 +16,27 @@ pub(crate) struct File {
 pub(crate) struct TypeName {
     pub(crate) position: Position,
     pub(crate) base: BaseType,
+    /// The type arguments, or an empty list for `<>`.
+    pub(crate) arguments: Option<Vec<TypeArgument>>,
     /// How many `[]` follow.
     pub(crate) dimensions: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TypeArgument {
+    Type(TypeName),
+    /// `?`
+    Any,
+    Extends(TypeName),
+    Super(TypeName),
+}
+
+/// The declaration of a type variable.
+#[derive(Debug)]
+pub(crate) struct TypeParameter {
+    pub(crate) name: String,
+    pub(crate) position: Position,
+    pub(crate) bounds: Vec<TypeName>,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +52,7 @@ pub(crate) struct Class {
     pub(crate) name: String,
     pub(crate) position: Position,
     pub(crate) form: ClassForm,
+    pub(crate) type_parameters: Vec<TypeParameter>,
     pub(crate) is_interface: bool,
     pub(crate) is_abstract: bool,
     pub(crate) is_final: bool,
@@ -85,6 +105,7 @@ pub(crate) struct Method {
     pub(crate) is_final: bool,
     /// Where `@Override` is, if the method has it.
     pub(crate) override_position: Option<Position>,
+    pub(crate) type_parameters: Vec<TypeParameter>,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) result: Option<TypeName>,
     pub(crate) throws: Vec<TypeName>,
@@ -283,12 +304,14 @@ pub(crate) enum ExpressionKind {
     Index(Box<Expression>, Box<Expression>),
     Call {
         qualifier: Vec<String>,
+        type_arguments: Vec<TypeName>,
         name: String,
         arguments: Vec<Expression>,
     },
     /// A method of a value that is not just named.
     MethodCall {
         receiver: Box<Expression>,
+        type_arguments: Vec<TypeName>,
         name: String,
         arguments: Vec<Expression>,
     },

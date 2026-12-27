@@ -21,6 +21,7 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [13](0013-objects-as-structures.md) | Objects are structures that begin with a header | Accepted |
 | [14](0014-types-and-virtual-calls.md) | Types are numbered, and virtual calls choose between known methods | Accepted |
 | [15](0015-exceptions-by-checking.md) | Exceptions are returned and checked, not unwound | Accepted |
+| [16](0016-generics-by-erasure.md) | Generic code is compiled once, for erased types | Accepted |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 

@@ -13,8 +13,10 @@ use crate::classes::ClassIndex;
 use crate::error::Position;
 use crate::exceptions::Exit;
 use crate::fold::{constant_value, fold, integer_value};
-use crate::types::JavaType;
-use crate::values::{assignable, convert, expression, narrows, string, string_value, unary};
+use crate::types::{JavaType, OBJECT};
+use crate::values::{
+    array_element, assignable, convert, expression, narrows, string, string_value, unary,
+};
 
 /// Which variables are certainly assigned, by identifier, or `None` where control
 /// cannot reach. Variables beyond the end are not assigned.
@@ -774,9 +776,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         self.state = merge(before, at_break);
 
         checked.extend(self.for_each_index(id, &array, |index| {
-            let kind = hir::ExpressionKind::ArrayGet(Box::new(array.clone()), Box::new(index));
+            let value_read = array_element(array.clone(), index, element);
             let mut statements = vec![
-                hir::Statement::Declare(local, Some(expression(element.nir(), kind))),
+                hir::Statement::Declare(local, Some(value_read)),
                 hir::Statement::Declare(variable, Some(value)),
             ];
             statements.extend(body);
@@ -876,6 +878,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if !from.can_be(to) {
             return position.semantic(format!("a value of type {from} cannot be a {to}"));
         }
+        if !is_testable(from, to) {
+            return position.semantic(format!(
+                "a value of type {from} cannot safely be tested for {to}"
+            ));
+        }
         let test = |value| {
             let kind = hir::ExpressionKind::InstanceOf(to.heap_type(), Box::new(value));
             expression(Type::Bool, kind)
@@ -909,15 +916,40 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let checked = match &source.kind {
             ExpressionKind::Call {
                 qualifier,
+                type_arguments: _,
                 name,
                 arguments,
             } if self.is_standard_output(qualifier) => {
                 return self.print(source.position, name, arguments);
             }
-            ExpressionKind::Call { .. } | ExpressionKind::MethodCall { .. } => self.call(source)?.1,
+            ExpressionKind::Call { .. }
+            | ExpressionKind::MethodCall { .. }
+            | ExpressionKind::SuperCall { .. } => self.call(source)?.1,
             _ => self.expression(source)?.1,
         };
         Ok(vec![hir::Statement::Expression(checked)])
+    }
+}
+
+/// Whether `instanceof` can tell for a value of type `from` if it is a `to`. Objects do not
+/// know their type arguments, so these must follow from what is known already.
+fn is_testable(from: JavaType, to: JavaType) -> bool {
+    match to {
+        JavaType::Variable(_) => from.is_subtype(to),
+        JavaType::Class(class) => {
+            class.arguments.iter().all(|&ty| ty == JavaType::any())
+                || from.is_subtype(to)
+                || matches!(from, JavaType::Class(from) if !from.arguments.is_empty()
+                && to.as_super(from.index).is_some_and(|found| {
+                    JavaType::Class(found).is_subtype(JavaType::Class(from))
+                }))
+        }
+        JavaType::Array(..) => match (from.element(), to.element()) {
+            (Some(from), Some(to)) => is_testable(from, to),
+            (_, Some(to)) => is_testable(OBJECT, to),
+            _ => true,
+        },
+        _ => true,
     }
 }
 

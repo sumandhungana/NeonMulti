@@ -1,0 +1,6 @@
+BBmany3onemany2two4112
+java.lang.ArrayStoreException: ArrayTypes$A ok ok java.lang.ArrayStoreException: java.lang.String ok ok ok java.lang.ArrayStoreException: ArrayTypes$B ok java.lang.ArrayStoreException: [J ok java.lang.ArrayStoreException: [LArrayTypes$A; 
+truetruefalsetruefalse
+cce
+2z363true
+abcab

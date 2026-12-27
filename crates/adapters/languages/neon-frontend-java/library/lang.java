@@ -23,7 +23,7 @@ abstract class Number {
     public short shortValue() { return (short) intValue(); }
 }
 
-final class Byte extends Number {
+final class Byte extends Number implements Comparable<Byte> {
     private final byte value;
     public Byte(byte value) { this.value = value; }
     public byte byteValue() { return (byte) value; }
@@ -52,7 +52,7 @@ final class Byte extends Number {
     static final int BYTES = 1;
 }
 
-final class Short extends Number {
+final class Short extends Number implements Comparable<Short> {
     private final short value;
     public Short(short value) { this.value = value; }
     public byte byteValue() { return (byte) value; }
@@ -84,7 +84,7 @@ final class Short extends Number {
     static final int BYTES = 2;
 }
 
-final class Character {
+final class Character implements Comparable<Character> {
     private final char value;
     public Character(char value) { this.value = value; }
     public char charValue() { return value; }
@@ -131,7 +131,7 @@ final class Character {
     static String toString(char c) { return $String.of(c); }
 }
 
-final class Integer extends Number {
+final class Integer extends Number implements Comparable<Integer> {
     private final int value;
     public Integer(int value) { this.value = value; }
     public byte byteValue() { return (byte) value; }
@@ -177,7 +177,7 @@ final class Integer extends Number {
     static String toHexString(int a) { return $Text.bits(a & 0xffffffffL, 4); }
 }
 
-final class Long extends Number {
+final class Long extends Number implements Comparable<Long> {
     private final long value;
     public Long(long value) { this.value = value; }
     public byte byteValue() { return (byte) value; }
@@ -219,7 +219,7 @@ final class Long extends Number {
     static String toHexString(long a) { return $Text.bits(a, 4); }
 }
 
-final class Float extends Number {
+final class Float extends Number implements Comparable<Float> {
     private final float value;
     public Float(float value) { this.value = value; }
     public byte byteValue() { return (byte) value; }
@@ -262,7 +262,7 @@ final class Float extends Number {
     static boolean isFinite(float a) { return a - a == 0; }
 }
 
-final class Double extends Number {
+final class Double extends Number implements Comparable<Double> {
     private final double value;
     public Double(double value) { this.value = value; }
     public byte byteValue() { return (byte) value; }
@@ -315,7 +315,7 @@ final class Double extends Number {
     }
 }
 
-final class Boolean {
+final class Boolean implements Comparable<Boolean> {
     private final boolean value;
     public Boolean(boolean value) { this.value = value; }
     public boolean booleanValue() { return value; }
@@ -346,14 +346,17 @@ class $Cache {
     static Long[] longs;
 }
 
+interface Comparable<T> { int compareTo(T other); }
+
 class $Type {
     static native int identity(Object object);
     static native String type_name(Object object);
+    static native void check_store(Object array, Object value);
 }
 
 // The superclass of all enums. The compiler assigns the fields before it calls the
-// constructor of the enum. It also adds `values`, `valueOf` and `compareTo`.
-abstract class Enum {
+// constructor of the enum. It also adds `values` and `valueOf`.
+abstract class Enum<E extends Enum<E>> implements Comparable<E> {
     private String name;
     private int ordinal;
 
@@ -362,6 +365,7 @@ abstract class Enum {
     public String toString() { return name; }
     public final boolean equals(Object other) { return this == other; }
     public final int hashCode() { return super.hashCode(); }
+    public final int compareTo(E other) { return ordinal - ((Enum) other).ordinal; }
 
     // Ends `valueOf` for a name that no constant has.
     static void $missing(String name, String type) {
@@ -507,6 +511,9 @@ class $Throw {
     static void range(int begin, int end, int length) {
         throw new StringIndexOutOfBoundsException("Range [" + begin + ", " + end
                 + ") out of bounds for length " + length);
+    }
+    static void arrayStore(Object value) {
+        throw new ArrayStoreException($Type.type_name(value));
     }
     static void negativeSize(int size) { throw new NegativeArraySizeException("" + size); }
     static void classCast(Object object, String name) {
@@ -1218,6 +1225,17 @@ class Objects {
     static int hashCode(Object a) { return a == null ? 0 : a.hashCode(); }
     static String toString(Object a) { return "" + a; }
     static String toString(Object a, String other) { return a == null ? other : a.toString(); }
+    static <T> T requireNonNull(T a) {
+        if (a == null) throw new NullPointerException();
+        return a;
+    }
+    static <T> T requireNonNull(T a, String message) {
+        if (a == null) throw new NullPointerException(message);
+        return a;
+    }
+    static <T> T requireNonNullElse(T a, T other) {
+        return a != null ? a : requireNonNull(other, "defaultObj");
+    }
     static boolean isNull(Object a) { return a == null; }
     static boolean nonNull(Object a) { return a != null; }
 }

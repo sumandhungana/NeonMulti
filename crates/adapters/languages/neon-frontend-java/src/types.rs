@@ -28,7 +28,7 @@ pub(crate) const OBJECT: JavaType = JavaType::Class(ClassType {
     is_interface: false,
     is_final: false,
     name: "Object",
-    ancestors: &[],
+    arguments: &[],
 });
 
 /// The primitive types with the classes for their values as objects. These follow `Object`
@@ -57,9 +57,9 @@ pub(crate) struct ClassType {
     pub(crate) index: u32,
     pub(crate) is_interface: bool,
     pub(crate) is_final: bool,
-    name: &'static str,
-    /// The positions of all superclasses and interfaces, direct or not.
-    ancestors: &'static [u32],
+    pub(crate) name: &'static str,
+    /// The type arguments. Empty for a generic class means that none were given.
+    pub(crate) arguments: &'static [JavaType],
 }
 
 /// Stores a value for the rest of the process, once however often it is needed.
@@ -81,25 +81,48 @@ impl ClassType {
     pub(crate) fn new(
         index: u32,
         name: &str,
-        ancestors: &[u32],
+        arguments: &[JavaType],
         is_interface: bool,
         is_final: bool,
     ) -> Self {
         static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-        static ANCESTORS: Mutex<Option<HashSet<&'static [u32]>>> = Mutex::new(None);
         Self {
             index,
             is_interface,
             is_final,
             name: intern(&NAMES, name, |name| Box::leak(name.into())),
-            ancestors: intern(&ANCESTORS, ancestors, |ancestors| {
-                Box::leak(ancestors.into())
-            }),
+            arguments: intern_types(arguments),
         }
     }
+}
 
-    fn extends(self, other: Self) -> bool {
-        self.index == other.index || self.ancestors.contains(&other.index)
+/// Stores a list of types for the rest of the process.
+pub(crate) fn intern_types(types: &[JavaType]) -> &'static [JavaType] {
+    static TYPES: Mutex<Option<HashSet<&'static [JavaType]>>> = Mutex::new(None);
+    if types.is_empty() {
+        return &[];
+    }
+    intern(&TYPES, types, |types| Box::leak(types.into()))
+}
+
+/// A type variable, such as `T`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct VariableType {
+    /// Distinguishes it from the other ones in the program.
+    pub(crate) id: u32,
+    pub(crate) name: &'static str,
+    /// The type that compiled code uses instead, which is that of the first bound.
+    pub(crate) erasure: &'static JavaType,
+}
+
+impl VariableType {
+    pub(crate) fn new(id: u32, name: &str, erasure: JavaType) -> Self {
+        static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+        Self {
+            id,
+            name: intern(&NAMES, name, |name| Box::leak(name.into())),
+            erasure: &intern_types(&[erasure])[0],
+        }
     }
 }
 
@@ -109,13 +132,17 @@ pub(crate) enum Scalar {
     /// By its position in [`SCALARS`].
     Basic(u8),
     Class(ClassType),
+    Variable(VariableType),
 }
 
 impl Scalar {
+    pub(crate) const STRING: Self = Self::Basic(8);
+
     fn ty(self) -> JavaType {
         match self {
             Self::Basic(index) => SCALARS[usize::from(index)],
             Self::Class(class) => JavaType::Class(class),
+            Self::Variable(variable) => JavaType::Variable(variable),
         }
     }
 }
@@ -130,27 +157,42 @@ const CLASS_HEAP_TYPES: u32 = 1 + MAXIMUM_DIMENSIONS as u32;
 /// Describes the managed types behind all reference types, in the order that
 /// [`JavaType::heap_type`] assumes, given the classes with their shapes and supertypes.
 pub(crate) fn heap_types(
-    classes: impl IntoIterator<Item = (ClassType, HeapTypeKind, Vec<HeapTypeId>)>,
+    classes: impl IntoIterator<Item = (ClassType, HeapTypeKind, Vec<JavaType>)>,
 ) -> Vec<HeapType> {
-    let mut types = vec![HeapType::array("String", Type::I16).extends([OBJECT.heap_type()])];
+    let string_supertypes: Vec<_> = JavaType::String
+        .supertypes()
+        .into_iter()
+        .map(JavaType::erased)
+        .collect();
+    let string = HeapType::array("String", Type::I16);
+    let mut types = vec![string.extends(string_supertypes.iter().map(|ty| ty.heap_type()))];
     for scalar in SCALARS {
-        add_arrays(scalar, &mut types);
+        let supertypes: &[_] = if scalar == JavaType::String {
+            &string_supertypes
+        } else {
+            &[]
+        };
+        add_arrays(scalar, supertypes, &mut types);
     }
     for (class, kind, supertypes) in classes {
         types.push(HeapType {
             name: class.name.to_owned(),
             kind,
-            supertypes,
+            supertypes: supertypes.iter().map(|ty| ty.heap_type()).collect(),
         });
-        add_arrays(JavaType::Class(class), &mut types);
+        add_arrays(JavaType::Class(class), &supertypes, &mut types);
     }
     types
 }
 
-fn add_arrays(mut ty: JavaType, types: &mut Vec<HeapType>) {
+/// Adds the arrays of a type, given its direct supertypes. An array is also one of those.
+fn add_arrays(mut ty: JavaType, supertypes: &[JavaType], types: &mut Vec<HeapType>) {
+    let mut supertypes = supertypes.to_vec();
     while let Some(array) = ty.array() {
-        let array_type = HeapType::array(array.to_string(), ty.nir());
-        types.push(array_type.extends([OBJECT.heap_type()]));
+        supertypes = supertypes.into_iter().filter_map(JavaType::array).collect();
+        supertypes.push(OBJECT);
+        let array_type = HeapType::array(array.to_string(), ty.stored().nir());
+        types.push(array_type.extends(supertypes.iter().map(|ty| ty.heap_type())));
         ty = array;
     }
 }
@@ -172,6 +214,12 @@ pub(crate) enum JavaType {
     Array(Scalar, u8),
     /// The type of `null`.
     Null,
+    Variable(VariableType),
+    /// Only as a type argument: `? extends` the type, or `? super` if the flag is set.
+    Wildcard(&'static JavaType, bool),
+    /// Only as a type argument that was inferred for an argument of another call: the type or
+    /// any supertype, depending on what that call needs. `Null` if nothing is known.
+    Loose(&'static JavaType),
 }
 
 impl fmt::Display for JavaType {
@@ -188,7 +236,22 @@ impl fmt::Display for JavaType {
             Self::Double => "double",
             Self::String => "String",
             Self::Null => "null",
-            Self::Class(class) => class.name,
+            Self::Variable(variable) => variable.name,
+            Self::Class(class) => {
+                f.write_str(class.name)?;
+                for (index, argument) in class.arguments.iter().enumerate() {
+                    f.write_str(if index == 0 { "<" } else { ", " })?;
+                    write!(f, "{argument}")?;
+                }
+                return f.write_str(if class.arguments.is_empty() { "" } else { ">" });
+            }
+            Self::Loose(bound) if **bound == Self::Null => "?",
+            Self::Loose(bound) => return write!(f, "{bound}"),
+            Self::Wildcard(bound, false) if **bound == OBJECT => "?",
+            Self::Wildcard(bound, is_super) => {
+                let word = if *is_super { "super" } else { "extends" };
+                return write!(f, "? {word} {bound}");
+            }
             Self::Array(scalar, dimensions) => {
                 write!(f, "{}", scalar.ty())?;
                 return (0..*dimensions).try_for_each(|_| f.write_str("[]"));
@@ -212,7 +275,7 @@ impl JavaType {
         })
     }
 
-    pub(crate) const fn nir(self) -> Type {
+    pub(crate) fn nir(self) -> Type {
         match self {
             Self::Boolean => Type::Bool,
             Self::Byte => Type::I8,
@@ -221,15 +284,19 @@ impl JavaType {
             Self::Long => Type::I64,
             Self::Float => Type::F32,
             Self::Double => Type::F64,
-            Self::String | Self::Class(_) | Self::Array(..) | Self::Null => {
-                Type::Ref(self.heap_type())
-            }
+            Self::String
+            | Self::Class(_)
+            | Self::Variable(_)
+            | Self::Wildcard(..)
+            | Self::Loose(_)
+            | Self::Array(..)
+            | Self::Null => Type::Ref(self.heap_type()),
         }
     }
 
     /// The managed type behind a reference type, by its position in [`heap_types`].
-    pub(crate) const fn heap_type(self) -> HeapTypeId {
-        HeapTypeId::from_raw(match self {
+    pub(crate) fn heap_type(self) -> HeapTypeId {
+        HeapTypeId::from_raw(match self.erased() {
             Self::Array(Scalar::Basic(scalar), dimensions) => {
                 scalar as u32 * MAXIMUM_DIMENSIONS as u32 + dimensions as u32
             }
@@ -251,8 +318,27 @@ impl JavaType {
         if let Self::Class(class) = self {
             return Some(Self::Array(Scalar::Class(class), 1));
         }
+        if let Self::Variable(variable) = self {
+            return Some(Self::Array(Scalar::Variable(variable), 1));
+        }
         let scalar = SCALARS.iter().position(|&scalar| scalar == self)?;
         Some(Self::Array(Scalar::Basic(u8::try_from(scalar).ok()?), 1))
+    }
+
+    /// The type as which arrays hold elements of this type. It is the same for all objects, so
+    /// that arrays can be used as arrays of a superclass.
+    pub(crate) fn stored(self) -> Self {
+        if self.is_reference() { OBJECT } else { self }
+    }
+
+    /// Whether there can be objects of other types behind references of this type.
+    pub(crate) fn has_subtypes(self) -> bool {
+        match self {
+            Self::Class(class) => !class.is_final,
+            Self::Variable(_) => true,
+            Self::Array(..) => self.element().is_some_and(Self::has_subtypes),
+            _ => false,
+        }
     }
 
     /// The type of the elements of an array.
@@ -268,13 +354,12 @@ impl JavaType {
     pub(crate) fn boxed(self) -> Option<Self> {
         let mut wrappers = (FIRST_WRAPPER..).zip(WRAPPERS);
         let (index, (_, name)) = wrappers.find(|&(_, (ty, _))| ty == self)?;
-        let is_number = !matches!(self, Self::Char | Self::Boolean);
         Some(Self::Class(ClassType {
             index,
             is_interface: false,
             is_final: true,
             name,
-            ancestors: if is_number { &[0, 1] } else { &[0] },
+            arguments: &[],
         }))
     }
 
@@ -303,34 +388,21 @@ impl JavaType {
         self.widens_to(to) || adapts(self.boxed()) || adapts(self.unboxed())
     }
 
-    /// The type that suits two others for `?:` and `switch`, or `None` if that is not
-    /// known or cannot be expressed.
-    pub(crate) fn common(self, other: Self) -> Option<Self> {
-        let (left, right) = (self.boxed().unwrap_or(self), other.boxed().unwrap_or(other));
-        if left.widens_to(right) {
-            return Some(right);
-        }
-        if right.widens_to(left) {
-            return Some(left);
-        }
-        if let (Self::Class(left), Self::Class(right)) = (left, right) {
-            let mut shared = left.ancestors.iter();
-            if shared.any(|class| *class != 0 && right.ancestors.contains(class)) {
-                return None;
-            }
-        }
-        Some(OBJECT)
-    }
-
-    pub(crate) const fn is_reference(self) -> bool {
+    pub(crate) fn is_reference(self) -> bool {
         matches!(
             self,
-            Self::String | Self::Class(_) | Self::Array(..) | Self::Null
+            Self::String
+                | Self::Class(_)
+                | Self::Variable(_)
+                | Self::Wildcard(..)
+                | Self::Loose(_)
+                | Self::Array(..)
+                | Self::Null
         )
     }
 
     /// The value that fields have until they are assigned.
-    pub(crate) const fn zero(self) -> Constant {
+    pub(crate) fn zero(self) -> Constant {
         match self {
             Self::Boolean => Constant::Bool(false),
             Self::Byte => Constant::I8(0),
@@ -339,34 +411,49 @@ impl JavaType {
             Self::Long => Constant::I64(0),
             Self::Float => Constant::F32(0.0),
             Self::Double => Constant::F64(0.0),
-            Self::String | Self::Class(_) | Self::Array(..) | Self::Null => {
-                Constant::NullRef(self.heap_type())
-            }
+            Self::String
+            | Self::Class(_)
+            | Self::Variable(_)
+            | Self::Wildcard(..)
+            | Self::Loose(_)
+            | Self::Array(..)
+            | Self::Null => Constant::NullRef(self.heap_type()),
         }
     }
 
-    pub(crate) const fn is_numeric(self) -> bool {
+    pub(crate) fn is_numeric(self) -> bool {
         !matches!(self, Self::Boolean) && !self.is_reference()
     }
 
-    pub(crate) const fn is_floating(self) -> bool {
+    pub(crate) fn is_floating(self) -> bool {
         matches!(self, Self::Float | Self::Double)
     }
 
-    pub(crate) const fn is_integral(self) -> bool {
+    pub(crate) fn is_integral(self) -> bool {
         self.is_numeric() && !self.is_floating()
     }
 
     /// Whether a cast from a reference type to another can succeed for some object.
     pub(crate) fn can_be(self, to: Self) -> bool {
+        if let (Self::Class(from), Self::Class(target)) = (self, to)
+            && from.index == target.index
+        {
+            let is_exact = |ty: &Self| !matches!(ty, Self::Wildcard(..) | Self::Variable(_));
+            let mut pairs = from.arguments.iter().zip(target.arguments);
+            return !pairs.any(|(from, to)| from != to && is_exact(from) && is_exact(to));
+        }
+        let (from, to) = (self.erased(), to.erased());
         let is_open = |ty| matches!(ty, Self::Class(class) if !class.is_final);
         let is_interface = |ty| matches!(ty, Self::Class(class) if class.is_interface);
-        self.is_reference()
+        if let (Some(element), Some(to)) = (self.element(), to.element()) {
+            return element == to || element.can_be(to);
+        }
+        from.is_reference()
             && to.is_reference()
-            && (self.widens_to(to)
-                || to.widens_to(self)
-                || (is_interface(self) && is_open(to))
-                || (is_interface(to) && is_open(self)))
+            && (from.widens_to(to)
+                || to.widens_to(from)
+                || (is_interface(from) && is_open(to))
+                || (is_interface(to) && is_open(from)))
     }
 
     /// Whether a value converts implicitly, by identity or widening.
@@ -376,8 +463,12 @@ impl JavaType {
             || match self {
                 Null => to.is_reference(),
                 Boolean | Double => false,
-                Self::Class(class) => matches!(to, Self::Class(to) if class.extends(to)),
-                Self::String | Self::Array(..) => to == OBJECT,
+                Self::String
+                | Self::Class(_)
+                | Self::Variable(_)
+                | Self::Wildcard(..)
+                | Self::Loose(_)
+                | Self::Array(..) => self.is_subtype(to),
                 Byte => matches!(to, Short | Int | Long | Float | Double),
                 Short | Char => matches!(to, Int | Long | Float | Double),
                 Int => matches!(to, Long | Float | Double),
@@ -387,7 +478,7 @@ impl JavaType {
     }
 
     /// The type that arithmetic on a single operand of this type is done in.
-    pub(crate) const fn promoted(self) -> Self {
+    pub(crate) fn promoted(self) -> Self {
         match self {
             Self::Byte | Self::Short | Self::Char => Self::Int,
             other => other,
@@ -403,7 +494,7 @@ impl JavaType {
     }
 
     /// The range of values, for the types that constants narrow to implicitly.
-    pub(crate) const fn small_range(self) -> Option<(i64, i64)> {
+    pub(crate) fn small_range(self) -> Option<(i64, i64)> {
         match self {
             Self::Byte => Some((-0x80, 0x7f)),
             Self::Short => Some((-0x8000, 0x7fff)),

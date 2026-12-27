@@ -392,13 +392,22 @@ fn verify_module_level(module: &Module, errors: &mut Vec<VerifyError>) {
 }
 
 /// Whether a type can declare a supertype: the relation must not be circular, and
-/// code for the supertype must find its fields in the same places.
+/// code for the supertype must find its fields or elements in the same places.
 fn is_valid_supertype(module: &Module, heap_type: HeapTypeId, supertype: HeapTypeId) -> bool {
     let fields = |id| match module.heap_type(id).map(|ty| &ty.kind) {
         Some(HeapTypeKind::Object(fields)) => &fields[..],
         _ => &[],
     };
-    !module.is_subtype(supertype, heap_type) && fields(heap_type).starts_with(fields(supertype))
+    // Otherwise, elements could be stored that the array cannot hold.
+    let has_elements = match module.heap_type(supertype).map(|ty| &ty.kind) {
+        Some(kind @ HeapTypeKind::Array(_)) => {
+            module.heap_type(heap_type).map(|ty| &ty.kind) == Some(kind)
+        }
+        _ => true,
+    };
+    has_elements
+        && !module.is_subtype(supertype, heap_type)
+        && fields(heap_type).starts_with(fields(supertype))
 }
 
 /// Returns the heap type `ty` refers to if the module does not define it.
