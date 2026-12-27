@@ -27,3 +27,8 @@ neon languages                        # list the languages
 | Add a language | [docs/adding-a-language.md](docs/adding-a-language.md) |
 | Learn the intermediate representation | [docs/nir.md](docs/nir.md) |
 | Know why it is built this way | [docs/adr](docs/adr/README.md) |
+
+## License
+
+[MIT](LICENSE). The package for Windows also contains parts of LLVM and MinGW-w64, which have
+licenses of their own.

@@ -57,6 +57,7 @@ function Copy-Part([string] $From, [string] $To, [string[]] $Names) {
 
 Copy-Part $build (Join-Path $package 'bin') @('neon.exe', 'libneon_runtime.a')
 Copy-Part $PSScriptRoot $package @('install.cmd', 'install.ps1', 'uninstall.cmd', 'uninstall.ps1', 'README.txt')
+Copy-Part $root $package @('LICENSE')
 Copy-Part (Join-Path $root 'examples') (Join-Path $package 'examples') @('Main.java')
 
 $target = Join-Path $package 'toolchain'
