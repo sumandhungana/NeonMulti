@@ -51,6 +51,8 @@ pub(crate) enum Code<'a> {
     /// The choice between the methods that override one, given by its class and
     /// position, for the objects that a class describes.
     Dispatch(ClassIndex, usize),
+    /// A lambda expression or method reference, by its number.
+    Lambda(usize),
     /// A method that returns the name of an object's class.
     TypeName,
     /// A method that returns the names of functions for stack traces.
@@ -99,12 +101,17 @@ pub(crate) struct Class<'a> {
     interfaces: Vec<ClassIndex>,
     /// The type variables.
     pub(crate) parameters: Vec<JavaType>,
+    /// Those of each method.
+    method_variables: Vec<Vec<JavaType>>,
+    /// The variables around an anonymous class that it uses, once they are known: their
+    /// positions among those that are visible, and their types.
+    pub(crate) captured: RefCell<Option<(Vec<usize>, Vec<JavaType>)>>,
     /// The types of the superclass, first, and the interfaces.
     pub(crate) supertypes: Vec<JavaType>,
     /// All superclasses and interfaces, direct or not.
     ancestors: Vec<u32>,
     /// How many fields objects have, including those of superclasses.
-    member_count: u32,
+    pub(crate) member_count: u32,
     /// The name, including those of the classes around it.
     pub(crate) name: String,
     pub(crate) outer: Option<ClassIndex>,
@@ -126,6 +133,21 @@ pub(crate) struct Initializer {
     pub(crate) failed: GlobalIndex,
 }
 
+/// A lambda expression or method reference, which is compiled like a class with one method.
+#[derive(Clone)]
+pub(crate) struct LambdaClass {
+    /// The class around it.
+    pub(crate) class: ClassIndex,
+    pub(crate) interface: ClassIndex,
+    /// The method of the interface that it implements.
+    pub(crate) method: (ClassIndex, usize),
+    /// The types of the variables that it uses.
+    pub(crate) fields: Vec<JavaType>,
+    pub(crate) function: Option<FunctionIndex>,
+    /// The name in stack traces.
+    pub(crate) trace_name: String,
+}
+
 pub(crate) struct Classes<'a> {
     pub(crate) list: Vec<Class<'a>>,
     program: HashMap<&'a str, ClassIndex>,
@@ -137,6 +159,9 @@ pub(crate) struct Classes<'a> {
     dispatchers: RefCell<HashMap<(ClassIndex, ClassIndex, usize), FunctionIndex>>,
     /// The types of the arrays that the program creates.
     pub(crate) arrays: RefCell<Vec<JavaType>>,
+    pub(crate) lambdas: RefCell<Vec<LambdaClass>>,
+    /// Functions that were compiled along with the code around them.
+    kept: RefCell<HashMap<usize, hir::Function>>,
     /// What to compile, in the order of the functions' indices.
     pub(crate) functions: RefCell<Vec<(ClassIndex, Code<'a>)>>,
 }
@@ -163,6 +188,8 @@ impl<'a> Classes<'a> {
                     .filter_map(JavaType::array)
                     .collect(),
             ),
+            lambdas: RefCell::new(Vec::new()),
+            kept: RefCell::new(HashMap::new()),
             functions: RefCell::new(Vec::new()),
         };
         generics::reset();
@@ -187,6 +214,15 @@ impl<'a> Classes<'a> {
             let parameters = &classes.list[index].source.type_parameters;
             let variables = classes.declare_variables(parameters, ClassIndex(index), &[])?;
             classes.list[index].parameters = variables;
+        }
+        for index in 0..classes.list.len() {
+            let mut variables = Vec::new();
+            for method in &classes.list[index].source.methods {
+                let outer = classes.visible_variables(ClassIndex(index), method.is_static, &[]);
+                let parameters = &method.type_parameters;
+                variables.push(classes.declare_variables(parameters, ClassIndex(index), &outer)?);
+            }
+            classes.list[index].method_variables = variables;
         }
         for index in 0..classes.list.len() {
             let class = &classes.list[index];
@@ -266,6 +302,8 @@ impl<'a> Classes<'a> {
             superclass: None,
             interfaces: Vec::new(),
             parameters: Vec::new(),
+            method_variables: Vec::new(),
+            captured: RefCell::new(None),
             supertypes: Vec::new(),
             ancestors: Vec::new(),
             member_count: 0,
@@ -350,15 +388,25 @@ impl<'a> Classes<'a> {
     }
 
     /// The type variables that code of a class can use, given those of the method.
-    fn visible_variables(
+    pub(crate) fn visible_variables(
         &self,
         class: ClassIndex,
         is_static: bool,
         own: &[JavaType],
     ) -> Vec<JavaType> {
-        let inherited = &self.list[class.0].parameters[..];
-        let inherited = if is_static { &[] } else { inherited };
-        own.iter().chain(inherited).copied().collect()
+        let info = &self.list[class.0];
+        let mut visible = own.to_vec();
+        if !is_static {
+            visible.extend(&info.parameters);
+        }
+        if let (ast::ClassForm::Anonymous { method, is_static }, Some(outer)) =
+            (&info.source.form, info.outer)
+        {
+            let variables = method.and_then(|index| self.list[outer.0].method_variables.get(index));
+            let own = variables.map_or(&[][..], |variables| variables);
+            visible.extend(self.visible_variables(outer, *is_static, own));
+        }
+        visible
     }
 
     /// The type variables that the code of a method can use.
@@ -387,7 +435,20 @@ impl<'a> Classes<'a> {
             ast::ClassForm::Enum => self.in_library("Enum"),
             ast::ClassForm::Record(_) => self.in_library("Record"),
             ast::ClassForm::ConstantBody => self.list[index.0].outer,
+            ast::ClassForm::Anonymous { .. } => Some(OBJECT_CLASS),
         };
+        if let (Some(name), true) = (&source.superclass, source.is_anonymous()) {
+            let class = find(name)?;
+            if self.list[class.0].source.is_interface {
+                let variables = self.visible_variables(index, false, &[]);
+                let supertypes = vec![OBJECT, self.resolve(name, index, &variables)?];
+                let class_info = &mut self.list[index.0];
+                class_info.superclass = superclass;
+                class_info.interfaces = vec![class];
+                class_info.supertypes = supertypes;
+                return Ok(());
+            }
+        }
         if let Some(name) = &source.superclass {
             let class = find(name)?;
             let info = self.list[class.0].source;
@@ -415,7 +476,7 @@ impl<'a> Classes<'a> {
             }
             interfaces.push(class);
         }
-        let variables = &self.list[index.0].parameters;
+        let variables = &self.visible_variables(index, false, &[]);
         let mut supertypes = Vec::new();
         match (&source.superclass, superclass) {
             (Some(name), _) => supertypes.push(self.resolve(name, index, variables)?),
@@ -500,7 +561,7 @@ impl<'a> Classes<'a> {
         }
 
         let mut methods: Vec<Method<'a>> = Vec::new();
-        for method in &source.methods {
+        for (position, method) in source.methods.iter().enumerate() {
             let target = if method.body.is_some() {
                 Target::Function(Cell::new(None))
             } else {
@@ -530,8 +591,7 @@ impl<'a> Classes<'a> {
             } else {
                 Code::Method(method)
             };
-            let outer = self.visible_variables(index, method.is_static, &[]);
-            let variables = self.declare_variables(&method.type_parameters, index, &outer)?;
+            let variables = self.list[index.0].method_variables[position].clone();
             let visible = self.visible_variables(index, method.is_static, &variables);
             self.resolve_bounds(&method.type_parameters, &variables, index, &visible)?;
             let result = match &method.result {
@@ -795,19 +855,152 @@ impl<'a> Classes<'a> {
 
     /// Describes the objects of all classes.
     pub(crate) fn heap_types(&self) -> Vec<HeapType> {
-        types::heap_types(self.list.iter().enumerate().filter_map(|(index, class)| {
-            let JavaType::Class(ty) = self.raw_type(ClassIndex(index)) else {
+        let lambdas = self.lambdas.borrow();
+        let lambdas = lambdas.iter().enumerate().filter_map(|(number, lambda)| {
+            let JavaType::Class(ty) = self.lambda_type(number) else {
                 return None;
             };
-            let kind = if class.source.is_interface {
-                HeapTypeKind::Opaque
-            } else {
-                HeapTypeKind::Object(self.members(ClassIndex(index)))
-            };
-            let supertypes = class.superclass.iter().chain(&class.interfaces);
-            let supertypes = supertypes.map(|&class| self.raw_type(class));
-            Some((ty, kind, supertypes.collect()))
-        }))
+            let fields = lambda.fields.iter().enumerate();
+            let fields = fields.map(|(index, ty)| neon_nir::Field {
+                name: format!("captured{index}"),
+                ty: ty.nir(),
+            });
+            let supertypes = vec![OBJECT, self.raw_type(lambda.interface)];
+            Some((ty, HeapTypeKind::Object(fields.collect()), supertypes))
+        });
+        types::heap_types(
+            self.list
+                .iter()
+                .enumerate()
+                .filter_map(|(index, class)| {
+                    let JavaType::Class(ty) = self.raw_type(ClassIndex(index)) else {
+                        return None;
+                    };
+                    let kind = if class.source.is_interface {
+                        HeapTypeKind::Opaque
+                    } else {
+                        HeapTypeKind::Object(self.members(ClassIndex(index)))
+                    };
+                    let supertypes = class.superclass.iter().chain(&class.interfaces);
+                    let supertypes = supertypes.map(|&class| self.raw_type(class));
+                    Some((ty, kind, supertypes.collect()))
+                })
+                .chain(lambdas),
+        )
+    }
+
+    // Functions
+
+    /// Creates a number for a lambda expression.
+    pub(crate) fn new_lambda(&self, class: ClassIndex, interface: ClassIndex) -> usize {
+        let mut lambdas = self.lambdas.borrow_mut();
+        lambdas.push(LambdaClass {
+            class,
+            interface,
+            method: (interface, 0),
+            fields: Vec::new(),
+            function: None,
+            trace_name: String::new(),
+        });
+        lambdas.len() - 1
+    }
+
+    pub(crate) fn finish_lambda(&self, number: usize, lambda: LambdaClass) {
+        self.lambdas.borrow_mut()[number] = lambda;
+    }
+
+    /// The type of a lambda expression's object. These types follow those of the classes.
+    pub(crate) fn lambda_type(&self, number: usize) -> JavaType {
+        let index = u32::try_from(self.list.len() + number).unwrap_or(u32::MAX);
+        JavaType::Class(ClassType::new(
+            index,
+            &format!("$$Lambda{number}"),
+            &[],
+            false,
+            true,
+        ))
+    }
+
+    /// Keeps the code of a function that something else requests.
+    pub(crate) fn keep(&self, function: FunctionIndex, code: hir::Function) {
+        self.kept.borrow_mut().insert(function.0, code);
+    }
+
+    pub(crate) fn take_kept(&self, function: usize) -> Option<hir::Function> {
+        self.kept.borrow_mut().remove(&function)
+    }
+
+    /// The function for a method of a class, unless it is abstract.
+    pub(crate) fn method_function(
+        &self,
+        class: ClassIndex,
+        source: &ast::Method,
+    ) -> Option<FunctionIndex> {
+        let info = &self.list[class.0];
+        let mut sources = info.source.methods.iter();
+        let index = sources.position(|other| std::ptr::eq(other, source))?;
+        match self.callee(class, &info.methods[index]) {
+            Callee::Function(function) if !info.methods[index].is_abstract => Some(function),
+            _ => None,
+        }
+    }
+
+    /// The function that initializes the fields of an anonymous class.
+    pub(crate) fn constructor_function(&self, class: ClassIndex) -> FunctionIndex {
+        match self.callee(class, &self.list[class.0].constructors[0]) {
+            Callee::Function(function) => function,
+            _ => self.request(class, Code::Constructor(None)),
+        }
+    }
+
+    /// Finds the only abstract method of an interface, not counting those that `Object` has.
+    pub(crate) fn functional_method(&self, interface: ClassIndex) -> Option<(ClassIndex, usize)> {
+        let info = &self.list[interface.0];
+        if !info.source.is_interface {
+            return None;
+        }
+        let ancestors = info
+            .ancestors
+            .iter()
+            .map(|&ancestor| ClassIndex(ancestor as usize));
+        let mut found: Option<(ClassIndex, usize)> = None;
+        for class in [interface].into_iter().chain(ancestors) {
+            for (index, method) in self.list[class.0].methods.iter().enumerate() {
+                if !method.is_abstract {
+                    continue;
+                }
+                let method = self.overriding(interface, (class, index))?;
+                let is_new = found != Some(method);
+                if !self.method(method).is_abstract || self.object_method(method).is_some() {
+                    continue;
+                }
+                if is_new && found.replace(method).is_some() {
+                    return None;
+                }
+            }
+        }
+        found
+    }
+
+    /// Finds the method that a class has instead of one that it inherits, which can still be
+    /// abstract.
+    pub(crate) fn overriding(
+        &self,
+        class: ClassIndex,
+        method: (ClassIndex, usize),
+    ) -> Option<(ClassIndex, usize)> {
+        let signature = self.signature(class, method);
+        let mut candidates = self.methods(class, self.method(method).name).into_iter();
+        candidates.find(|&candidate| self.signature(class, candidate) == signature)
+    }
+
+    /// Finds the method of `Object` with the same name and parameters.
+    pub(crate) fn object_method(&self, method: (ClassIndex, usize)) -> Option<(ClassIndex, usize)> {
+        let info = self.method(method);
+        let mut methods = self.list[OBJECT_CLASS.0].methods.iter();
+        let index = methods
+            .position(|other| other.name == info.name && other.parameters == info.parameters)?;
+        Some((OBJECT_CLASS, index))
     }
 
     /// Lists the fields of a class's objects, starting with those of superclasses.
@@ -835,6 +1028,12 @@ impl<'a> Classes<'a> {
                     },
                     ty: field.ty.nir(),
                 });
+            }
+            if let Some((_, types)) = &*self.list[class.0].captured.borrow() {
+                members.extend(types.iter().enumerate().map(|(index, ty)| neon_nir::Field {
+                    name: format!("captured.{index}"),
+                    ty: ty.nir(),
+                }));
             }
         }
         members
@@ -1212,7 +1411,8 @@ impl<'a> Classes<'a> {
     /// checked. Constructors that nobody wrote have nothing to check on their own.
     fn request_program(&self) {
         for (index, class) in self.list.iter().enumerate() {
-            if class.is_library {
+            // Anonymous classes are compiled along with the code around them.
+            if class.is_library || class.source.is_anonymous() {
                 continue;
             }
             let index = ClassIndex(index);
@@ -1334,7 +1534,7 @@ impl<'a> Classes<'a> {
         }
     }
 
-    fn request(&self, class: ClassIndex, code: Code<'a>) -> FunctionIndex {
+    pub(crate) fn request(&self, class: ClassIndex, code: Code<'a>) -> FunctionIndex {
         let mut functions = self.functions.borrow_mut();
         functions.push((class, code));
         FunctionIndex(functions.len() - 1)
@@ -1535,6 +1735,10 @@ fn may_be_constant(expression: &ast::Expression) -> bool {
         | ast::ExpressionKind::Assign { .. }
         | ast::ExpressionKind::Step { .. }
         | ast::ExpressionKind::EnumConstant { .. }
+        | ast::ExpressionKind::NewAnonymous { .. }
+        | ast::ExpressionKind::OuterThis(_)
+        | ast::ExpressionKind::Lambda(_)
+        | ast::ExpressionKind::MethodReference(_)
         | ast::ExpressionKind::Switch(_) => false,
     }
 }

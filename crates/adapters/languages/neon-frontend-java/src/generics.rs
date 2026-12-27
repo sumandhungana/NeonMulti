@@ -368,7 +368,7 @@ pub(crate) enum Context {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Relation {
+pub(crate) enum Relation {
     /// The variable must be a supertype.
     Above,
     Equal,
@@ -376,15 +376,19 @@ enum Relation {
     Below,
 }
 
-/// What is known about the types that replace variables.
-struct Inference {
+/// What is known about the types that replace the variables of a method.
+#[derive(Clone)]
+pub(crate) struct Inference {
+    types: Vec<JavaType>,
     variables: Vec<u32>,
     found: Vec<(u32, Relation, JavaType)>,
+    /// What follows from the type that is expected of the result, which matters less.
+    outside: Vec<(u32, Relation, JavaType)>,
 }
 
 impl Inference {
     /// Learns from the fact that `formal`, which has variables, relates to `actual`.
-    fn relate(&mut self, formal: JavaType, actual: JavaType, relation: Relation) {
+    pub(crate) fn relate(&mut self, formal: JavaType, actual: JavaType, relation: Relation) {
         if actual == JavaType::Null || !formal.mentions(&self.variables) {
             return;
         }
@@ -445,14 +449,81 @@ impl Inference {
         }
     }
 
-    fn of(&self, variable: u32, relation: Relation) -> impl Iterator<Item = JavaType> {
-        let is_match =
-            move |entry: &&(u32, Relation, JavaType)| entry.0 == variable && entry.1 == relation;
-        self.found.iter().filter(is_match).map(|entry| entry.2)
+    /// Learns from the arguments of a call and the type that is expected of its result.
+    pub(crate) fn new(
+        variables: &[JavaType],
+        parameters: &[JavaType],
+        arguments: &[JavaType],
+        result: Option<JavaType>,
+        expected: Context,
+    ) -> Self {
+        let numbers = variables.iter().filter_map(|&ty| variable_number(ty));
+        let mut inference = Self {
+            types: variables.to_vec(),
+            variables: numbers.collect(),
+            found: Vec::new(),
+            outside: Vec::new(),
+        };
+        if let (Some(result), Context::Type(expected)) = (result, expected) {
+            inference.relate(result, expected, Relation::Below);
+            inference.outside = std::mem::take(&mut inference.found);
+        }
+        for (&parameter, &argument) in parameters.iter().zip(arguments) {
+            inference.relate(parameter, argument, Relation::Above);
+        }
+        inference
+    }
+
+    /// Finds the types for the variables, or `None` if there are none within the bounds.
+    pub(crate) fn solve(&self) -> Option<Inferred> {
+        let of = |known: &[(u32, Relation, JavaType)], variable: u32, relation: Relation| {
+            let is_match =
+                |entry: &&(u32, Relation, JavaType)| entry.0 == variable && entry.1 == relation;
+            let types: Vec<JavaType> = known.iter().filter(is_match).map(|entry| entry.2).collect();
+            types
+        };
+        let mut types = Substitution::new();
+        let mut open = Vec::new();
+        let mut loose = Vec::new();
+        for (&variable, &number) in self.types.iter().zip(&self.variables) {
+            let first = |relation| of(&self.found, number, relation).first().copied();
+            let outside = |relation| of(&self.outside, number, relation);
+            let above = of(&self.found, number, Relation::Above);
+            let suits = |ty: &JavaType| above.iter().all(|argument| argument.is_subtype(*ty));
+            let lower = || {
+                let (&first, rest) = above.split_first()?;
+                rest.iter().copied().try_fold(first, JavaType::common)
+            };
+            let equal = first(Relation::Equal);
+            if equal.is_none() {
+                loose.push(number);
+            }
+            let ty = equal
+                .or_else(|| outside(Relation::Equal).into_iter().find(suits))
+                .or_else(lower)
+                .or_else(|| first(Relation::Below))
+                .or_else(|| outside(Relation::Above).first().copied())
+                .or_else(|| outside(Relation::Below).first().copied());
+            types.push((
+                number,
+                ty.unwrap_or_else(|| {
+                    open.push(number);
+                    variable.erased()
+                }),
+            ));
+        }
+        let is_valid = |(&variable, &(number, ty)): (&JavaType, &(u32, JavaType))| {
+            open.contains(&number)
+                || matches!(ty, JavaType::Wildcard(..))
+                || is_within_bounds(variable, ty, &types)
+        };
+        let is_valid = self.types.iter().zip(&types).all(is_valid);
+        is_valid.then_some(Inferred { types, loose, open })
     }
 }
 
 /// The result of inferring the variables of a method.
+#[derive(Clone)]
 pub(crate) struct Inferred {
     pub(crate) types: Substitution,
     /// The variables that could be replaced by supertypes just as well.
@@ -476,6 +547,22 @@ impl Inferred {
         })
     }
 
+    /// Whether nothing is known about a variable that a type mentions.
+    pub(crate) fn is_open(&self, ty: JavaType) -> bool {
+        ty.mentions(&self.open)
+    }
+
+    /// A type as far as it is known.
+    pub(crate) fn known(&self, ty: JavaType) -> JavaType {
+        let loosen = |&(number, ty): &(u32, JavaType)| {
+            let is_open = self.open.contains(&number);
+            let unknown = || JavaType::loose(JavaType::Null);
+            (number, if is_open { unknown() } else { ty })
+        };
+        let types: Substitution = self.types.iter().map(loosen).collect();
+        ty.substitute(&types, Side::Out)
+    }
+
     /// The type of the call's result, given the one in terms of the variables.
     pub(crate) fn result(&self, result: JavaType, expected: Context) -> JavaType {
         if matches!(expected, Context::Argument) {
@@ -494,76 +581,6 @@ impl Inferred {
         }
         result.substitute(&self.types, Side::Out)
     }
-}
-
-/// Finds the types for the variables of a method from its arguments and the type that is
-/// expected of its result. Returns `None` if there are none within the bounds.
-pub(crate) fn infer(
-    variables: &[JavaType],
-    parameters: &[JavaType],
-    arguments: &[JavaType],
-    result: Option<JavaType>,
-    expected: Context,
-) -> Option<Inferred> {
-    let numbers: Vec<u32> = variables
-        .iter()
-        .filter_map(|&ty| variable_number(ty))
-        .collect();
-    let mut inference = Inference {
-        variables: numbers.clone(),
-        found: Vec::new(),
-    };
-    for (&parameter, &argument) in parameters.iter().zip(arguments) {
-        inference.relate(parameter, argument, Relation::Above);
-    }
-    let from_arguments = inference.found.len();
-    if let (Some(result), Context::Type(expected)) = (result, expected) {
-        inference.relate(result, expected, Relation::Below);
-    }
-    let outside = inference.found.split_off(from_arguments);
-    let outside = Inference {
-        variables: numbers.clone(),
-        found: outside,
-    };
-
-    let mut types = Substitution::new();
-    let mut open = Vec::new();
-    let mut loose = Vec::new();
-    for (&variable, &number) in variables.iter().zip(&numbers) {
-        let equal = inference.of(number, Relation::Equal).next();
-        let suits = |ty: &JavaType| {
-            let mut arguments = inference.of(number, Relation::Above);
-            arguments.all(|argument| argument.is_subtype(*ty))
-        };
-        let lower = || {
-            let mut types = inference.of(number, Relation::Above);
-            let first = types.next()?;
-            types.try_fold(first, JavaType::common)
-        };
-        if equal.is_none() {
-            loose.push(number);
-        }
-        let ty = equal
-            .or_else(|| outside.of(number, Relation::Equal).find(suits))
-            .or_else(lower)
-            .or_else(|| inference.of(number, Relation::Below).next())
-            .or_else(|| outside.of(number, Relation::Above).next())
-            .or_else(|| outside.of(number, Relation::Below).next());
-        types.push((
-            number,
-            ty.unwrap_or_else(|| {
-                open.push(number);
-                variable.erased()
-            }),
-        ));
-    }
-    let is_valid = |(&variable, &(number, ty)): (&JavaType, &(u32, JavaType))| {
-        open.contains(&number)
-            || matches!(ty, JavaType::Wildcard(..))
-            || is_within_bounds(variable, ty, &types)
-    };
-    let is_valid = variables.iter().zip(&types).all(is_valid);
-    is_valid.then_some(Inferred { types, loose, open })
 }
 
 /// Whether a type can replace a variable, given the replacements of all variables that the

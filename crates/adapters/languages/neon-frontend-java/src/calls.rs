@@ -9,7 +9,8 @@ use crate::check::{MethodChecker, Receiver, Result};
 use crate::classes::{Callee, ClassIndex, Code, Intrinsic, Method, OBJECT_CLASS};
 use crate::error::Position;
 use crate::fold::integer_value;
-use crate::generics::{Context, Inferred, Side, infer, member_type};
+use crate::generics::{Context, Inference, Inferred, Relation, Side, member_type};
+use crate::lambdas::{Returned, needs_target};
 use crate::types::{JavaType, OBJECT};
 use crate::values::{
     array_get, array_length, array_set, as_type, assignable, binary, cast, compare, constant,
@@ -227,7 +228,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 if matches!(receiver.kind, ExpressionKind::This) {
                     let this = Receiver::This(self.this(receiver.position)?);
                     let ty = self.classes.class_type(self.class);
-                    let call = (&**name, &type_arguments[..], &arguments[..]);
+                    let call = (&**name, &type_arguments[..], Given::Sources(arguments));
                     return self.invoke(position, ty, this, call, expected);
                 }
                 let (ty, value) = self.expression(receiver)?;
@@ -243,15 +244,17 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     return position
                         .semantic(format!("`System.out.{name}` does not return a value"));
                 }
-                let call = (&**name, &type_arguments[..], &arguments[..]);
+                let call = (&**name, &type_arguments[..], Given::Sources(arguments));
                 let Some(first) = qualifier.first() else {
                     let class = self.find_visible_method(name);
+                    let ty = self.classes.class_type(class);
+                    let is_own = self.classes.is_subclass(self.class, class);
                     let (ty, receiver) = match self.this {
-                        Some(this) if self.classes.is_subclass(self.class, class) => (
-                            self.classes.class_type(class),
-                            Receiver::This(self.local(this).1),
-                        ),
-                        _ => (self.classes.class_type(class), Receiver::None),
+                        Some(this) if is_own => (ty, Receiver::This(self.local(this).1)),
+                        _ => match self.outer_object(class, position)? {
+                            Some((ty, object)) if !is_own => (ty, Receiver::Object(object)),
+                            _ => (ty, Receiver::None),
+                        },
                     };
                     return self.invoke(position, ty, receiver, call, expected);
                 };
@@ -282,7 +285,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let Some(&superclass) = self.classes.list[self.class.0].supertypes.first() else {
                     return position.semantic("`Object` has no superclass");
                 };
-                return self.invoke(position, superclass, this, (name, &[], arguments), expected);
+                let call = (&**name, &[][..], Given::Sources(arguments));
+                return self.invoke(position, superclass, this, call, expected);
             }
             _ => return position.syntax("expected a method call"),
         };
@@ -299,14 +303,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             position,
             ty,
             receiver,
-            (name, type_arguments, arguments),
+            (name, type_arguments, Given::Sources(arguments)),
             expected,
         )
     }
 
     /// The type to look for a method in: the type itself or, for a type variable, the first
     /// bound that has the method.
-    fn with_method(&self, ty: JavaType, name: &str) -> JavaType {
+    pub(crate) fn with_method(&self, ty: JavaType, name: &str) -> JavaType {
         if !matches!(ty, JavaType::Variable(_)) {
             return ty;
         }
@@ -339,19 +343,150 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         self.class
     }
 
-    /// Checks arguments and returns them with their types.
-    pub(crate) fn arguments(
-        &mut self,
-        arguments: &'a [Expression],
-    ) -> Result<(Vec<JavaType>, Vec<hir::Expression>)> {
-        let mut types = Vec::new();
-        let mut values = Vec::new();
-        for argument in arguments {
-            let (ty, value) = self.argument(argument)?;
-            types.push(ty);
-            values.push(value);
+    /// Checks arguments, except those that need to know the parameter they are passed to. If
+    /// only one method comes into question, that includes calls with such arguments.
+    fn arguments(&mut self, given: Given<'a>, is_single: bool) -> Result<Arguments<'a>> {
+        let mut arguments = Arguments::default();
+        match given {
+            Given::Sources(sources) => {
+                for source in sources {
+                    if needs_target(source) || (is_single && has_functions(source)) {
+                        arguments.push(
+                            JavaType::Null,
+                            constant(JavaType::Null.zero()),
+                            Some(source),
+                        );
+                    } else {
+                        let (ty, value) = self.argument(source)?;
+                        arguments.push(ty, value, None);
+                    }
+                }
+            }
+            Given::Values(types, values) => {
+                for (ty, value) in types.into_iter().zip(values) {
+                    arguments.push(ty, value, None);
+                }
+            }
         }
-        Ok((types, values))
+        Ok(arguments)
+    }
+
+    /// Checks the arguments that were left open, now that the method is known, and learns about
+    /// its type variables from them.
+    fn complete(
+        &mut self,
+        position: Position,
+        chosen: &mut Chosen,
+        arguments: &mut Arguments<'a>,
+    ) -> Result<()> {
+        let mut pending: Vec<_> = (0..arguments.sources.len())
+            .filter(|&index| arguments.sources[index].is_some())
+            .collect();
+        while !pending.is_empty() {
+            // First those whose own arguments are known.
+            let is_ready = |&index: &usize| {
+                let Some(function) = self.function_type(chosen.formal(index)) else {
+                    return true;
+                };
+                let is_open = |&ty: &JavaType| {
+                    let inferred = chosen.inferred.as_ref();
+                    inferred.is_some_and(|inferred| inferred.is_open(ty))
+                };
+                !function.parameters.iter().any(is_open)
+            };
+            let next = pending.iter().position(is_ready).unwrap_or(0);
+            let index = pending.remove(next);
+            let Some(source) = arguments.sources[index] else {
+                continue;
+            };
+            let formal = chosen.formal(index);
+            let (ty, value) = match &source.kind {
+                ExpressionKind::Lambda(_) | ExpressionKind::MethodReference(_) => {
+                    let Some(mut function) = self.function_type(formal) else {
+                        return source.position.semantic("a function cannot be passed here");
+                    };
+                    let formals = function.parameters.clone();
+                    if let ExpressionKind::Lambda(lambda) = &source.kind {
+                        for (parameter, &formal) in lambda.parameters.iter().zip(&formals) {
+                            if let Some(ty) = &parameter.ty {
+                                let ty = self.resolve(ty)?;
+                                chosen.learn(formal, ty, Relation::Equal);
+                            }
+                        }
+                    }
+                    if let ExpressionKind::MethodReference(reference) = &source.kind
+                        && let Some(&first) = formals.first()
+                        && chosen
+                            .inferred
+                            .as_ref()
+                            .is_some_and(|inferred| inferred.is_open(first))
+                        && let Some(ty) = self.unbound_receiver(reference)
+                    {
+                        chosen.learn(first, ty, Relation::Equal);
+                    }
+                    let mut open_result = None;
+                    if let Some(inferred) = &chosen.inferred {
+                        let view = |ty: JavaType| ty.substitute(&inferred.types, Side::Out);
+                        function.parameters = formals.iter().map(|&ty| view(ty)).collect();
+                        if let Returned::Type(ty) = function.result {
+                            function.result = if inferred.is_open(ty) {
+                                open_result = Some(ty);
+                                Returned::Open(inferred.known(ty))
+                            } else {
+                                Returned::Type(view(ty))
+                            };
+                        }
+                    }
+                    let (result, value) = self.function_object(source, &function)?;
+                    if let (Some(formal), Some(result)) = (open_result, result) {
+                        chosen.learn(formal, result, Relation::Above);
+                    }
+                    (None, value)
+                }
+                _ => {
+                    let known = match &chosen.inferred {
+                        Some(inferred) => inferred.known(formal),
+                        None => formal,
+                    };
+                    if needs_target(source) {
+                        (None, self.assigned_expression(source, known)?)
+                    } else {
+                        let is_open = |inferred: &Inferred| {
+                            matches!(formal, JavaType::Variable(_)) && inferred.is_open(formal)
+                        };
+                        self.expected = if chosen.inferred.as_ref().is_some_and(is_open) {
+                            Context::Argument
+                        } else {
+                            Context::Type(known)
+                        };
+                        let (ty, value) = self.expression(source)?;
+                        chosen.learn(formal, ty, Relation::Above);
+                        (Some(ty), value)
+                    }
+                }
+            };
+            arguments.values[index] = value;
+            arguments.types[index] = ty.unwrap_or(JavaType::Null);
+            arguments.is_function[index] = ty.is_none();
+        }
+        if chosen.inferred.is_none() && chosen.inference.is_some() {
+            return position.semantic("no types suit the type variables of this call");
+        }
+        let formals: Vec<_> = (0..arguments.types.len())
+            .map(|index| chosen.parameter(index))
+            .collect();
+        for (index, formal) in formals.into_iter().enumerate() {
+            if arguments.is_function[index] {
+                // It has been checked against exactly this type.
+                arguments.types[index] = formal;
+            } else if arguments.sources[index].is_some() {
+                let from = arguments.types[index];
+                if !from.adapts_to(formal) {
+                    return position.semantic(format!("cannot convert {from} to {formal}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Chooses the method or constructor that takes arguments of the given types. The first
@@ -361,10 +496,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         position: Position,
         class: ClassIndex,
         candidates: &[Candidate<'_, 'a>],
-        (types, hidden): (&[JavaType], usize),
+        (arguments, hidden): (&Arguments<'a>, usize),
         explicit: &[JavaType],
         expected: Context,
     ) -> Result<Chosen> {
+        let types = &arguments.types[..];
         let widens = |from: &[JavaType], to: &[JavaType]| {
             from.len() == to.len() && from.iter().zip(to).all(|(from, to)| from.widens_to(*to))
         };
@@ -398,14 +534,22 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     continue;
                 }
                 let used = &parameters[..types.len()];
+                let mut sources = arguments.sources.iter().zip(used);
+                if !sources.all(|(source, &ty)| source.is_none_or(|source| self.fits(source, ty))) {
+                    continue;
+                }
+                let mut inference = None;
                 let inferred = if candidate.variables.is_empty() {
                     None
                 } else if explicit.is_empty() {
                     let result = candidate.result;
-                    match infer(&candidate.variables, used, types, result, expected) {
-                        Some(inferred) => Some(inferred),
-                        None => continue,
-                    }
+                    let variables = &candidate.variables;
+                    let known = Inference::new(variables, used, types, result, expected);
+                    let Some(inferred) = known.solve() else {
+                        continue;
+                    };
+                    inference = Some(known);
+                    Some(inferred)
                 } else if explicit.len() == candidate.variables.len() {
                     match Inferred::explicit(&candidate.variables, explicit) {
                         Some(inferred) => Some(inferred),
@@ -421,7 +565,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let parameters: Vec<_> = parameters.iter().map(view).collect();
                 let used = &parameters[..types.len()];
                 if widens(types, used) || (boxes && adapts(types, used)) {
-                    applicable.push((index, collects, parameters, inferred));
+                    applicable.push((index, collects, parameters, inferred, inference));
                 }
             }
             if !applicable.is_empty() {
@@ -431,25 +575,23 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         // The most specific method could pass its arguments on to all others.
         let is_specific = |parameters: &[JavaType]| {
             let mut others = applicable.iter();
-            others.all(|(_, _, other, _)| widens(parameters, other))
+            others.all(|(_, _, other, ..)| widens(parameters, other))
         };
         let mut specific = applicable
             .iter()
-            .filter(|(_, _, parameters, _)| is_specific(parameters));
-        if let (Some((index, collects, _, inferred)), None) = (specific.next(), specific.next()) {
+            .filter(|(_, _, parameters, ..)| is_specific(parameters));
+        if let (Some((index, collects, _, inferred, inference)), None) =
+            (specific.next(), specific.next())
+        {
             let candidate = &candidates[*index];
-            let parameters = candidate.parameters.iter().map(|ty| match inferred {
-                Some(inferred) => ty.substitute(&inferred.types, Side::In),
-                None => *ty,
-            });
             return Ok(Chosen {
                 index: *index,
                 collects: *collects,
-                parameters: parameters.collect(),
-                result: candidate.result.map(|ty| match inferred {
-                    Some(inferred) => inferred.result(ty, expected),
-                    None => ty,
-                }),
+                formals: candidate.parameters.clone(),
+                formal_result: candidate.result,
+                expected,
+                inferred: inferred.clone(),
+                inference: inference.clone(),
             });
         }
         let info = &self.classes.list[class.0];
@@ -457,7 +599,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let name = candidates
             .first()
             .map_or(class_name, |candidate| candidate.method.name);
-        let shown: Vec<String> = types[hidden..].iter().map(ToString::to_string).collect();
+        let shown = types.iter().zip(&arguments.sources).skip(hidden);
+        let shown: Vec<String> = shown
+            .map(|(ty, source)| match source {
+                Some(_) => "function".to_owned(),
+                None => ty.to_string(),
+            })
+            .collect();
         let call = format!("{name}({})", shown.join(", "));
         if !applicable.is_empty() {
             return position.semantic(format!("the call `{call}` is ambiguous"));
@@ -477,7 +625,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         position: Position,
         receiver_type: JavaType,
         receiver: Receiver,
-        (name, type_arguments, arguments): (&str, &[ast::TypeName], &'a [Expression]),
+        (name, type_arguments, given): (&str, &[ast::TypeName], Given<'a>),
         expected: Context,
     ) -> Result<(Option<JavaType>, hir::Expression)> {
         let classes = self.classes;
@@ -509,8 +657,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
 
         let mut before = Vec::new();
-        let mut types = Vec::new();
-        let mut values = Vec::new();
+        let is_single = is_single(&candidates, given.len() + usize::from(receiver.is_text()));
+        let mut hidden = None;
         // An object to check for null after the arguments are evaluated.
         let mut checked = None;
         let mut object = None;
@@ -526,16 +674,17 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             Receiver::Text(value) => {
                 let value = self.hold(JavaType::String, value, &mut before);
                 checked = Some(value.clone());
-                types.push(JavaType::String);
-                values.push(value);
+                hidden = Some(value);
             }
         }
-        let hidden = types.len();
-        let (argument_types, argument_values) = self.arguments(arguments)?;
-        types.extend(argument_types);
-        values.extend(argument_values);
-        let shown = (&types[..], hidden);
-        let chosen = self.select(position, index, &candidates, shown, &explicit, expected)?;
+        let mut arguments = self.arguments(given, is_single)?;
+        let hidden_count = usize::from(hidden.is_some());
+        if let Some(value) = hidden {
+            arguments.insert(JavaType::String, value);
+        }
+        let shown = (&arguments, hidden_count);
+        let mut chosen = self.select(position, index, &candidates, shown, &explicit, expected)?;
+        self.complete(position, &mut chosen, &mut arguments)?;
         let (declaring, method) = {
             let candidate = &candidates[chosen.index];
             (candidate.declaring, candidate.method)
@@ -552,7 +701,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             return position.semantic(format!("method `{name}` needs an object"));
         }
 
-        let mut arguments = self.pass(method, &chosen, &types, values);
+        let mut arguments = self.pass(method, &chosen, &arguments.types, arguments.values);
         // The class is initialized, and the object checked, after the arguments are
         // evaluated.
         let initialization = method
@@ -578,10 +727,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             None => self.callee(declaring, method, arguments),
         };
         call.location = self.location(position);
-        if let (Some(declared), Some(result)) = (method.result, chosen.result) {
+        let result = chosen.result();
+        if let (Some(declared), Some(result)) = (method.result, result) {
             call = self.refine(call, declared, result);
         }
-        Ok((chosen.result, sequence(before, call)))
+        Ok((result, sequence(before, call)))
     }
 
     /// Converts a value of the type that a declaration has in compiled code to the one that
@@ -612,7 +762,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     ) -> Vec<hir::Expression> {
         let mut collected = None;
         if chosen.collects
-            && let Some((&array, first)) = chosen.parameters.split_last()
+            && let Some((&array, first)) = chosen.parameters().split_last()
             && let Some(element) = array.element()
         {
             let rest = values.split_off(first.len());
@@ -631,7 +781,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
             collected = Some(sequence(statements, array));
         }
-        let values = values.into_iter().zip(types.iter().zip(&chosen.parameters));
+        let parameters = chosen.parameters();
+        let values = values.into_iter().zip(types.iter().zip(&parameters));
         values
             .map(|(value, (&from, &to))| self.adapt(value, from, to))
             .chain(collected)
@@ -673,7 +824,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     ) -> hir::Expression {
         let info = self.classes.method(method);
         let mut choices = self.implementations(class, method);
-        if self.string_method(class, info).is_none() && choices.len() == 1 {
+        if self.string_method(class, info).is_none()
+            // Lambda expressions can implement interfaces, and not all are known yet.
+            && !self.classes.list[class.0].source.is_interface
+            && choices.len() == 1
+        {
             // All objects have the same method.
             let (implementation, _) = choices.remove(0);
             let mut call = self.direct_call(implementation, object, arguments, &info.parameters);
@@ -755,6 +910,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 });
             }
         }
+        self.lambda_calls(method, (&object, &index), &arguments, |condition, call| {
+            body.push(hir::Statement::If {
+                condition,
+                then_body: finish(call),
+                else_body: Vec::new(),
+            });
+        });
         let last = choices.pop();
         for (implementation, instances) in choices {
             let conditions = instances.into_iter().map(|class| {
@@ -797,6 +959,53 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             result: info.result.map(JavaType::nir),
             is_traced: false,
             body,
+        }
+    }
+
+    /// Creates the calls of a method for the objects of lambda expressions, each with the
+    /// condition for it.
+    fn lambda_calls(
+        &mut self,
+        method: (ClassIndex, usize),
+        (object, index): (&hir::Expression, &hir::Expression),
+        arguments: &[hir::Expression],
+        mut add: impl FnMut(hir::Expression, hir::Expression),
+    ) {
+        let classes = self.classes;
+        let info = classes.method(method);
+        let lambdas = classes.lambdas.borrow().clone();
+        for (number, lambda) in lambdas.into_iter().enumerate() {
+            if !classes.is_subclass(lambda.interface, self.class) {
+                continue;
+            }
+            let Some(found) = classes.overriding(lambda.interface, method) else {
+                continue;
+            };
+            let ty = classes.lambda_type(number);
+            let call = match lambda.function {
+                Some(function) if found == lambda.method => {
+                    let target = classes.method(lambda.method);
+                    let mut values = vec![as_type(object.clone(), ty)];
+                    let types = info.parameters.iter().zip(&target.parameters);
+                    for (value, (&from, &to)) in arguments.iter().zip(types) {
+                        values.push(self.refine(value.clone(), from, to));
+                    }
+                    hir::Expression {
+                        ty: target.result.map(JavaType::nir),
+                        kind: hir::ExpressionKind::Call(function, values),
+                        location: None,
+                    }
+                }
+                _ => {
+                    let found = classes.object_method(found).unwrap_or(found);
+                    let object = object.clone();
+                    self.direct_call(found, object, arguments.to_vec(), &info.parameters)
+                }
+            };
+            add(
+                compare(IntPredicate::Eq, index.clone(), type_index(ty)),
+                call,
+            );
         }
     }
 
@@ -852,6 +1061,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .chain(arrays.iter().copied())
         {
             let name = self.classes.name_of(ty);
+            body.push(hir::Statement::If {
+                condition: compare(IntPredicate::Eq, index.clone(), type_index(ty)),
+                then_body: vec![hir::Statement::Return(text(&name))],
+                else_body: Vec::new(),
+            });
+        }
+        for (number, lambda) in self.classes.lambdas.borrow().iter().enumerate() {
+            let ty = self.classes.lambda_type(number);
+            let name = format!("{}$$Lambda", self.classes.runtime_name(lambda.class));
             body.push(hir::Statement::If {
                 condition: compare(IntPredicate::Eq, index.clone(), type_index(ty)),
                 then_body: vec![hir::Statement::Return(text(&name))],
@@ -930,11 +1148,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let mut cases = vec![case(-1, true, file)];
         for (index, &(class, code)) in (0..).zip(functions) {
+            let lambda_name;
             let name = match code {
                 _ if self.classes.list[class.0].is_library => continue,
                 Code::Method(method) => &method.name,
                 Code::Constructor(_) => "<init>",
                 Code::Initializer => "<clinit>",
+                Code::Lambda(number) => {
+                    lambda_name = self.classes.lambdas.borrow()[number].trace_name.clone();
+                    &lambda_name
+                }
                 Code::Dispatch(..) | Code::TypeName | Code::Describe | Code::CheckStore => continue,
             };
             let is_hidden = name == "<init>" && self.classes.is_exception(class);
@@ -1030,7 +1253,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         position: Position,
         ty: JavaType,
         object: hir::Expression,
-        arguments: &'a [Expression],
+        given: Given<'a>,
         inferred_for: Option<Context>,
     ) -> Result<(JavaType, Option<hir::Expression>)> {
         let classes = self.classes;
@@ -1054,16 +1277,23 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
             })
             .collect();
-        let (types, values) = self.arguments(arguments)?;
+        let is_single = is_single(&candidates, given.len());
+        let mut arguments = self.arguments(given, is_single)?;
         let expected = inferred_for.unwrap_or_default();
-        let chosen = self.select(position, class, &candidates, (&types, 0), &[], expected)?;
+        let shown = (&arguments, 0);
+        let mut chosen = self.select(position, class, &candidates, shown, &[], expected)?;
+        self.complete(position, &mut chosen, &mut arguments)?;
         let constructor = candidates[chosen.index].method;
-        let ty = chosen.result.unwrap_or(ty);
+        let ty = if inferred_for.is_some() {
+            chosen.result().unwrap_or(ty)
+        } else {
+            ty
+        };
         self.throws(&constructor.throws, position);
         if !classes.needs_constructor(class) {
             return Ok((ty, None));
         }
-        let values = self.pass(constructor, &chosen, &types, values);
+        let values = self.pass(constructor, &chosen, &arguments.types, arguments.values);
         let arguments = [object].into_iter().chain(values).collect();
         let mut call = self.callee(class, constructor, arguments);
         call.location = self.location(position);
@@ -1088,11 +1318,32 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         } else {
             self.resolve(name)?
         };
+        if is_diamond
+            && let JavaType::Class(class) = ty
+            && self.classes.list[class.index as usize]
+                .parameters
+                .is_empty()
+        {
+            return position.semantic(format!("`{ty}` does not take type arguments"));
+        }
+        let given = Given::Sources(arguments);
+        self.create(position, ty, given, is_diamond.then_some(expected))
+    }
+
+    /// Creates an object with checked or unchecked arguments. The type arguments are inferred
+    /// if `inferred_for` is given.
+    pub(crate) fn create(
+        &mut self,
+        position: Position,
+        ty: JavaType,
+        given: Given<'a>,
+        inferred_for: Option<Context>,
+    ) -> Result<(JavaType, hir::Expression)> {
         let JavaType::Class(class) = ty else {
             if matches!(ty, JavaType::Variable(_)) {
                 return position.semantic(format!("cannot create objects of the variable `{ty}`"));
             }
-            return self.new_string(position, ty, arguments);
+            return self.new_string(position, ty, given);
         };
         if class
             .arguments
@@ -1111,14 +1362,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         if info.source.is_abstract {
             return position.semantic(format!("cannot create objects of {ty}, which is abstract"));
         }
-        if is_diamond && info.parameters.is_empty() {
-            return position.semantic(format!("`{ty}` does not take type arguments"));
-        }
         let mut statements: Vec<_> = self.initialization(class).into_iter().collect();
         let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
         let object = self.hold(ty, object, &mut statements);
-        let inferred_for = is_diamond.then_some(expected);
-        let (ty, call) = self.construct(position, ty, object.clone(), arguments, inferred_for)?;
+        let (ty, call) = self.construct(position, ty, object.clone(), given, inferred_for)?;
         statements.extend(call.map(hir::Statement::Expression));
         Ok((ty, sequence(statements, object)))
     }
@@ -1152,7 +1399,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             statements.push(hir::Statement::Expression(expression(ty.nir(), kind)));
         }
         let own = as_type(object.clone(), own_type);
-        let (_, call) = self.construct(position, own_type, own.clone(), arguments, None)?;
+        let given = Given::Sources(arguments);
+        let (_, call) = self.construct(position, own_type, own.clone(), given, None)?;
         statements.extend(call.map(hir::Statement::Expression));
         if class != self.class && classes.initializes_fields(class) {
             let constructor = &classes.list[class.0].constructors[0];
@@ -1193,9 +1441,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         &mut self,
         position: Position,
         ty: JavaType,
-        arguments: &'a [Expression],
+        given: Given<'a>,
     ) -> Result<(JavaType, hir::Expression)> {
-        let (types, mut values) = self.arguments(arguments)?;
+        let Arguments {
+            types, mut values, ..
+        } = self.arguments(given, false)?;
         let value = match (ty, &types[..]) {
             (JavaType::String, []) => join(string(&[]), string(&[])),
             (JavaType::String, [JavaType::String]) => {
@@ -1267,15 +1517,126 @@ impl<'m, 'a> Candidate<'m, 'a> {
     }
 }
 
-/// The method that a call means.
+/// The method that a call means, with what is known about its type variables.
 pub(crate) struct Chosen {
     /// The position among the candidates.
     index: usize,
     /// Whether the last arguments have to be collected in an array.
     collects: bool,
-    /// The types of the parameters and the result for this call.
-    parameters: Vec<JavaType>,
-    result: Option<JavaType>,
+    /// The types of the parameters and the result in terms of the variables.
+    formals: Vec<JavaType>,
+    formal_result: Option<JavaType>,
+    expected: Context,
+    /// `None` if there are no variables, or no types suit them.
+    inferred: Option<Inferred>,
+    inference: Option<Inference>,
+}
+
+impl Chosen {
+    /// The type of the parameter for an argument, in terms of the variables.
+    fn formal(&self, argument: usize) -> JavaType {
+        let last = self.formals.len() - 1;
+        let ty = self.formals[argument.min(last)];
+        if self.collects && argument >= last {
+            ty.element().unwrap_or(ty)
+        } else {
+            ty
+        }
+    }
+
+    fn view(&self, ty: JavaType) -> JavaType {
+        match &self.inferred {
+            Some(inferred) => ty.substitute(&inferred.types, Side::In),
+            None => ty,
+        }
+    }
+
+    fn parameter(&self, argument: usize) -> JavaType {
+        self.view(self.formal(argument))
+    }
+
+    fn parameters(&self) -> Vec<JavaType> {
+        self.formals.iter().map(|&ty| self.view(ty)).collect()
+    }
+
+    fn result(&self) -> Option<JavaType> {
+        self.formal_result.map(|ty| match &self.inferred {
+            Some(inferred) => inferred.result(ty, self.expected),
+            None => ty,
+        })
+    }
+
+    fn learn(&mut self, formal: JavaType, actual: JavaType, relation: Relation) {
+        if let Some(inference) = &mut self.inference {
+            inference.relate(formal, actual, relation);
+            self.inferred = inference.solve();
+        }
+    }
+}
+
+/// The arguments of a call before they are assigned to parameters.
+pub(crate) enum Given<'a> {
+    Sources(&'a [Expression]),
+    /// Values with their types, for calls that the program does not write as such.
+    Values(Vec<JavaType>, Vec<hir::Expression>),
+}
+
+impl Given<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sources(sources) => sources.len(),
+            Self::Values(types, _) => types.len(),
+        }
+    }
+}
+
+/// Checked arguments. Those with a source still have to be checked, once the parameter is
+/// known.
+#[derive(Default)]
+pub(crate) struct Arguments<'a> {
+    types: Vec<JavaType>,
+    values: Vec<hir::Expression>,
+    sources: Vec<Option<&'a Expression>>,
+    is_function: Vec<bool>,
+}
+
+impl<'a> Arguments<'a> {
+    fn push(&mut self, ty: JavaType, value: hir::Expression, source: Option<&'a Expression>) {
+        self.types.push(ty);
+        self.values.push(value);
+        self.sources.push(source);
+        self.is_function.push(false);
+    }
+
+    /// Adds an argument in front.
+    fn insert(&mut self, ty: JavaType, value: hir::Expression) {
+        self.types.insert(0, ty);
+        self.values.insert(0, value);
+        self.sources.insert(0, None);
+        self.is_function.insert(0, false);
+    }
+}
+
+/// Whether at most one of several methods takes this many arguments.
+fn is_single(candidates: &[Candidate<'_, '_>], count: usize) -> bool {
+    let takes = |candidate: &&Candidate<'_, '_>| {
+        let parameters = candidate.parameters.len();
+        parameters == count || (candidate.method.is_variable && parameters <= count + 1)
+    };
+    candidates.iter().filter(takes).count() <= 1
+}
+
+/// Whether an expression is a call with functions among its arguments, whose types can depend
+/// on what is expected of the call.
+fn has_functions(source: &Expression) -> bool {
+    let (ExpressionKind::Call { arguments, .. }
+    | ExpressionKind::MethodCall { arguments, .. }
+    | ExpressionKind::New(_, arguments)) = &source.kind
+    else {
+        return false;
+    };
+    let mut arguments = arguments.iter();
+    arguments.any(|argument| needs_target(argument) || has_functions(argument))
 }
 
 /// The types of a method's parameters if the last one is replaced by its elements, as

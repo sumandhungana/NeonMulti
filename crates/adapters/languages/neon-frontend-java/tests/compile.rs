@@ -874,7 +874,6 @@ fn reports_unsupported_features_instead_of_guessing() {
             "java.util.List<String> s = null;",
             "the class `java.util.List`",
         ),
-        ("new T() { };", "anonymous classes"),
         ("new String(i, l);", "`new String(int, long)`"),
         (
             "final int x; while (b) x = 1;",
@@ -1430,6 +1429,181 @@ fn rejects_invalid_generics() {
 }
 
 #[test]
+fn accepts_functions() {
+    assert_accepted(&[
+        "class T { Runnable r = () -> {}, s = () -> { return; }, t = this::f; void f() {} Function<String, Integer> l = String::length, m = s -> s.length(), n = (final String s) -> 1, o = (var s) -> 2; }",
+        "class T { void f(int a) { int b = 1; int c; c = 2; Supplier<Integer> s = () -> a + b + c; for (int i : new int[1]) { Runnable r = () -> System.out.println(i); } } }",
+        "class T { Object f(boolean b) { Object o = (Runnable) () -> {}; Runnable r = b ? () -> {} : T::g; return (Supplier<Runnable>) () -> () -> g(); } static void g() {} }",
+        "class T { static <A, B> B ap(A a, Function<? super A, ? extends B> f) { return f.apply(a); } int f() { String s = ap(1, x -> \"\" + x); return ap(\"a\", x -> x.length()) + ap(ap(2, x -> x + 1), (Integer y) -> y * 2) + ap(3, x -> { if (x > 1) return x; return 0; }); } }",
+        "class T { int x; Runnable f() { return new Runnable() { int x = 2; public void run() { x++; T.this.x += x; g(); Runnable r = () -> { this.x++; T.this.g(); }; r.run(); } }; } void g() {} }",
+        "class T<A> { Comparator<A> f(Function<A, Integer> k) { return new Comparator<A>() { public int compare(A a, A b) { A c = a; return k.apply(c) - k.apply(b); } }; } <B> Supplier<B> g(B b) { return new Supplier<B>() { public B get() { return b; } }; } }",
+        "interface F { int f(int a) throws Exception; } class T { F f = a -> { throw new Exception(); }, g = a -> a, h = Math::abs; F i = new F() { public int f(int a) { return a; } }; }",
+        "class T { static int o(Runnable r) { return 1; } static int o(Supplier<String> s) { return 2; } static int o(Function<String, String> s) { return 3; } int f() { return o(() -> {}) + o(() -> \"a\") + o(a -> a); } }",
+        "class T { void f(Object o) { String x = \"\"; Runnable r = new Runnable() { public void run() { int x = 1; String o = \"\"; } }; var a = new Object() { int n = 3; }; a.n++; } }",
+        "interface A<X> { X a(X x); boolean equals(Object o); } interface B extends A<String> { default void d() {} static void s() {} } class T { B b = x -> x.trim(); A<Integer> c = x -> x + 1; }",
+        "class T { int[] f() { IntFunction<int[]> a = int[]::new; Function<Integer, String[][]> b = String[][]::new; Supplier<T> c = T::new; Function<String, StringBuilder> d = StringBuilder::new; return a.apply(1); } }",
+        "class T { static int f(int n) { return n < 1 ? 0 : ((IntUnaryOperator) x -> f(x - 1)).applyAsInt(n); } Comparator<String> c = Comparator.comparing(String::length, (a, b) -> b - a); Comparator<T> d = Comparator.comparing((T t) -> t.h()).thenComparing(t -> t.h()); int h() { return 1; } }",
+        "class T { void f() { try { Runnable r = () -> {}; r.run(); } catch (RuntimeException e) { Supplier<String> s = () -> e.getMessage(); } } int g(Object o) { return o instanceof String s ? ((Supplier<Integer>) () -> s.length()).get() : 0; } }",
+        "class T { int x(int k) { return switch (k) { case 1 -> { Supplier<Integer> s = () -> { return 5; }; yield s.get(); } default -> ((Supplier<Integer>) () -> 2).get(); }; } }",
+    ]);
+}
+
+#[test]
+fn rejects_invalid_functions() {
+    for (source, about) in [
+        (
+            "class T { void f() { int a = 1; a++; Runnable r = () -> System.out.println(a); } }",
+            "`a` changes",
+        ),
+        (
+            "class T { void f() { int a = 1; Runnable r = () -> System.out.println(a); a = 2; } }",
+            "`a` cannot change",
+        ),
+        (
+            "class T { void f() { int a = 1; Runnable r = () -> { a++; }; } }",
+            "cannot assign the final variable `a`",
+        ),
+        (
+            "class T { void f() { for (int i = 0; i < 2; i++) { Runnable r = () -> System.out.println(i); } } }",
+            "`i` cannot change",
+        ),
+        (
+            "class T { void f() { int a; Runnable r = () -> System.out.println(a); } }",
+            "`a` might not have been",
+        ),
+        (
+            "class T { void f(int a) { a = 1; Runnable r = new Runnable() { public void run() { int b = a; } }; } }",
+            "`a` changes",
+        ),
+        (
+            "class T { void f(int a) { Function<Integer, Integer> g = a -> a; } }",
+            "already defined",
+        ),
+        (
+            "class T { void f(int a) { Runnable r = () -> { int a = 1; }; } }",
+            "already defined",
+        ),
+        ("class T { Object o = () -> {}; }", "single abstract method"),
+        (
+            "class T { void f() { var r = () -> {}; } }",
+            "where its interface is known",
+        ),
+        (
+            "class T { Comparator<String> c = a -> 1; }",
+            "takes 2 arguments",
+        ),
+        ("class T { Runnable r = () -> 5; }", "must be a statement"),
+        (
+            "class T { Supplier<Integer> s = () -> {}; }",
+            "does not return a value",
+        ),
+        (
+            "class T { Supplier<Integer> s = () -> \"a\"; }",
+            "cannot convert String to Integer",
+        ),
+        (
+            "class T { Supplier<Integer> s = () -> { return; }; }",
+            "must return a value",
+        ),
+        (
+            "class T { Runnable r = () -> { return 1; }; }",
+            "cannot return a value",
+        ),
+        (
+            "class T { Supplier<Integer> s = () -> f(); static void f() {} }",
+            "does not return a value",
+        ),
+        (
+            "class T { Function<String, Integer> f = (Object o) -> 1; }",
+            "has the type String, not Object",
+        ),
+        (
+            "class T { Runnable r = () -> { throw new Exception(); }; }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { Runnable r = T::f; static void f() throws Exception {} }",
+            "must be caught or declared",
+        ),
+        (
+            "class T { static void f() { Runnable r = () -> this.g(); } void g() {} }",
+            "there is no object here",
+        ),
+        (
+            "class T { Function<Integer, String> f = Integer::toString; }",
+            "ambiguous",
+        ),
+        (
+            "class T { Function<String, String> f = String::length; }",
+            "cannot convert int to String",
+        ),
+        (
+            "class T { Supplier<Integer> f = T::g; int g() { return 1; } }",
+            "needs an object",
+        ),
+        (
+            "abstract class A {} class T { Supplier<A> f = A::new; }",
+            "which is abstract",
+        ),
+        (
+            "interface I { void a(); void b(); } class T { I i = () -> {}; }",
+            "single abstract method",
+        ),
+        (
+            "class T { Runnable r = new Runnable() { }; }",
+            "implement the method `run`",
+        ),
+        (
+            "class T { Runnable r = new Runnable() { void run() {} }; }",
+            "that one is public",
+        ),
+        (
+            "class T { Runnable r = new Runnable(1) { public void run() {} }; }",
+            "takes no arguments",
+        ),
+        (
+            "final class A {} class T { A a = new A() { }; }",
+            "can be extended",
+        ),
+        (
+            "class T { void f() { Runnable r = new Runnable() { public void run() { x = 1; } }; } }",
+            "`x` is not defined",
+        ),
+        (
+            "class T { static void f() { Runnable r = new Runnable() { public void run() { g(); } }; } void g() {} }",
+            "needs an object",
+        ),
+        (
+            "class T { static void f() { Object o = new Object() { T t = T.this; }; } }",
+            "no object of `T`",
+        ),
+        (
+            "class T { void f() { Runnable r = () -> { break; }; } }",
+            "outside of a loop",
+        ),
+        (
+            "class T { void f() { while (true) { Runnable r = () -> { break; }; } } }",
+            "outside of a loop",
+        ),
+        (
+            "class T { static <A> A f(Function<A, A> f, A a) { return a; } T i = f(x -> x.length(), new T()); }",
+            "has no method `length`",
+        ),
+    ] {
+        assert_rejected(compile_file(source), Semantic, about);
+    }
+    for (source, about) in [
+        ("class T { Runnable r = () -> ; }", "expected an expression"),
+        ("class T { Runnable r = () -> {; }", "expected"),
+        ("class T { Runnable r = T::; }", "expected a name"),
+        ("class T { Object o = (a, 1) -> 2; }", "expected `)`"),
+        ("class T { void f() { () -> {}; } }", "not a statement"),
+    ] {
+        assert_rejected(compile_file(source), Syntax, about);
+    }
+}
+
+#[test]
 fn chooses_between_methods_with_variable_arguments() {
     let called = |methods: &str, call: &str| {
         let source = format!(
@@ -1766,6 +1940,10 @@ fn check_deep_nesting() {
         format!("i = {}1;", "a[".repeat(100_000)),
         format!("int[] a = {};", "{".repeat(100_000)),
         format!("i = s{};", ".trim()".repeat(100_000)),
+        format!("Runnable r = {}1;", "() -> ".repeat(100_000)),
+        format!("Runnable r = {}", "() -> { r = ".repeat(100_000)),
+        format!("Object o = {}", "new T() { Object p = ".repeat(100_000)),
+        format!("Object o = {}", "f(x -> ".repeat(100_000)),
         format!(
             "T t = {}null{};",
             "new T(".repeat(100_000),
@@ -1794,6 +1972,11 @@ fn damaged_source_never_panics() {
         "class G<A extends Comparable<? super A>, B> implements I<A> { A[] a; B b; <C extends A> G<C, B> f(G<? extends A, ?> g, C c) { \
         G<G<A, B>, I<A>[]> n = null; A x = (A) g.a[0]; if (x.compareTo(c) < 1 >> 2) return new G<>(); return G.<G<C, B>>id(null); } \
         static <T> T id(T t) { return t; } public int compareTo(I<A> i) { return b == i ? 1 : 0; } } interface I<T> extends Comparable<I<T>> { }",
+    );
+    check_damaged(
+        "class L { int n; Runnable f(int a) { Function<Integer, Function<Integer, L>> g = x -> (final var y) -> { n += x + y + a; return this; }; \
+        Supplier<int[]> s = () -> new int[a]; IntFunction<L[]> m = L[]::new; return n > 1 ? L::new : new Runnable() { int k = a; public void run() \
+        { g.apply(k).apply(1).f(L.this.n).run(); Comparator<L> c = Comparator.comparing((L l) -> l.n).thenComparing(this::h); } int h(L l) { return k; } }; } }",
     );
     let source = "package p; import java.util.*; /* c */ public class T { static int f(final int a) \
         { int x = 0x1F, y; a: for (int i = 0; i < 9; i++) { if (i == 3) continue a; x += i / a; } \

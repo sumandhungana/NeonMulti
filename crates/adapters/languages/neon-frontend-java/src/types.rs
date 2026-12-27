@@ -136,8 +136,6 @@ pub(crate) enum Scalar {
 }
 
 impl Scalar {
-    pub(crate) const STRING: Self = Self::Basic(8);
-
     fn ty(self) -> JavaType {
         match self {
             Self::Basic(index) => SCALARS[usize::from(index)],

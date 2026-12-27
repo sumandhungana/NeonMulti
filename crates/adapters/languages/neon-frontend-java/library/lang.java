@@ -1214,6 +1214,134 @@ final class StringBuilder {
     public String toString() { return $Text.from_part(units, 0, count); }
 }
 
+// Functional interfaces of java.lang, java.util and java.util.function.
+interface Runnable { void run(); }
+interface Callable<V> { V call() throws Exception; }
+interface Supplier<T> { T get(); }
+interface Consumer<T> {
+    void accept(T a);
+    default Consumer<T> andThen(Consumer<? super T> after) { return a -> { accept(a); after.accept(a); }; }
+}
+interface BiConsumer<T, U> { void accept(T a, U b); }
+interface Function<T, R> {
+    R apply(T a);
+    default <V> Function<V, R> compose(Function<? super V, ? extends T> before) { return a -> apply(before.apply(a)); }
+    default <V> Function<T, V> andThen(Function<? super R, ? extends V> after) { return a -> after.apply(apply(a)); }
+    static <T> Function<T, T> identity() { return a -> a; }
+}
+interface BiFunction<T, U, R> {
+    R apply(T a, U b);
+    default <V> BiFunction<T, U, V> andThen(Function<? super R, ? extends V> after) { return (a, b) -> after.apply(apply(a, b)); }
+}
+interface UnaryOperator<T> extends Function<T, T> { static <T> UnaryOperator<T> identity() { return a -> a; } }
+interface BinaryOperator<T> extends BiFunction<T, T, T> { }
+interface Predicate<T> {
+    boolean test(T a);
+    default Predicate<T> and(Predicate<? super T> other) { return a -> test(a) && other.test(a); }
+    default Predicate<T> or(Predicate<? super T> other) { return a -> test(a) || other.test(a); }
+    default Predicate<T> negate() { return a -> !test(a); }
+    static <T> Predicate<T> not(Predicate<? super T> other) { return a -> !other.test(a); }
+    static <T> Predicate<T> isEqual(Object other) { return a -> Objects.equals(other, a); }
+}
+interface BiPredicate<T, U> { boolean test(T a, U b); }
+interface BooleanSupplier { boolean getAsBoolean(); }
+interface IntSupplier { int getAsInt(); }
+interface IntConsumer { void accept(int a); }
+interface IntFunction<R> { R apply(int a); }
+interface ToIntFunction<T> { int applyAsInt(T a); }
+interface ToIntBiFunction<T, U> { int applyAsInt(T a, U b); }
+interface IntBinaryOperator { int applyAsInt(int a, int b); }
+interface IntUnaryOperator {
+    int applyAsInt(int a);
+    default IntUnaryOperator andThen(IntUnaryOperator after) { return a -> after.applyAsInt(applyAsInt(a)); }
+    default IntUnaryOperator compose(IntUnaryOperator before) { return a -> applyAsInt(before.applyAsInt(a)); }
+}
+interface IntPredicate {
+    boolean test(int a);
+    default IntPredicate and(IntPredicate other) { return a -> test(a) && other.test(a); }
+    default IntPredicate or(IntPredicate other) { return a -> test(a) || other.test(a); }
+    default IntPredicate negate() { return a -> !test(a); }
+}
+interface IntToLongFunction { long applyAsLong(int a); }
+interface IntToDoubleFunction { double applyAsDouble(int a); }
+interface LongSupplier { long getAsLong(); }
+interface LongConsumer { void accept(long a); }
+interface LongFunction<R> { R apply(long a); }
+interface ToLongFunction<T> { long applyAsLong(T a); }
+interface ToLongBiFunction<T, U> { long applyAsLong(T a, U b); }
+interface LongBinaryOperator { long applyAsLong(long a, long b); }
+interface LongUnaryOperator {
+    long applyAsLong(long a);
+    default LongUnaryOperator andThen(LongUnaryOperator after) { return a -> after.applyAsLong(applyAsLong(a)); }
+    default LongUnaryOperator compose(LongUnaryOperator before) { return a -> applyAsLong(before.applyAsLong(a)); }
+}
+interface LongPredicate {
+    boolean test(long a);
+    default LongPredicate and(LongPredicate other) { return a -> test(a) && other.test(a); }
+    default LongPredicate or(LongPredicate other) { return a -> test(a) || other.test(a); }
+    default LongPredicate negate() { return a -> !test(a); }
+}
+interface LongToIntFunction { int applyAsInt(long a); }
+interface LongToDoubleFunction { double applyAsDouble(long a); }
+interface DoubleSupplier { double getAsDouble(); }
+interface DoubleConsumer { void accept(double a); }
+interface DoubleFunction<R> { R apply(double a); }
+interface ToDoubleFunction<T> { double applyAsDouble(T a); }
+interface ToDoubleBiFunction<T, U> { double applyAsDouble(T a, U b); }
+interface DoubleBinaryOperator { double applyAsDouble(double a, double b); }
+interface DoubleUnaryOperator {
+    double applyAsDouble(double a);
+    default DoubleUnaryOperator andThen(DoubleUnaryOperator after) { return a -> after.applyAsDouble(applyAsDouble(a)); }
+    default DoubleUnaryOperator compose(DoubleUnaryOperator before) { return a -> applyAsDouble(before.applyAsDouble(a)); }
+}
+interface DoublePredicate {
+    boolean test(double a);
+    default DoublePredicate and(DoublePredicate other) { return a -> test(a) && other.test(a); }
+    default DoublePredicate or(DoublePredicate other) { return a -> test(a) || other.test(a); }
+    default DoublePredicate negate() { return a -> !test(a); }
+}
+interface DoubleToIntFunction { int applyAsInt(double a); }
+interface DoubleToLongFunction { long applyAsLong(double a); }
+interface Comparator<T> {
+    int compare(T a, T b);
+    boolean equals(Object other);
+    default Comparator<T> reversed() { return (a, b) -> compare(b, a); }
+    default Comparator<T> thenComparing(Comparator<? super T> other) {
+        return (a, b) -> {
+            int order = compare(a, b);
+            return order != 0 ? order : other.compare(a, b);
+        };
+    }
+    default <U extends Comparable<? super U>> Comparator<T> thenComparing(Function<? super T, ? extends U> key) {
+        return thenComparing(comparing(key));
+    }
+    default Comparator<T> thenComparingInt(ToIntFunction<? super T> key) { return thenComparing(comparingInt(key)); }
+    default Comparator<T> thenComparingDouble(ToDoubleFunction<? super T> key) { return thenComparing(comparingDouble(key)); }
+    static <T extends Comparable<? super T>> Comparator<T> naturalOrder() { return (a, b) -> a.compareTo(b); }
+    static <T extends Comparable<? super T>> Comparator<T> reverseOrder() { return (a, b) -> b.compareTo(a); }
+    static <T, U extends Comparable<? super U>> Comparator<T> comparing(Function<? super T, ? extends U> key) {
+        return (a, b) -> key.apply(a).compareTo(key.apply(b));
+    }
+    static <T, U> Comparator<T> comparing(Function<? super T, ? extends U> key, Comparator<? super U> order) {
+        return (a, b) -> order.compare(key.apply(a), key.apply(b));
+    }
+    static <T> Comparator<T> comparingInt(ToIntFunction<? super T> key) {
+        return (a, b) -> Integer.compare(key.applyAsInt(a), key.applyAsInt(b));
+    }
+    static <T> Comparator<T> comparingLong(ToLongFunction<? super T> key) {
+        return (a, b) -> Long.compare(key.applyAsLong(a), key.applyAsLong(b));
+    }
+    static <T> Comparator<T> comparingDouble(ToDoubleFunction<? super T> key) {
+        return (a, b) -> Double.compare(key.applyAsDouble(a), key.applyAsDouble(b));
+    }
+    static <T> Comparator<T> nullsFirst(Comparator<? super T> order) {
+        return (a, b) -> a == null ? b == null ? 0 : -1 : b == null ? 1 : order == null ? 0 : order.compare(a, b);
+    }
+    static <T> Comparator<T> nullsLast(Comparator<? super T> order) {
+        return (a, b) -> a == null ? b == null ? 0 : 1 : b == null ? -1 : order == null ? 0 : order.compare(a, b);
+    }
+}
+
 class Objects {
     static int hash(Object... values) {
         if (values == null) return 0;

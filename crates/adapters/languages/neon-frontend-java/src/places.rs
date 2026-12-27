@@ -95,11 +95,18 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Finds the variable that names separated by dots begin with, and how many of
     /// the names belong to it. The others are members of its value.
-    pub(crate) fn find(&self, path: &[String], position: Position) -> Result<(Variable, usize)> {
+    pub(crate) fn find(
+        &mut self,
+        path: &[String],
+        position: Position,
+    ) -> Result<(Variable, usize)> {
         let first = &path[0];
         match self.visible(first) {
             Some(Name::Local(local)) => return Ok((Variable::Local(local), 1)),
-            Some(Name::BeingDeclared) => {
+            Some(Name::Outer(outer)) => {
+                return Ok((Variable::Local(self.capture(outer, position)?), 1));
+            }
+            Some(Name::This | Name::BeingDeclared) => {
                 return position.unsupported("variables used in their own initial value");
             }
             None => {}
@@ -178,6 +185,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         path: &[String],
         position: Position,
     ) -> Result<(JavaType, hir::Expression)> {
+        if let Some((mut ty, mut value)) = self.object_with_field(&path[0], position)? {
+            for name in path {
+                (ty, value) = self.member(position, ty, value, name)?;
+            }
+            return Ok((ty, value));
+        }
         let (variable, count) = self.find(path, position)?;
         let (mut ty, value) = self.read(variable, &path[..count], position)?;
         let mut value = self.initialized(variable, value);
@@ -403,6 +416,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
             },
             ExpressionKind::Name(path) => {
+                if let Some((ty, object)) = self.object_with_field(&path[0], position)? {
+                    let (ty, object, name) = match path.split_last() {
+                        Some((name, first)) if !first.is_empty() => {
+                            let (ty, object) = self.named(first, position)?;
+                            (ty, object, name)
+                        }
+                        _ => (ty, object, &path[0]),
+                    };
+                    return self.object_place(position, ty, object, name, before);
+                }
                 let (variable, count) = self.find(path, position)?;
                 if let Some((name, object)) = path.split_last().filter(|_| count < path.len()) {
                     let (ty, object) = self.named(object, position)?;
@@ -666,6 +689,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let value = Box::new(value);
         let kind = match variable {
             Variable::Local(local) => {
+                if self.locals[local.0].is_captured {
+                    return position.semantic(format!(
+                        "variable `{}` cannot change, since a lambda expression or anonymous class uses it",
+                        self.hir_locals[local.0].name
+                    ));
+                }
+                self.locals[local.0].is_changed |= self.is_certain(local);
                 self.assign(local);
                 self.caught.remove(&local);
                 if is_exchange {

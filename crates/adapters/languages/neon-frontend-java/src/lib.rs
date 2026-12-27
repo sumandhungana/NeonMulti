@@ -1,7 +1,7 @@
 //! The Java frontend: turns Java source code into HIR.
 //!
-//! It supports a subset of Java 17: classes, interfaces, enums, records and generics,
-//! strings and arrays, local variables of the primitive types, all operators on them,
+//! It supports a subset of Java 17: classes, interfaces, enums, records, generics and
+//! lambda expressions, strings and arrays, local variables of the primitive types, all operators on them,
 //! structured control flow, exceptions, `Math` and the wrapper classes, and
 //! `System.out.print` and `println`, including text joined with `+`. Everything else is
 //! reported as an error, never compiled to something approximate.
@@ -14,6 +14,7 @@ mod error;
 mod exceptions;
 mod fold;
 mod generics;
+mod lambdas;
 mod lexer;
 mod parser;
 mod places;

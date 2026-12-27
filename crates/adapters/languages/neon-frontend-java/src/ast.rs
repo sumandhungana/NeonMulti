@@ -75,6 +75,13 @@ pub(crate) enum ClassForm {
     /// The body of an enum constant, which is a subclass of the enum around it.
     ConstantBody,
     Record(Box<Record>),
+    /// The body after `new T(...)`. The type is the superclass, even if it is an interface.
+    Anonymous {
+        /// The position of the method around it, if there is one.
+        method: Option<usize>,
+        /// Whether there is no object of the class around it.
+        is_static: bool,
+    },
 }
 
 /// What is special about a record.
@@ -116,6 +123,10 @@ pub(crate) struct Method {
 impl Class {
     pub(crate) const fn is_enum(&self) -> bool {
         matches!(self.form, ClassForm::Enum)
+    }
+
+    pub(crate) const fn is_anonymous(&self) -> bool {
+        matches!(self.form, ClassForm::Anonymous { .. })
     }
 
     pub(crate) const fn is_constant_body(&self) -> bool {
@@ -320,6 +331,16 @@ pub(crate) enum ExpressionKind {
     Super,
     /// `new` with the arguments of the constructor.
     New(TypeName, Vec<Expression>),
+    /// `new` with a class body, given the name of the nested class for it.
+    NewAnonymous {
+        ty: TypeName,
+        arguments: Vec<Expression>,
+        class: String,
+    },
+    /// The object around that of an anonymous class, as in `Outer.this`.
+    OuterThis(Vec<String>),
+    Lambda(Box<Lambda>),
+    MethodReference(Box<MethodReference>),
     /// `new` with the type of the array and the lengths of its first dimensions.
     NewArray(TypeName, Vec<Expression>),
     /// `{a, b}`, with the type if it follows `new`.
@@ -362,6 +383,45 @@ pub(crate) enum ExpressionKind {
         /// The name of the nested class for its body, if it has one.
         body: Option<String>,
     },
+}
+
+#[derive(Debug)]
+pub(crate) struct Lambda {
+    /// The position among the lambda expressions of the class, where inner ones come first.
+    pub(crate) number: usize,
+    pub(crate) parameters: Vec<LambdaParameter>,
+    pub(crate) body: LambdaBody,
+}
+
+#[derive(Debug)]
+pub(crate) struct LambdaParameter {
+    pub(crate) name: String,
+    pub(crate) position: Position,
+    pub(crate) is_final: bool,
+    /// `None` if it has to be inferred.
+    pub(crate) ty: Option<TypeName>,
+}
+
+#[derive(Debug)]
+pub(crate) enum LambdaBody {
+    Expression(Expression),
+    Block(Vec<Statement>),
+}
+
+/// `qualifier::name`, or `qualifier::new` without a name.
+#[derive(Debug)]
+pub(crate) struct MethodReference {
+    pub(crate) qualifier: Qualifier,
+    pub(crate) type_arguments: Vec<TypeName>,
+    pub(crate) name: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) enum Qualifier {
+    /// A value, or the name of a class.
+    Expression(Expression),
+    Type(TypeName),
+    Super,
 }
 
 #[derive(Debug)]

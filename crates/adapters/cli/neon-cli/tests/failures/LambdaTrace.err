@@ -1,0 +1,32 @@
+java.lang.IllegalStateException: static
+	at LambdaTrace.fail(LambdaTrace.java:7)
+	at LambdaTrace.lambda$static$0(LambdaTrace.java:4)
+	at LambdaTrace.attempt(LambdaTrace.java:11)
+	at LambdaTrace.main(LambdaTrace.java:24)
+java.lang.IllegalStateException: field
+	at LambdaTrace.fail(LambdaTrace.java:7)
+	at LambdaTrace.lambda$new$1(LambdaTrace.java:5)
+	at LambdaTrace.lambda$main$5(LambdaTrace.java:25)
+	at LambdaTrace.attempt(LambdaTrace.java:11)
+	at LambdaTrace.main(LambdaTrace.java:25)
+java.lang.IllegalStateException: inner
+	at LambdaTrace.fail(LambdaTrace.java:7)
+	at LambdaTrace.lambda$nested$2(LambdaTrace.java:18)
+	at LambdaTrace.lambda$nested$3(LambdaTrace.java:19)
+	at LambdaTrace.attempt(LambdaTrace.java:11)
+	at LambdaTrace.nested(LambdaTrace.java:17)
+	at LambdaTrace.main(LambdaTrace.java:26)
+java.lang.IllegalStateException: second
+	at LambdaTrace.fail(LambdaTrace.java:7)
+	at LambdaTrace.lambda$nested$4(LambdaTrace.java:21)
+	at LambdaTrace.attempt(LambdaTrace.java:11)
+	at LambdaTrace.nested(LambdaTrace.java:21)
+	at LambdaTrace.main(LambdaTrace.java:26)
+java.lang.IllegalStateException: anonymous
+	at LambdaTrace.fail(LambdaTrace.java:7)
+	at LambdaTrace$1.run(LambdaTrace.java:29)
+	at LambdaTrace.attempt(LambdaTrace.java:11)
+	at LambdaTrace.main(LambdaTrace.java:27)
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0
+	at LambdaTrace.lambda$main$6(LambdaTrace.java:34)
+	at LambdaTrace.main(LambdaTrace.java:35)

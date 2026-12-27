@@ -29,6 +29,10 @@ To install and use it, see [getting-started.md](getting-started.md).
   `InputMismatchException`, `ConcurrentModificationException` and `EmptyStackException`.
 - Generic classes, interfaces, records and methods, with bounds, wildcards, raw types, `<>`
   and inferred type arguments; `Comparable`.
+- Lambda expressions, method references and anonymous classes, which can use the variables
+  and the object around them; the functional interfaces of `java.util.function`,
+  `Runnable`, `Callable`, and `Comparator` with `comparing`, `thenComparing`, `reversed` and
+  the like.
 - Automatic conversion between primitive types and their classes, as in `Object o = 1`,
   with the same shared objects for small numbers as in Java; the values, comparisons and
   hash codes of `Integer`, `Double` and the others, and `Number`.
@@ -71,6 +75,9 @@ Everything else is reported as "not supported yet" with its position.
   it eventually; see [ADR 11](adr/0011-allocate-without-freeing.md).
 - A `NullPointerException` does not say what was `null`, and a `ClassCastException` does
   not name the modules of the classes.
+- Inner classes without `static`, local classes, and anonymous classes with `<>` are
+  missing.
+- Each evaluation of a lambda expression creates an object, also where Java reuses one.
 - Generic constructors and the types of members of generic classes, as in `A<B>.C`, are
   missing. A few calls need explicit type arguments that Java can infer.
 - An object of a wrong class in a generic one, which takes an unchecked conversion, can be
@@ -108,7 +115,7 @@ Everything else is reported as "not supported yet" with its position.
 | J5 (done) | `throw`, `try`, `catch`, stack traces | Exceptions in HIR |
 | J6a (done) | Numbers and other primitive values as objects | J4 |
 | J6b (done) | Generic classes and methods | J6a |
-| J6c | Lambdas, method references, anonymous classes | J6b |
+| J6c (done) | Lambdas, method references, anonymous classes | J6b |
 | J6d | Core collections, and `for` over them | J5 and J6b |
 
 A garbage collector is not part of these steps. It becomes necessary once programs run

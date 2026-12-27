@@ -15,13 +15,15 @@ use neon_nir::{Constant, FieldIndex, IntPredicate, SourceFileId, SourceLocation,
 use crate::ast::{
     self, BinaryOp, Expression, ExpressionKind, Literal, Method, StatementKind, UnaryOp,
 };
+use crate::calls::Given;
 use crate::classes::{Class, ClassIndex, Classes, Code, Initializer, OBJECT_CLASS};
 use crate::error::{JavaError, Position};
 use crate::exceptions::Thrown;
 use crate::fold::{fold, integer_value};
 use crate::generics::{Context, is_within_bounds, pair, parameters};
+use crate::lambdas::{Surrounding, needs_target};
 use crate::statements::{Expected, JumpTarget, State, merge};
-use crate::types::{JavaType, LONG, Scalar};
+use crate::types::{JavaType, LONG};
 use crate::values::{
     add_pieces, array_get, array_set, as_type, compare, conditional_type, constant, convert,
     expression, runtime_statement, sequence, string, type_index, unary,
@@ -50,67 +52,8 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
             MethodChecker::new(&classes, index).static_values()?;
         }
     }
-    let mut functions = Vec::new();
-    let mut start_function = None;
-    let mut describe_function = None;
-    let mut store_function = None;
-    let mut name_function = None;
-    let mut has_library_code = false;
-    // Compiling a function can request others.
-    loop {
-        let index = functions.len();
-        let request = classes.functions.borrow().get(index).copied();
-        let Some((class, code)) = request else {
-            break;
-        };
-        let info = &classes.list[class.0];
-        has_library_code |= info.is_library;
-        let checker = MethodChecker::new(&classes, class);
-        let mut function = match code {
-            Code::Method(method) => {
-                let is_program = !info.is_library && info.outer.is_none();
-                if is_program && method.is_main() && start_function.is_none() {
-                    start_function = Some(start(&classes, class, FunctionIndex(index)));
-                }
-                checker.method(method)?
-            }
-            Code::Constructor(constructor) => checker.constructor(constructor)?,
-            Code::Initializer => checker.initializer()?,
-            Code::Dispatch(class, index) => checker.dispatcher((class, index)),
-            // The code of these depends on all other functions.
-            Code::TypeName => {
-                name_function = Some((index, class));
-                checker.type_name(&[])
-            }
-            // Its code depends on all other functions.
-            Code::CheckStore => {
-                store_function = Some((index, class));
-                checker.store_check(&[JavaType::Array(Scalar::STRING, 1)])
-            }
-            Code::Describe => {
-                describe_function = Some((index, class));
-                checker.type_name(&[])
-            }
-        };
-        function.is_traced = !info.is_library
-            && matches!(
-                code,
-                Code::Method(_) | Code::Constructor(_) | Code::Initializer
-            );
-        functions.push(function);
-    }
-    if let Some((index, class)) = name_function {
-        let checker = MethodChecker::new(&classes, class);
-        functions[index] = checker.type_name(&classes.arrays.borrow());
-    }
-    if let Some((index, class)) = store_function {
-        let checker = MethodChecker::new(&classes, class);
-        functions[index] = checker.store_check(&classes.arrays.borrow());
-    }
-    if let Some((index, class)) = describe_function {
-        let checker = MethodChecker::new(&classes, class);
-        functions[index] = checker.describe(&classes.functions.borrow(), path);
-    }
+    let (functions, start_function, has_library_code) = compile_all(&classes, path)?;
+    let mut functions = functions;
 
     let mut source_files = vec![path.to_owned()];
     if has_library_code {
@@ -138,6 +81,95 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
         exception_type: Some(classes.throwable().heap_type()),
         call_stack: Some(hir::CallStack { frames, depth }),
     })
+}
+
+/// Compiles everything that is requested. Also returns the function that starts the program,
+/// and whether there is code of the library.
+fn compile_all(
+    classes: &Classes<'_>,
+    path: &str,
+) -> Result<(Vec<hir::Function>, Option<hir::Function>, bool)> {
+    let mut functions: Vec<Option<hir::Function>> = Vec::new();
+    let mut start_function = None;
+    // The code of these depends on all other functions and classes.
+    let mut last = Vec::new();
+    let mut has_library_code = false;
+    loop {
+        // Compiling a function can request others.
+        let index = functions.len();
+        let request = classes.functions.borrow().get(index).copied();
+        if let Some((class, code)) = request {
+            let info = &classes.list[class.0];
+            has_library_code |= info.is_library;
+            let mut checker = MethodChecker::new(classes, class);
+            let function = match code {
+                // The code around these compiles them.
+                Code::Lambda(_) => None,
+                Code::Method(_) | Code::Constructor(_) if info.source.is_anonymous() => None,
+                Code::Method(method) => {
+                    let is_program = !info.is_library && info.outer.is_none();
+                    if is_program && method.is_main() && start_function.is_none() {
+                        start_function = Some(start(classes, class, FunctionIndex(index)));
+                    }
+                    checker.method_name = &method.name;
+                    Some(checker.method(method)?)
+                }
+                Code::Constructor(constructor) => {
+                    checker.method_name = "new";
+                    Some(checker.constructor(constructor)?)
+                }
+                Code::Initializer => {
+                    checker.method_name = "static";
+                    Some(checker.initializer()?)
+                }
+                Code::Dispatch(..) | Code::TypeName | Code::CheckStore | Code::Describe => {
+                    last.push((index, class, code));
+                    None
+                }
+            };
+            functions.push(function);
+            continue;
+        }
+        for &(index, class, code) in &last {
+            let checker = MethodChecker::new(classes, class);
+            functions[index] = Some(match code {
+                Code::Dispatch(class, method) => checker.dispatcher((class, method)),
+                Code::CheckStore => checker.store_check(&classes.arrays.borrow()),
+                Code::Describe => checker.describe(&classes.functions.borrow(), path),
+                _ => checker.type_name(&classes.arrays.borrow()),
+            });
+        }
+        // Those can request functions as well, which in turn can affect them.
+        if classes.functions.borrow().len() == functions.len() {
+            break;
+        }
+    }
+
+    let mut compiled = Vec::new();
+    for (index, function) in functions.into_iter().enumerate() {
+        let (class, code) = classes.functions.borrow()[index];
+        let function = match (function.or_else(|| classes.take_kept(index)), code) {
+            (Some(function), _) => Some(function),
+            // Nothing creates objects of this class.
+            (None, Code::Method(method)) => {
+                Some(MethodChecker::new(classes, class).method(method)?)
+            }
+            (None, _) => None,
+        };
+        let Some(mut function) = function else {
+            return classes.list[class.0]
+                .source
+                .position
+                .unsupported("anonymous classes here");
+        };
+        function.is_traced |= !classes.list[class.0].is_library
+            && matches!(
+                code,
+                Code::Method(_) | Code::Constructor(_) | Code::Initializer
+            );
+        compiled.push(function);
+    }
+    Ok((compiled, start_function, has_library_code))
 }
 
 /// The variables of the library that keep track of calls.
@@ -295,6 +327,10 @@ pub(crate) struct Local {
     pub(crate) is_pattern: bool,
     /// The value of a final variable that Java treats as a constant.
     pub(crate) constant: Option<hir::ExpressionKind>,
+    /// Whether it was assigned when it already had a value.
+    pub(crate) is_changed: bool,
+    /// Whether a lambda expression or anonymous class has a copy, so that it must not change.
+    pub(crate) is_captured: bool,
 }
 
 /// Part of a text that `+` joins.
@@ -324,9 +360,14 @@ pub(crate) enum Place {
 }
 
 /// What a name without a class refers to.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Name {
     Local(LocalId),
+    /// A variable of the code around a lambda expression or anonymous class, by its position
+    /// there.
+    Outer(usize),
+    /// The object that the code around belongs to.
+    This,
     /// A variable whose initial value is being checked.
     BeingDeclared,
 }
@@ -370,6 +411,12 @@ pub(crate) struct Pending {
     pub(crate) is_static: bool,
 }
 
+impl Receiver {
+    pub(crate) const fn is_text(&self) -> bool {
+        matches!(self, Self::Text(_))
+    }
+}
+
 pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) classes: &'c Classes<'a>,
     pub(crate) class: ClassIndex,
@@ -411,6 +458,14 @@ pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) assigned_blanks: Vec<LocalId>,
     /// The variable for the result of a `return` that has to run `finally` first.
     pub(crate) return_value: Option<LocalId>,
+    /// The connection to the code around a lambda expression or anonymous class.
+    pub(crate) surrounding: Surrounding,
+    /// The type that callers get, if it is more general than that of the result.
+    pub(crate) returned: Option<JavaType>,
+    /// The types of the results so far, if that of the result has to be inferred.
+    pub(crate) open_results: Option<Vec<JavaType>>,
+    /// The name of the method, for stack traces.
+    pub(crate) method_name: &'a str,
 }
 
 impl<'c, 'a> MethodChecker<'c, 'a> {
@@ -439,6 +494,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             caught: HashMap::new(),
             assigned_blanks: Vec::new(),
             return_value: None,
+            surrounding: Surrounding::default(),
+            returned: None,
+            open_results: None,
+            method_name: "",
         }
     }
 
@@ -621,7 +680,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     ) -> Result<hir::Function> {
         let class = &self.classes.list[self.class.0];
         self.is_creating = true;
-        self.variables.clone_from(&class.parameters);
+        self.variables = self.classes.visible_variables(self.class, false, &[]);
         let this = self.declare_this();
         let mut types = String::new();
         if let Some(source) = source {
@@ -670,7 +729,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             // Enums call their own constructor before that of a constant's body.
             class
                 .superclass
-                .filter(|_| !class.source.is_constant_body())
+                .filter(|_| !class.source.is_constant_body() && !class.source.is_anonymous())
         };
         if target == Some(OBJECT_CLASS) && !arguments.is_empty() {
             return position.semantic("the constructor of `Object` takes no arguments");
@@ -685,7 +744,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 class.supertypes.first().copied().unwrap_or(from)
             };
             let value = convert(this.clone(), from, to);
-            let (_, call) = self.construct(position, to, value, arguments, None)?;
+            let given = Given::Sources(arguments);
+            let (_, call) = self.construct(position, to, value, given, None)?;
             self.this = object;
             body.extend(call.into_iter().map(hir::Statement::Expression));
             self.declare_pattern_variables(&mut body);
@@ -702,6 +762,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         let throws = source.map_or(&[][..], |source| &source.throws);
         self.check_thrown(&self.classes.resolve_exceptions(throws, self.class)?)?;
+        body.splice(0..0, self.load_captured());
         Ok(hir::Function {
             name: format!("{}.<init>({types})", class.name),
             parameter_count,
@@ -715,7 +776,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Assigns the initial values of the object's fields.
     pub(crate) fn field_values(&mut self, this: &hir::Expression) -> Result<Vec<hir::Statement>> {
         // They are outside of the constructor, so its parameters are not visible.
-        let scope = std::mem::take(&mut self.scope);
+        let is_outside = |entry: &(&str, Name)| matches!(entry.1, Name::Outer(_));
+        let outside = self.scope.iter().copied().filter(is_outside).collect();
+        let scope = std::mem::replace(&mut self.scope, outside);
         let classes = self.classes;
         let mut body = Vec::new();
         for (index, field) in classes.list[self.class.0].fields.iter().enumerate() {
@@ -747,7 +810,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         };
         let types = self.declare_parameters(&method.parameters)?;
         let parameter_count = self.locals.len();
-        let body = match &method.body {
+        let mut body = match &method.body {
             Some(body) => self.block(body)?,
             None => Vec::new(),
         };
@@ -761,6 +824,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .classes
             .resolve_exceptions(&method.throws, self.class)?;
         self.check_thrown(&throws)?;
+        body.splice(0..0, self.load_captured());
         Ok(hir::Function {
             name: format!(
                 "{}.{}({types})",
@@ -788,7 +852,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     pub(crate) fn require_new(&self, name: &str, position: Position) -> Result<()> {
-        if self.visible(name).is_some() {
+        let is_outside = |entry| matches!(entry, Name::Outer(outer) if self.surrounding.outers[outer].crosses_class);
+        if self.visible(name).is_some_and(|entry| !is_outside(entry)) {
             return position.semantic(format!("variable `{name}` is already defined"));
         }
         Ok(())
@@ -801,6 +866,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             is_final,
             is_pattern: false,
             constant: None,
+            is_changed: false,
+            is_captured: false,
         });
         self.hir_locals.push(hir::Local {
             name: name.to_owned(),
@@ -817,7 +884,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     pub(crate) fn visible(&self, name: &str) -> Option<Name> {
         let is_visible = |entry: &Name| match entry {
             Name::Local(local) => !self.locals[local.0].is_pattern || self.is_certain(*local),
-            Name::BeingDeclared => true,
+            // Members of the class hide variables from outside of it.
+            Name::Outer(outer) => {
+                !self.surrounding.outers[*outer].crosses_class
+                    || self.classes.find_field(self.class, name).is_none()
+            }
+            Name::This | Name::BeingDeclared => true,
         };
         let mut entries = self.scope.iter().rev();
         entries.find_map(|&(other, entry)| (other == name && is_visible(&entry)).then_some(entry))
@@ -887,6 +959,26 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
         let array = self.allocate(ty, &held);
         Ok((ty, sequence(statements, array)))
+    }
+
+    /// Creates an array whose length is an `int`.
+    pub(crate) fn array_of_length(
+        &mut self,
+        ty: JavaType,
+        length: hir::Expression,
+        position: Position,
+    ) -> Result<hir::Expression> {
+        check_array(ty, position)?;
+        let mut statements = Vec::new();
+        let length = self.hold(JavaType::Int, length, &mut statements);
+        let is_negative = compare(
+            IntPredicate::Slt,
+            length.clone(),
+            constant(Constant::I32(0)),
+        );
+        statements.push(self.fail_if(is_negative, "negativeSize", vec![length.clone()]));
+        let array = self.allocate(ty, &[length]);
+        Ok(sequence(statements, array))
     }
 
     /// Creates an array, and arrays for its elements if there are more lengths.
@@ -1005,6 +1097,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 (ty, as_type(this, ty))
             }
             ExpressionKind::New(name, arguments) => self.new_object(position, name, arguments)?,
+            ExpressionKind::NewAnonymous {
+                ty,
+                arguments,
+                class,
+            } => self.anonymous(position, ty, arguments, class)?,
+            ExpressionKind::OuterThis(path) => self.outer_this(path, position)?,
+            ExpressionKind::Lambda(_) | ExpressionKind::MethodReference(_) => {
+                return position
+                    .semantic("a function can only be used where its interface is known");
+            }
             ExpressionKind::Member(value, name) => {
                 if let Some(variable) = self.own_field(value, name) {
                     let path = ["this".to_owned(), name.clone()];
@@ -1116,6 +1218,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     let expected = Some(Expected::Cast(ty));
                     return self.switch_expression(operand.position, switch, expected);
                 }
+                if needs_target(operand) {
+                    return Ok((ty, self.assigned_expression(operand, ty)?));
+                }
                 let (from, operand) = self.expression(operand)?;
                 (ty, self.cast(operand, from, ty, position)?)
             }
@@ -1145,6 +1250,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     ) -> Result<hir::Expression> {
         if let ExpressionKind::Elements(None, elements) = &source.kind {
             return self.elements(ty, elements, source.position);
+        }
+        if let ExpressionKind::Lambda(_) | ExpressionKind::MethodReference(_) = &source.kind {
+            return self.function(source, ty);
         }
         if let ExpressionKind::Switch(switch) = &source.kind {
             let expected = Some(Expected::Assignment(ty));
@@ -1184,7 +1292,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         expected: Option<JavaType>,
     ) -> Result<(JavaType, hir::Expression, bool)> {
         let ExpressionKind::Conditional(condition, then_value, else_value) = &source.kind else {
-            if let (ExpressionKind::Switch(_), Some(ty)) = (&source.kind, expected) {
+            if let (true, Some(ty)) = (
+                needs_target(source) || matches!(source.kind, ExpressionKind::Switch(_)),
+                expected,
+            ) {
                 return Ok((ty, self.assigned_expression(source, ty)?, true));
             }
             if let Some(expected) = expected {

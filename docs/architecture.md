@@ -48,7 +48,7 @@ crates/
 |---|---|---|
 | Choose the language by file extension | `Compiler::frontend_for`, from the list in `neon-cli/src/languages.rs` | `language Java` |
 | Text to syntax tree | `neon-frontend-java`: `lexer.rs`, `parser.rs` | `parse` |
-| Types and rules of the language; HIR | `neon-frontend-java`: `check.rs` and the files it uses: `classes.rs`, `statements.rs`, `exceptions.rs`, `generics.rs`, `places.rs`, `calls.rs`, `text.rs`, `values.rs` | `check` |
+| Types and rules of the language; HIR | `neon-frontend-java`: `check.rs` and the files it uses: `classes.rs`, `statements.rs`, `exceptions.rs`, `generics.rs`, `lambdas.rs`, `places.rs`, `calls.rs`, `text.rs`, `values.rs` | `check` |
 | Variables to SSA form, exceptions to checks after calls; NIR | `neon-hir`: `lower.rs` | `lower` |
 | Check the NIR | `neon-nir`: `verify.rs` | `verify` |
 | NIR to LLVM IR | `neon-codegen-llvm`: `emit.rs` | `llvm` |

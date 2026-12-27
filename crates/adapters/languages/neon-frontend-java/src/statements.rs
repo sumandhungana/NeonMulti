@@ -233,7 +233,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
                 let value = match (value, self.result) {
                     (None, None) => None,
-                    (Some(value), Some(result)) => Some(self.assigned_expression(value, result)?),
+                    (Some(value), Some(_)) => Some(self.returned_value(value)?),
                     (Some(value), None) => {
                         return value
                             .position
@@ -252,7 +252,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 }
                 let mut statements = Vec::new();
                 let local = value.map(|value| {
-                    let ty = self.result.unwrap_or(JavaType::Int);
+                    let ty = self.returned.or(self.result).unwrap_or(JavaType::Int);
                     let local = match self.return_value {
                         Some(local) => local,
                         None => self.new_local("result", ty, false),
@@ -912,7 +912,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok((expression(Type::Bool, kind), Some(local)))
     }
 
-    fn expression_statement(&mut self, source: &'a Expression) -> Result<Vec<hir::Statement>> {
+    pub(crate) fn expression_statement(
+        &mut self,
+        source: &'a Expression,
+    ) -> Result<Vec<hir::Statement>> {
         let checked = match &source.kind {
             ExpressionKind::Call {
                 qualifier,

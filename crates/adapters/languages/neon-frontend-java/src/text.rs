@@ -48,6 +48,36 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             }
         };
 
+        self.print_pieces(position, name, pieces)
+    }
+
+    /// Prints values that are already checked, for `System.out::println`.
+    pub(crate) fn print_values(
+        &mut self,
+        position: Position,
+        name: &str,
+        values: Vec<(JavaType, hir::Expression)>,
+    ) -> Result<Vec<hir::Statement>> {
+        let is_valid = match name {
+            "println" => values.len() <= 1,
+            "print" => values.len() == 1,
+            _ => return position.unsupported(format!("`System.out.{name}`")),
+        };
+        if !is_valid {
+            return position.semantic(format!("`{name}` does not take these arguments"));
+        }
+        let pieces = values.into_iter();
+        let pieces = pieces.map(|(ty, value)| Piece::Value(ty, value)).collect();
+        self.print_pieces(position, name, pieces)
+    }
+
+    fn print_pieces(
+        &mut self,
+        position: Position,
+        name: &str,
+        pieces: Vec<Piece>,
+    ) -> Result<Vec<hir::Statement>> {
+        let ends_line = name == "println";
         // Printing the parts one by one saves creating a string.
         let mut statements = Vec::new();
         let mut calls = Vec::new();

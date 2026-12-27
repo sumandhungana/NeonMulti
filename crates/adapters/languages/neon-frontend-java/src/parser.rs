@@ -2,9 +2,9 @@
 
 use crate::ast::{
     BaseType, BinaryOp, Binding, Case, Catch, Class, ClassForm, Constructor, Expression,
-    ExpressionKind, Field, File, ForEach, Literal, Loop, Method, Parameter, Record, Statement,
-    StatementKind, StaticBlock, Switch, Try, TypeArgument, TypeName, TypeParameter, UnaryOp,
-    Variable,
+    ExpressionKind, Field, File, ForEach, Lambda, LambdaBody, LambdaParameter, Literal, Loop,
+    Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind, StaticBlock,
+    Switch, Try, TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
 use crate::lexer::{self, Token, TokenKind};
@@ -56,6 +56,28 @@ struct Parser {
     is_library: bool,
     /// The names of the package and of the classes around the next token.
     path: Vec<String>,
+    /// For each class around the next token, what anonymous classes in it need to know.
+    surroundings: Vec<Surroundings>,
+}
+
+/// The class around anonymous classes.
+#[derive(Default)]
+struct Surroundings {
+    /// The anonymous classes so far.
+    classes: Vec<Class>,
+    /// How many numbers have been used as names.
+    count: usize,
+    lambda_count: usize,
+    method: Option<usize>,
+    is_static: bool,
+}
+
+impl Surroundings {
+    /// The name of the next class without one, which is a number as in Java.
+    fn next_name(&mut self) -> String {
+        self.count += 1;
+        self.count.to_string()
+    }
 }
 
 impl Parser {
@@ -68,6 +90,7 @@ impl Parser {
             is_in_label: false,
             is_library,
             path: Vec::new(),
+            surroundings: Vec::new(),
         }
     }
 
@@ -344,6 +367,7 @@ impl Parser {
             nested: Vec::new(),
         };
         self.path.push(class.name.clone());
+        self.surroundings.push(Surroundings::default());
         if is_enum {
             self.enum_constants(&mut class)?;
         }
@@ -364,6 +388,8 @@ impl Parser {
             add_record_methods(&mut class)?;
         }
         self.path.pop();
+        let surroundings = self.surroundings.pop().unwrap_or_default();
+        class.nested.extend(surroundings.classes);
         Ok(class)
     }
 
@@ -433,6 +459,9 @@ impl Parser {
             arguments: None,
             dimensions: 0,
         };
+        if let Some(surroundings) = self.surroundings.last_mut() {
+            surroundings.is_static = true;
+        }
         let mut ordinal = 0;
         while !self.is_symbol(";") && !self.is_symbol("}") {
             while self.is_symbol("@") {
@@ -500,16 +529,33 @@ impl Parser {
     /// Reads the body of an enum constant after the opening brace. Returns the name of
     /// the class for it, which is a number as in Java, so that programs cannot use it.
     fn constant_body(&mut self, class: &mut Class, position: Position) -> Result<String> {
-        let name = (class.nested.len() + 1).to_string();
+        let body = self.class_body(position, ClassForm::ConstantBody, None)?;
+        let name = body.name.clone();
+        class.nested.push(body);
+        Ok(name)
+    }
+
+    /// Reads the body of a class without a name after the opening brace.
+    fn class_body(
+        &mut self,
+        position: Position,
+        form: ClassForm,
+        superclass: Option<TypeName>,
+    ) -> Result<Class> {
+        let name = self
+            .surroundings
+            .last_mut()
+            .map(Surroundings::next_name)
+            .unwrap_or_default();
         let mut body = Class {
             name: name.clone(),
             position,
-            form: ClassForm::ConstantBody,
+            form,
             type_parameters: Vec::new(),
             is_interface: false,
             is_abstract: false,
             is_final: true,
-            superclass: None,
+            superclass,
             interfaces: Vec::new(),
             fields: Vec::new(),
             static_blocks: Vec::new(),
@@ -517,15 +563,21 @@ impl Parser {
             methods: Vec::new(),
             nested: Vec::new(),
         };
-        self.path.push(name.clone());
+        self.path.push(name);
+        self.surroundings.push(Surroundings::default());
         self.nested(|parser| parser.members(&mut body))?;
         self.path.pop();
-        class.nested.push(body);
-        Ok(name)
+        let surroundings = self.surroundings.pop().unwrap_or_default();
+        body.nested.extend(surroundings.classes);
+        Ok(body)
     }
 
     fn member(&mut self, class: &mut Class) -> Result<()> {
         let mut modifiers = self.modifiers()?;
+        if let Some(surroundings) = self.surroundings.last_mut() {
+            surroundings.is_static = modifiers.is_static;
+            surroundings.method = None;
+        }
         let position = self.position();
         let start = self.position();
         let type_parameters = self.type_parameters()?;
@@ -631,6 +683,9 @@ impl Parser {
             if class.is_interface {
                 modifiers.is_static = true;
                 modifiers.is_final = true;
+                if let Some(surroundings) = self.surroundings.last_mut() {
+                    surroundings.is_static = true;
+                }
             }
             if class.record().is_some() && !modifiers.is_static {
                 return position.syntax("fields of a record besides its components must be static");
@@ -647,6 +702,9 @@ impl Parser {
             && (modifiers.is_static || modifiers.is_private || modifiers.is_final)
         {
             return position.syntax("an abstract method cannot have these modifiers");
+        }
+        if let Some(surroundings) = self.surroundings.last_mut() {
+            surroundings.method = Some(class.methods.len());
         }
         let body = if modifiers.is_native || modifiers.is_abstract {
             self.expect(";")?;
@@ -959,8 +1017,25 @@ impl Parser {
         let mut ty = self.base_type()?;
         if self.eat("(") {
             let arguments = self.arguments()?;
-            if self.is_symbol("{") {
-                return position.unsupported("anonymous classes");
+            if self.eat("{") {
+                let (method, is_static) = self
+                    .surroundings
+                    .last()
+                    .map_or((None, true), |outer| (outer.method, outer.is_static));
+                let form = ClassForm::Anonymous { method, is_static };
+                let outer = std::mem::replace(&mut self.is_in_label, false);
+                let class = self.class_body(position, form, Some(ty.clone()))?;
+                self.is_in_label = outer;
+                let name = class.name.clone();
+                if let Some(surroundings) = self.surroundings.last_mut() {
+                    surroundings.classes.push(class);
+                }
+                let kind = ExpressionKind::NewAnonymous {
+                    ty,
+                    arguments,
+                    class: name,
+                };
+                return self.build(position, kind);
             }
             return self.build(position, ExpressionKind::New(ty, arguments));
         }
@@ -1439,7 +1514,8 @@ impl Parser {
             | ExpressionKind::Call { .. }
             | ExpressionKind::MethodCall { .. }
             | ExpressionKind::SuperCall { .. }
-            | ExpressionKind::New(..) => Ok(expression),
+            | ExpressionKind::New(..)
+            | ExpressionKind::NewAnonymous { .. } => Ok(expression),
             _ => expression.position.syntax("not a statement"),
         }
     }
@@ -1460,12 +1536,14 @@ impl Parser {
             ExpressionKind::Literal(_)
             | ExpressionKind::Name(_)
             | ExpressionKind::This
+            | ExpressionKind::OuterThis(_)
             | ExpressionKind::Super => 0,
             ExpressionKind::Call { arguments, .. }
             | ExpressionKind::SuperCall { arguments, .. }
             | ExpressionKind::New(_, arguments)
             | ExpressionKind::NewArray(_, arguments)
             | ExpressionKind::EnumConstant { arguments, .. }
+            | ExpressionKind::NewAnonymous { arguments, .. }
             | ExpressionKind::Elements(_, arguments) => {
                 height(&arguments.iter().collect::<Vec<_>>())
             }
@@ -1488,8 +1566,12 @@ impl Parser {
                 value: rhs,
                 ..
             } => height(&[lhs, rhs]),
-            // Includes all expressions in the statements of the cases.
-            ExpressionKind::Switch(_) => self.tallest,
+            ExpressionKind::MethodReference(reference) => match &reference.qualifier {
+                Qualifier::Expression(expression) => expression.depth,
+                Qualifier::Type(_) | Qualifier::Super => 0,
+            },
+            // Includes all expressions in the statements within.
+            ExpressionKind::Switch(_) | ExpressionKind::Lambda(_) => self.tallest,
             ExpressionKind::Conditional(condition, then_value, else_value) => {
                 height(&[condition, then_value, else_value])
             }
@@ -1691,17 +1773,18 @@ impl Parser {
                 self.expect("]")?;
                 let kind = ExpressionKind::Index(Box::new(expression), Box::new(index));
                 expression = self.build(position, kind)?;
+            } else if self.is_symbol(".")
+                && matches!(self.kind_at(1), TokenKind::Keyword("this"))
+                && let ExpressionKind::Name(path) = &mut expression.kind
+            {
+                let path = std::mem::take(path);
+                let position = expression.position;
+                self.bump();
+                self.bump();
+                expression = self.build(position, ExpressionKind::OuterThis(path))?;
             } else if self.eat(".") {
                 let position = self.position();
-                let mut type_arguments = Vec::new();
-                if self.is_symbol("<") {
-                    for argument in self.nested(Self::type_arguments)? {
-                        let TypeArgument::Type(ty) = argument else {
-                            return position.syntax("a wildcard cannot be used here");
-                        };
-                        type_arguments.push(ty);
-                    }
-                }
+                let type_arguments = self.explicit_arguments()?;
                 let name = self.identifier()?;
                 if !type_arguments.is_empty() && !self.is_symbol("(") {
                     return self.expected("`(`");
@@ -1729,15 +1812,159 @@ impl Parser {
                 };
                 expression = self.build(position, kind)?;
             } else if self.is_symbol("::") {
-                return position.unsupported("method references");
+                expression = self.method_reference(Qualifier::Expression(expression))?;
             } else {
                 return Ok(expression);
             }
         }
     }
 
+    /// Reads the type arguments of a method in front of its name, if there are any.
+    fn explicit_arguments(&mut self) -> Result<Vec<TypeName>> {
+        let position = self.position();
+        let mut types = Vec::new();
+        if self.is_symbol("<") {
+            for argument in self.nested(Self::type_arguments)? {
+                let TypeArgument::Type(ty) = argument else {
+                    return position.syntax("a wildcard cannot be used here");
+                };
+                types.push(ty);
+            }
+        }
+        Ok(types)
+    }
+
+    /// Parses the rest of a method reference from `::` on.
+    fn method_reference(&mut self, qualifier: Qualifier) -> Result<Expression> {
+        self.expect("::")?;
+        let position = self.position();
+        let type_arguments = self.explicit_arguments()?;
+        let name = if self.eat_keyword("new") {
+            None
+        } else {
+            Some(self.identifier()?)
+        };
+        let reference = MethodReference {
+            qualifier,
+            type_arguments,
+            name,
+        };
+        self.build(
+            position,
+            ExpressionKind::MethodReference(Box::new(reference)),
+        )
+    }
+
+    /// Whether a type follows that only a method reference can begin with, such as `int[]` or
+    /// `List<String>`.
+    fn is_type_reference(&self) -> bool {
+        let mut offset = match self.peek() {
+            TokenKind::Keyword(word) if JavaType::from_keyword(word).is_some() => 1,
+            TokenKind::Identifier(_) => {
+                let mut offset = 1;
+                while self.is_symbol_at(offset, ".")
+                    && matches!(self.kind_at(offset + 1), TokenKind::Identifier(_))
+                {
+                    offset += 2;
+                }
+                offset
+            }
+            _ => return false,
+        };
+        let start = offset;
+        if let Some(end) = self.after_type_arguments(offset) {
+            offset = end;
+        }
+        while self.is_symbol_at(offset, "[") && self.is_symbol_at(offset + 1, "]") {
+            offset += 2;
+        }
+        offset > start && self.is_symbol_at(offset, "::")
+    }
+
+    /// Whether the parameters of a lambda expression begin here.
+    fn is_lambda(&self) -> bool {
+        if self.is_in_label && !self.is_symbol("(") {
+            return false;
+        }
+        if matches!(self.peek(), TokenKind::Identifier(_)) {
+            return self.is_symbol_at(1, "->");
+        }
+        let mut offset = 1;
+        loop {
+            match self.kind_at(offset) {
+                TokenKind::Symbol(")") => break,
+                TokenKind::Identifier(_)
+                | TokenKind::Keyword(_)
+                | TokenKind::Symbol("," | "." | "<" | ">" | ">>" | ">>>" | "?" | "&" | "[" | "]") => {
+                    offset += 1
+                }
+                _ => return false,
+            }
+        }
+        self.is_symbol("(") && self.is_symbol_at(offset + 1, "->") && !self.is_in_label
+    }
+
+    fn lambda(&mut self) -> Result<Expression> {
+        let position = self.position();
+        let mut parameters = Vec::new();
+        if self.eat("(") {
+            while !self.eat(")") {
+                if !parameters.is_empty() {
+                    self.expect(",")?;
+                }
+                let is_final = self.eat_keyword("final");
+                let is_var = matches!(self.peek(), TokenKind::Identifier(name) if name == "var")
+                    && matches!(self.kind_at(1), TokenKind::Identifier(_));
+                let is_named = self.is_symbol_at(1, ",") || self.is_symbol_at(1, ")");
+                let ty = if is_var {
+                    self.bump();
+                    None
+                } else if is_named {
+                    None
+                } else {
+                    Some(self.ty()?)
+                };
+                let position = self.position();
+                parameters.push(LambdaParameter {
+                    name: self.identifier()?,
+                    position,
+                    is_final,
+                    ty,
+                });
+            }
+        } else {
+            parameters.push(LambdaParameter {
+                name: self.identifier()?,
+                position,
+                is_final: false,
+                ty: None,
+            });
+        }
+        self.expect("->")?;
+        let outer = std::mem::replace(&mut self.tallest, 0);
+        let body = if self.is_symbol("{") {
+            LambdaBody::Block(self.nested(Self::block)?)
+        } else {
+            LambdaBody::Expression(self.expression()?)
+        };
+        let mut number = 0;
+        if let Some(surroundings) = self.surroundings.last_mut() {
+            number = surroundings.lambda_count;
+            surroundings.lambda_count += 1;
+        }
+        let lambda = Box::new(Lambda {
+            number,
+            parameters,
+            body,
+        });
+        let expression = self.build(position, ExpressionKind::Lambda(lambda))?;
+        self.tallest = outer.max(expression.depth);
+        Ok(expression)
+    }
+
     /// Reads arguments after the opening parenthesis.
     fn arguments(&mut self) -> Result<Vec<Expression>> {
+        let outer = std::mem::replace(&mut self.is_in_label, false);
         let mut arguments = Vec::new();
         if !self.eat(")") {
             loop {
@@ -1748,11 +1975,19 @@ impl Parser {
                 self.expect(",")?;
             }
         }
+        self.is_in_label = outer;
         Ok(arguments)
     }
 
     fn primary(&mut self) -> Result<Expression> {
         let position = self.position();
+        if self.is_lambda() {
+            return self.lambda();
+        }
+        if self.is_type_reference() {
+            let ty = self.ty()?;
+            return self.method_reference(Qualifier::Type(ty));
+        }
         match self.peek().clone() {
             TokenKind::Literal(literal) => {
                 self.bump();
@@ -1763,21 +1998,14 @@ impl Parser {
             }
             TokenKind::Symbol("(") => {
                 self.bump();
-                if self.is_symbol(")") {
-                    return position.unsupported("lambda expressions");
-                }
+                let outer = std::mem::replace(&mut self.is_in_label, false);
                 let expression = self.expression()?;
+                self.is_in_label = outer;
                 self.expect(")")?;
-                if self.is_symbol("->") && !self.is_in_label {
-                    return position.unsupported("lambda expressions");
-                }
                 Ok(expression)
             }
             TokenKind::Identifier(_) => {
                 let mut names = self.qualified_name()?;
-                if self.is_symbol("->") && !self.is_in_label {
-                    return position.unsupported("lambda expressions");
-                }
                 let kind = if self.eat("(") {
                     let name = names.pop().unwrap_or_default();
                     ExpressionKind::Call {
@@ -1801,6 +2029,9 @@ impl Parser {
             }
             TokenKind::Keyword("super") => {
                 self.bump();
+                if self.is_symbol("::") {
+                    return self.method_reference(Qualifier::Super);
+                }
                 self.expect(".")?;
                 let name = self.identifier()?;
                 if !self.eat("(") {
