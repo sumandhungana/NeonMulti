@@ -8,6 +8,7 @@ Install
 
 Use
   neon run Main.java                compile and run a program
+  neon run main.go                  the same for Go
   neon build Main.java              create Main.exe, which also runs without neon
   neon --help                       show all commands
 

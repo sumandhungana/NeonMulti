@@ -1,3 +1,4 @@
+
 # Builds the package that Windows users install: neon, the runtime library and the part of
 # llvm-mingw that neon needs, so that users do not have to install Rust or clang.
 #
@@ -58,7 +59,7 @@ function Copy-Part([string] $From, [string] $To, [string[]] $Names) {
 Copy-Part $build (Join-Path $package 'bin') @('neon.exe', 'libneon_runtime.a')
 Copy-Part $PSScriptRoot $package @('install.cmd', 'install.ps1', 'uninstall.cmd', 'uninstall.ps1', 'README.txt')
 Copy-Part $root $package @('LICENSE')
-Copy-Part (Join-Path $root 'examples') (Join-Path $package 'examples') @('Main.java')
+Copy-Part (Join-Path $root 'examples') (Join-Path $package 'examples') @('Main.java', 'main.go')
 
 $target = Join-Path $package 'toolchain'
 Copy-Part $Toolchain $target @('LICENSE.TXT')
@@ -85,8 +86,10 @@ try {
     $env:PATH = "$env:SystemRoot\System32"
     $env:NEON_CLANG = $null
     $env:NEON_RUNTIME = $null
-    $printed = & (Join-Path $package 'bin\neon.exe') run (Join-Path $package 'examples\Main.java')
-    if ($LASTEXITCODE -ne 0 -or -not $printed) { throw 'The package does not work.' }
+    foreach ($example in 'Main.java', 'main.go') {
+        $printed = & (Join-Path $package 'bin\neon.exe') run (Join-Path $package "examples\$example")
+        if ($LASTEXITCODE -ne 0 -or -not $printed) { throw "The package does not work: $example" }
+    }
 } finally {
     foreach ($variable in $saved.Keys) {
         [Environment]::SetEnvironmentVariable($variable, $saved[$variable])

@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "neon-abi"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "neon-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-codegen-llvm",
  "neon-compiler",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "neon-codegen-llvm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
  "neon-compiler",
@@ -31,14 +31,14 @@ dependencies = [
 
 [[package]]
 name = "neon-compiler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-nir",
 ]
 
 [[package]]
 name = "neon-frontend-go"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
  "neon-compiler",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "neon-frontend-java"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
  "neon-compiler",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "neon-frontend-nir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-compiler",
  "neon-nir",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "neon-gc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
  "neon-memory",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "neon-hir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
  "neon-nir",
@@ -82,29 +82,29 @@ dependencies = [
 
 [[package]]
 name = "neon-linker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-compiler",
 ]
 
 [[package]]
 name = "neon-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
 ]
 
 [[package]]
 name = "neon-nir"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "neon-platform"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "neon-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
  "neon-gc",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "neon-scheduler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "neon-abi",
  "neon-gc",
