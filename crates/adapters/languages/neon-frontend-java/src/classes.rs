@@ -8,11 +8,12 @@ use neon_hir::ExpressionKind;
 use neon_hir::{self as hir, FunctionIndex, GlobalIndex};
 use neon_nir::{Constant, FieldIndex, HeapType, HeapTypeKind};
 
-use crate::ast;
+use crate::ast::{self, Access};
 use crate::check::without_number;
 use crate::check::{MethodChecker, check_bounds};
 use crate::error::{JavaError, Position};
 use crate::generics::{self, Side};
+use crate::packages::Packages;
 use crate::types::{self, ClassType, JavaType, OBJECT, VariableType};
 
 /// The position of a class in [`Classes::list`].
@@ -69,9 +70,8 @@ pub(crate) struct Method<'a> {
     pub(crate) variables: Vec<JavaType>,
     pub(crate) parameters: Vec<JavaType>,
     pub(crate) result: Option<JavaType>,
-    pub(crate) is_private: bool,
+    pub(crate) access: Access,
     pub(crate) is_static: bool,
-    pub(crate) is_public: bool,
     pub(crate) is_abstract: bool,
     pub(crate) is_final: bool,
     /// Whether the last parameter takes any number of arguments.
@@ -80,6 +80,12 @@ pub(crate) struct Method<'a> {
     pub(crate) throws: Vec<JavaType>,
     code: Code<'a>,
     target: Target,
+}
+
+impl Method<'_> {
+    pub(crate) fn is_private(&self) -> bool {
+        self.access == Access::Private
+    }
 }
 
 pub(crate) struct Field<'a> {
@@ -99,7 +105,7 @@ pub(crate) struct Class<'a> {
     pub(crate) source: &'a ast::Class,
     /// The class this one extends. `None` only for `Object`.
     pub(crate) superclass: Option<ClassIndex>,
-    interfaces: Vec<ClassIndex>,
+    pub(crate) interfaces: Vec<ClassIndex>,
     /// The type variables.
     pub(crate) parameters: Vec<JavaType>,
     /// Those of each method.
@@ -117,7 +123,8 @@ pub(crate) struct Class<'a> {
     ancestors: Vec<u32>,
     /// How many fields objects have, including those of superclasses.
     pub(crate) member_count: u32,
-    /// The name, including those of the classes around it.
+    /// The name, including those of the classes around it. Classes of other packages than the
+    /// first one of the program begin with their package, so names are unique.
     pub(crate) name: String,
     pub(crate) outer: Option<ClassIndex>,
     pub(crate) is_library: bool,
@@ -155,16 +162,12 @@ pub(crate) struct LambdaClass {
 }
 
 pub(crate) struct Classes<'a> {
-    /// Classes of static imports, with the name of the members or `None` for all.
-    static_imports: Vec<(ClassIndex, Option<&'a str>)>,
+    pub(crate) packages: Packages<'a>,
     pub(crate) list: Vec<Class<'a>>,
-    program: HashMap<&'a str, ClassIndex>,
     /// The classes within others, by the one around them and their names.
     nested: HashMap<(ClassIndex, &'a str), ClassIndex>,
     library: HashMap<&'a str, ClassIndex>,
     pub(crate) globals: Vec<hir::Global>,
-    /// The package of the program, followed by a dot unless there is none.
-    package: String,
     /// The functions that choose between overriding methods.
     dispatchers: RefCell<HashMap<(ClassIndex, ClassIndex, usize), FunctionIndex>>,
     /// The types of the arrays that the program creates.
@@ -181,18 +184,13 @@ pub(crate) struct Classes<'a> {
 impl<'a> Classes<'a> {
     /// Collects all declarations and evaluates constants. Requests everything in the
     /// program; library methods are requested when they are called.
-    pub(crate) fn new(program: &'a ast::File, library: &'a ast::File) -> Result<Self, JavaError> {
+    pub(crate) fn new(program: &'a [ast::File], library: &'a ast::File) -> Result<Self, JavaError> {
         let mut classes = Self {
+            packages: Packages::default(),
             list: Vec::new(),
-            program: HashMap::new(),
             nested: HashMap::new(),
             library: HashMap::new(),
             globals: Vec::new(),
-            package: program
-                .package
-                .iter()
-                .map(|name| format!("{name}."))
-                .collect(),
             dispatchers: RefCell::new(HashMap::new()),
             // The runtime creates these.
             arrays: RefCell::new(
@@ -205,25 +203,29 @@ impl<'a> Classes<'a> {
             created: RefCell::new(Vec::new()),
             kept: RefCell::new(HashMap::new()),
             functions: RefCell::new(Vec::new()),
-            static_imports: Vec::new(),
         };
         generics::reset();
         // `Object`, the first class of the library, must be the first of all.
-        for (file, is_library) in [(library, true), (program, false)] {
+        for source in &library.classes {
+            let index = ClassIndex(classes.list.len());
+            if classes.library.insert(&source.name, index).is_some() {
+                return source
+                    .position
+                    .semantic(format!("class `{}` is already defined", source.name));
+            }
+            classes.add(source, "", None, true)?;
+        }
+        for file in program {
+            let package = classes.packages.add_file(file);
+            let prefix = classes.packages.prefix(package);
             for source in &file.classes {
                 let index = ClassIndex(classes.list.len());
-                let names = if is_library {
-                    &mut classes.library
-                } else {
-                    &mut classes.program
-                };
-                if names.insert(&source.name, index).is_some() {
-                    return source
-                        .position
-                        .semantic(format!("class `{}` is already defined", source.name));
-                }
-                classes.add(source, None, is_library)?;
+                classes.packages.add_class(source, package, index)?;
+                classes.add(source, &prefix, None, false)?;
             }
+        }
+        for (number, file) in program.iter().enumerate() {
+            classes.add_imports(number, file)?;
         }
         for index in 0..classes.list.len() {
             let parameters = &classes.list[index].source.type_parameters;
@@ -256,8 +258,15 @@ impl<'a> Classes<'a> {
         }
         // Names of supertypes can be those of classes that others inherit, so all must be known
         // before the names have their final meaning. Errors are reported then.
-        for index in 0..classes.list.len() {
-            let _ = classes.add_supertypes(ClassIndex(index));
+        let mut unknown = usize::MAX;
+        loop {
+            let count = (0..classes.list.len())
+                .filter(|&index| classes.add_supertypes(ClassIndex(index)).is_err())
+                .count();
+            if count == 0 || count >= unknown {
+                break;
+            }
+            unknown = count;
         }
         for index in 0..classes.list.len() {
             classes.add_supertypes(ClassIndex(index))?;
@@ -285,26 +294,7 @@ impl<'a> Classes<'a> {
             });
             generics::set_string_supertypes(&[OBJECT, comparable]);
         }
-        for import in &program.static_imports {
-            let name = import.class.join(".");
-            let class = match classes.find_in_package(&import.class) {
-                Some((mut class, count)) => {
-                    for name in &import.class[count..] {
-                        class = match classes.find_nested(class, name) {
-                            Some(nested) => nested,
-                            None => {
-                                return import.position.unsupported(format!("the class `{name}`"));
-                            }
-                        };
-                    }
-                    class
-                }
-                None => return import.position.unsupported(format!("the class `{name}`")),
-            };
-            classes
-                .static_imports
-                .push((class, import.member.as_deref()));
-        }
+
         // Fields of superclasses come first, and those have fewer ancestors.
         let mut order: Vec<usize> = (0..classes.list.len()).collect();
         order.sort_by_key(|&index| classes.list[index].ancestors.len());
@@ -366,10 +356,11 @@ impl<'a> Classes<'a> {
     fn add(
         &mut self,
         source: &'a ast::Class,
+        prefix: &str,
         outer: Option<ClassIndex>,
         is_library: bool,
     ) -> Result<(), JavaError> {
-        let mut name = source.name.clone();
+        let mut name = format!("{prefix}{}", source.name);
         let mut surrounding = outer;
         while let Some(index) = surrounding {
             let class = &self.list[index.0];
@@ -415,7 +406,7 @@ impl<'a> Classes<'a> {
                     .position
                     .semantic(format!("class `{}` is already defined", nested.name));
             }
-            self.add(nested, Some(index), is_library)?;
+            self.add(nested, "", Some(index), is_library)?;
         }
         Ok(())
     }
@@ -524,9 +515,7 @@ impl<'a> Classes<'a> {
             ast::BaseType::Basic(ty) => name.position.semantic(format!("cannot extend `{ty}`")),
             ast::BaseType::Class(path) => match self.find_path(path, index) {
                 Some((class, count)) if count == path.len() => Ok(class),
-                _ => name
-                    .position
-                    .unsupported(format!("the class `{}`", path.join("."))),
+                _ => self.unknown_class(name.position, path, index),
             },
         };
         let mut superclass = match source.form {
@@ -714,9 +703,8 @@ impl<'a> Classes<'a> {
                 variables,
                 parameters: self.resolve_parameters(&method.parameters, index, &visible)?,
                 result,
-                is_private: method.is_private,
+                access: method.access,
                 is_static: method.is_static,
-                is_public: method.is_public,
                 is_abstract: method.is_abstract,
                 is_final: method.is_final,
                 is_variable: method
@@ -750,9 +738,8 @@ impl<'a> Classes<'a> {
                 variables: Vec::new(),
                 parameters: Vec::new(),
                 result: None,
-                is_private: false,
+                access: source.access,
                 is_static: false,
-                is_public: false,
                 is_abstract: false,
                 is_final: false,
                 is_variable: false,
@@ -785,9 +772,8 @@ impl<'a> Classes<'a> {
                 &self.list[class.0].parameters,
             )?,
             result: None,
-            is_private: source.is_private,
+            access: source.access,
             is_static: false,
-            is_public: false,
             is_abstract: false,
             is_final: false,
             is_variable: source
@@ -889,11 +875,7 @@ impl<'a> Classes<'a> {
                 Some((class, count)) if count == path.len() => {
                     self.with_arguments(name, class, from, variables)?
                 }
-                _ => {
-                    return name
-                        .position
-                        .unsupported(format!("the class `{}`", path.join(".")));
-                }
+                _ => return self.unknown_class(position, path, from),
             },
         };
         if name.arguments.is_some() && !matches!(ty, JavaType::Class(_)) {
@@ -910,6 +892,16 @@ impl<'a> Classes<'a> {
             };
         }
         Ok(ty)
+    }
+
+    fn unknown_class<T>(
+        &self,
+        position: Position,
+        path: &[String],
+        from: ClassIndex,
+    ) -> Result<T, JavaError> {
+        self.explain(position, path, from)?;
+        position.unsupported(format!("the class `{}`", path.join(".")))
     }
 
     /// The type of a class with the type arguments that a name has.
@@ -1288,7 +1280,7 @@ impl<'a> Classes<'a> {
                 }
                 let signature = self.signature(viewer, (declaring, index));
                 let is_inherited = declaring == class
-                    || !(method.is_private || (method.is_static && info.source.is_interface));
+                    || !(method.is_private() || (method.is_static && info.source.is_interface));
                 let is_overridden = |&(class, index): &(ClassIndex, usize)| {
                     self.signature(viewer, (class, index)) == signature
                 };
@@ -1347,7 +1339,7 @@ impl<'a> Classes<'a> {
                 other.name == self.method(method).name
                     && self.signature(class, (interface, index)) == signature
                     && !other.is_static
-                    && !other.is_private
+                    && !other.is_private()
             };
             info.source.is_interface && info.methods.iter().enumerate().any(is_same)
         };
@@ -1416,11 +1408,13 @@ impl<'a> Classes<'a> {
                 let (declaring, _) = inherited_source;
                 let is_same = inherited.name == method.name
                     && self.signature(index, inherited_source) == signature
-                    && !inherited.is_private
-                    && !(method.is_private && method.is_static);
+                    && !inherited.is_private()
+                    && !(method.is_private() && method.is_static);
                 if !is_same {
                     continue;
                 }
+                let position = source.position;
+                self.check_separate_method(position, method, (inherited, declaring), index)?;
                 is_overriding = true;
                 // The variables of both methods correspond by position.
                 let variables = generics::pair(&inherited.variables, &method.variables);
@@ -1459,8 +1453,13 @@ impl<'a> Classes<'a> {
                     "that one is final"
                 } else if !widens {
                     "the result types do not match"
-                } else if inherited.is_public && !method.is_public {
+                } else if inherited.access == Access::Public && method.access < Access::Public {
                     "that one is public"
+                } else if inherited.access == Access::Protected && method.access < inherited.access
+                {
+                    "that one is protected"
+                } else if method.access < inherited.access && !self.list[declaring.0].is_library {
+                    "this one is private"
                 } else {
                     continue;
                 };
@@ -1490,7 +1489,13 @@ impl<'a> Classes<'a> {
         };
         for position in inherited() {
             let method = self.method(position);
-            let is_default = !method.is_abstract && !method.is_static && !method.is_private;
+            if self.is_mixed_up(index, position, inherited()) {
+                return class.source.position.unsupported(format!(
+                    "a method `{}` beside the one in `{}`, which is only visible in its package",
+                    method.name, self.list[position.0.0].name
+                ));
+            }
+            let is_default = !method.is_abstract && !method.is_static && !method.is_private();
             if !is_default {
                 continue;
             }
@@ -1521,6 +1526,32 @@ impl<'a> Classes<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a class has a method from another package that it does not inherit, but also one
+    /// with the same name and parameters from elsewhere. In Java, both exist side by side.
+    fn is_mixed_up(
+        &self,
+        class: ClassIndex,
+        hidden: (ClassIndex, usize),
+        mut others: impl Iterator<Item = (ClassIndex, usize)>,
+    ) -> bool {
+        let method = self.method(hidden);
+        if method.is_static
+            || method.access != Access::Package
+            || self.is_inherited(method.access, hidden.0, class)
+        {
+            return false;
+        }
+        let signature = self.signature(class, hidden);
+        others.any(|other| {
+            let info = self.method(other);
+            info.name == method.name
+                && !info.is_static
+                && !info.is_private()
+                && !self.is_inherited(method.access, hidden.0, other.0)
+                && self.signature(class, other) == signature
+        })
     }
 
     /// Remembers that the program creates objects of a class.
@@ -1566,8 +1597,12 @@ impl<'a> Classes<'a> {
     /// The name of a class at run time, as `Class.getName` returns it.
     pub(crate) fn runtime_name(&self, class: ClassIndex) -> String {
         let info = &self.list[class.0];
+        if !info.is_library {
+            let package = self.package_prefix(class);
+            let name = info.name.strip_prefix(&*package).unwrap_or(&info.name);
+            return format!("{package}{}", name.replace('.', "$"));
+        }
         let package = match &*info.name {
-            _ if !info.is_library => &self.package,
             "NoSuchElementException"
             | "InputMismatchException"
             | "ConcurrentModificationException"
@@ -1847,59 +1882,24 @@ impl<'a> Classes<'a> {
             if class.source.simple_name == name {
                 return Some(index);
             }
-            if let Some(nested) = self.find_member(index, name) {
+            let is_visible = |&nested: &ClassIndex| self.can_use_class(nested, from);
+            if let Some(nested) = self.find_member(index, name).filter(is_visible) {
                 return Some(nested);
             }
             // A class within a method is hidden by those of the classes between.
             let simple_name = without_number(name);
             if simple_name != name
-                && let Some(nested) = self.find_member(index, simple_name)
+                && let Some(nested) = self.find_member(index, simple_name).filter(is_visible)
             {
                 return Some(nested);
             }
             surrounding = class.outer;
         }
-        if self.list[from.0].is_library {
-            return self.in_library(name);
-        }
-        let own = self.program.get(name).copied();
-        // Names with a dollar sign are internal to the library.
-        own.or_else(|| self.in_library(name).filter(|_| !name.starts_with('$')))
+        self.find_in_file(name, from)
     }
 
     pub(crate) fn find_nested(&self, outer: ClassIndex, name: &str) -> Option<ClassIndex> {
         self.nested.get(&(outer, name)).copied()
-    }
-
-    /// Finds the class that a static import takes a member from, if it has one that suits. Imports
-    /// of single names hide those of whole classes.
-    pub(crate) fn find_import(
-        &self,
-        name: &str,
-        from: ClassIndex,
-        position: Position,
-        has_member: impl Fn(ClassIndex) -> bool,
-    ) -> Result<Option<ClassIndex>, JavaError> {
-        if self.list[from.0].is_library {
-            return Ok(None);
-        }
-        for is_single in [true, false] {
-            let imports = self.static_imports.iter();
-            let mut found = imports
-                .filter(|(class, member)| {
-                    member.map_or(!is_single, |member| is_single && member == name)
-                        && has_member(*class)
-                })
-                .map(|(class, _)| *class);
-            if let Some(class) = found.next() {
-                return if found.all(|other| other == class) {
-                    Ok(Some(class))
-                } else {
-                    position.unsupported(format!("static imports of `{name}` from several classes"))
-                };
-            }
-        }
-        Ok(None)
     }
 
     /// Finds a class within another one or its supertypes, which can be cyclic while they are not
@@ -1931,13 +1931,14 @@ impl<'a> Classes<'a> {
     ) -> Option<(ClassIndex, usize)> {
         let (mut class, mut count) = match self.find(path.first()?, from) {
             Some(class) => (class, 1),
-            None => self.find_in_package(path)?,
+            None => self.find_in_package(path, from)?,
         };
         while let Some(name) = path.get(count) {
             if self.find_field(class, name).is_some() {
                 break;
             }
-            let Some(nested) = self.find_member(class, name) else {
+            let nested = self.find_member(class, name);
+            let Some(nested) = nested.filter(|&nested| self.can_use_class(nested, from)) else {
                 break;
             };
             class = nested;
@@ -1947,7 +1948,7 @@ impl<'a> Classes<'a> {
     }
 
     /// Finds a class of the library by its full name.
-    fn find_in_package(&self, path: &[String]) -> Option<(ClassIndex, usize)> {
+    pub(crate) fn find_in_library(&self, path: &[String]) -> Option<(ClassIndex, usize)> {
         let names: Vec<&str> = path.iter().map(String::as_str).collect();
         let count = match names[..] {
             ["java", "util", "concurrent", "atomic" | "locks", _, ..] => 4,
@@ -1976,11 +1977,12 @@ impl<'a> Classes<'a> {
             return Some((class, field));
         }
         let mut supertypes = info.superclass.iter().chain(&info.interfaces);
-        supertypes.find_map(|&class| {
-            let (declaring, field) = self.find_field(class, name)?;
-            // Private fields exist in the objects, but are not inherited.
-            let is_private = self.list[declaring.0].fields[field].source.is_private;
-            (!is_private).then_some((declaring, field))
+        supertypes.find_map(|&supertype| {
+            let (declaring, field) = self.find_field(supertype, name)?;
+            // Other fields exist in the objects, but are not inherited.
+            let access = self.list[declaring.0].fields[field].source.access;
+            self.is_inherited(access, declaring, class)
+                .then_some((declaring, field))
         })
     }
 
@@ -1996,11 +1998,6 @@ impl<'a> Classes<'a> {
     /// Finds a class of the library.
     pub(crate) fn in_library(&self, name: &str) -> Option<ClassIndex> {
         self.library.get(name).copied()
-    }
-
-    /// Whether the program defines a class of this name itself.
-    pub(crate) fn is_redefined(&self, name: &str) -> bool {
-        self.program.contains_key(name)
     }
 
     /// Finds out how to call a method, requesting its compilation if necessary.
@@ -2055,7 +2052,9 @@ fn check_accessors(
             |method: &Method<'_>| method.name == component.name && method.parameters.is_empty();
         if let Some(index) = methods.iter().position(is_accessor)
             && let method = &methods[index]
-            && (!method.is_public || method.is_static || method.result != Some(field.ty))
+            && (method.access != Access::Public
+                || method.is_static
+                || method.result != Some(field.ty))
         {
             return source.methods[index].position.semantic(format!(
                 "method `{}` must be public, not static, and return {}, like the component",

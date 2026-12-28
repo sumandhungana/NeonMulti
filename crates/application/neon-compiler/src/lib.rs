@@ -61,7 +61,15 @@ impl fmt::Display for CompileError {
             Self::Frontend(_, FrontendError::Internal(message)) | Self::Internal(message) => {
                 write!(f, "internal compiler error: {message}")
             }
-            Self::Frontend(path, error) => write!(f, "{}:{error}", path.display()),
+            Self::Frontend(path, error) => {
+                let path = match error {
+                    FrontendError::At {
+                        file: Some(file), ..
+                    } => file,
+                    _ => path,
+                };
+                write!(f, "{}:{error}", path.display())
+            }
             Self::MissingMain(path) => {
                 write!(f, "{}: the program has no entry point", path.display())
             }

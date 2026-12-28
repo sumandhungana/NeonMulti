@@ -1,0 +1,4 @@
+Exception in thread "main" java.lang.IllegalStateException: only 7 of Tea
+	at shop.store.Shelf.take(Store.java:49)
+	at shop.store.Store.sell(Store.java:26)
+	at shop.Main.main(Main.java:77)

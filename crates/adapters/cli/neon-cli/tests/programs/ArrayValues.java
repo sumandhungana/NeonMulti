@@ -1,5 +1,5 @@
 /** Arrays of every kind. */
-public class Arrays {
+public class ArrayValues {
     static int[] numbers = {3, 1, 2};
     static final String[] WORDS = {"zero", "one", null};
     static int calls;

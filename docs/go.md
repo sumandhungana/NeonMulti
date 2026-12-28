@@ -58,7 +58,7 @@ programs that both reject. Everything else is reported as "not supported yet".
 | GO5 | Maps, generic functions and types | GO4 |
 | GO6 | Goroutines, channels, `select`, `sync`, recognizing deadlocks | GO4; fibers, after an ADR of their own |
 | GO7 | The library: `strings`, `strconv`, `sort`, `slices`, `maps`, `errors`, `math`, `os`, `bufio`, `time` | GO5 |
-| GO8 | Programs of several files and packages | The `Frontend` port hands over more than one file. Java needs that as well |
+| GO8 | Programs of several files and packages | The port for files, which exists since step L1 of [ADR 20](adr/0020-libraries-from-source.md) |
 
 Not planned: `unsafe`, `reflect`, cgo, assembly and packages from the internet.
 

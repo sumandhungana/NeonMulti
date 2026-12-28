@@ -5,7 +5,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use neon_nir::Module;
@@ -28,6 +28,43 @@ pub struct Source<'a> {
     pub path: &'a Path,
     /// The contents.
     pub text: &'a str,
+    /// Where to find the other files of the program.
+    pub files: &'a dyn Files,
+}
+
+/// Gives a frontend access to source files.
+pub trait Files: fmt::Debug + Sync {
+    /// Reads a file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no such file, or it is not text.
+    fn read(&self, path: &Path) -> Result<String, AdapterError>;
+
+    /// Lists the names of the files and folders in a folder, exactly as they are spelled. There
+    /// are none if the folder does not exist or cannot be read. An empty path means the current
+    /// folder.
+    fn list(&self, folder: &Path) -> Vec<String>;
+
+    /// The path with the names of all folders around it, if they can be known. By default, it
+    /// stays as it is.
+    fn absolute(&self, path: &Path) -> PathBuf {
+        path.to_owned()
+    }
+}
+
+/// No other files, for programs of a single one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoFiles;
+
+impl Files for NoFiles {
+    fn read(&self, path: &Path) -> Result<String, AdapterError> {
+        Err(format!("{}: there are no other files", path.display()).into())
+    }
+
+    fn list(&self, _: &Path) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Why a frontend rejected a program.
@@ -35,6 +72,8 @@ pub struct Source<'a> {
 pub enum FrontendError {
     /// A problem at one place in the source code.
     At {
+        /// The file, or `None` for the one that the compiler was asked to compile.
+        file: Option<PathBuf>,
         /// The line, starting at 1.
         line: usize,
         /// The column, starting at 1.
@@ -55,6 +94,7 @@ impl fmt::Display for FrontendError {
                 line,
                 column,
                 message,
+                ..
             } => write!(f, "{line}:{column}: {message}"),
             Self::Invalid(message) => write!(f, " {message}"),
             Self::Internal(message) => f.write_str(message),

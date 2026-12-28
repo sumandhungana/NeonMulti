@@ -17,8 +17,9 @@ use crate::ast::{
 };
 use crate::calls::Given;
 use crate::classes::{Class, ClassIndex, Classes, Code, Initializer, OBJECT_CLASS};
-use crate::error::{JavaError, Position};
+use crate::error::{JavaError, LIBRARY_FILE, Position};
 use crate::exceptions::Thrown;
+use crate::files::LIBRARY_PATH;
 use crate::fold::{fold, integer_value};
 use crate::generics::{Context, is_within_bounds, pair, parameters};
 use crate::lambdas::{Surrounding, needs_target};
@@ -44,14 +45,11 @@ const LIBRARY: &str = concat!(
     include_str!("../library/concurrent.java")
 );
 
-/// Shown as the source file of library code.
-const LIBRARY_PATH: &str = "<neon>/java/lang.java";
-
-/// Checks a source file.
-pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
+/// Checks the files of a program, given their paths. It starts in the first one.
+pub(crate) fn check(paths: &[String], program: &[ast::File]) -> Result<hir::Program> {
     // Parsed once, however many programs are compiled.
     static PARSED: LazyLock<Result<ast::File>> =
-        LazyLock::new(|| parser::parse_library(lexer::tokenize(LIBRARY)?));
+        LazyLock::new(|| parser::parse_library(lexer::tokenize(LIBRARY, LIBRARY_FILE)?));
     let library = PARSED.as_ref().map_err(Clone::clone)?;
     let classes = Classes::new(program, library)?;
 
@@ -62,20 +60,20 @@ pub(crate) fn check(path: &str, program: &ast::File) -> Result<hir::Program> {
             MethodChecker::new(&classes, index).static_values()?;
         }
     }
-    let name = program.classes.first().map_or("empty", |class| &class.name);
-    assemble(&classes, name, path)
+    let first = program.first().and_then(|file| file.classes.first());
+    assemble(&classes, first.map_or("empty", |class| &class.name), paths)
 }
 
 /// Compiles all functions that are requested, and describes the program.
-fn assemble(classes: &Classes<'_>, name: &str, path: &str) -> Result<hir::Program> {
+fn assemble(classes: &Classes<'_>, name: &str, paths: &[String]) -> Result<hir::Program> {
     let Compiled {
         mut functions,
         start: start_function,
         has_library_code,
         threads,
-    } = compile_all(classes, path)?;
+    } = compile_all(classes, paths)?;
 
-    let mut source_files = vec![path.to_owned()];
+    let mut source_files = paths.to_vec();
     if has_library_code {
         source_files.push(LIBRARY_PATH.to_owned());
     }
@@ -110,7 +108,7 @@ struct Compiled {
 }
 
 /// Compiles everything that is requested.
-fn compile_all(classes: &Classes<'_>, path: &str) -> Result<Compiled> {
+fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
     let mut functions: Vec<Option<hir::Function>> = Vec::new();
     let mut main = None;
     let mut start_function = None;
@@ -135,7 +133,7 @@ fn compile_all(classes: &Classes<'_>, path: &str) -> Result<Compiled> {
                     if Some(class) == classes.in_library("Thread") && method.name == "start" {
                         threads = Some(thread_functions(classes, class));
                     }
-                    let is_program = !info.is_library && info.outer.is_none();
+                    let is_program = info.source.position.file == 0 && info.outer.is_none();
                     if is_program && method.is_main() && main.is_none() {
                         main = Some((class, FunctionIndex(index)));
                     }
@@ -166,7 +164,7 @@ fn compile_all(classes: &Classes<'_>, path: &str) -> Result<Compiled> {
             functions[index] = Some(match code {
                 Code::Dispatch(class, method) => checker.dispatcher((class, method)),
                 Code::CheckStore => checker.store_check(&classes.arrays.borrow()),
-                Code::Describe => checker.describe(&classes.functions.borrow(), path),
+                Code::Describe => checker.describe(&classes.functions.borrow(), paths),
                 _ => checker.type_name(&classes.arrays.borrow()),
             });
         }
@@ -578,8 +576,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     pub(crate) fn location(&self, position: Position) -> Option<SourceLocation> {
-        // The program is the first source file, and the library the second.
-        let file = u32::from(self.classes.list[self.class.0].is_library);
+        // The library comes after the files of the program.
+        let class = &self.classes.list[self.class.0];
+        let file = if class.is_library {
+            self.classes.packages.file_count()
+        } else {
+            class.source.position.file
+        };
         Some(SourceLocation {
             file: SourceFileId::from_raw(file),
             line: position.line,
@@ -875,7 +878,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 class.supertypes.first().copied().unwrap_or(from)
             };
             let value = convert(this.clone(), from, to);
-            let given = Given::Sources(arguments);
+            let given = (Given::Sources(arguments), true);
             let (_, call) = self.construct(position, to, value, given, None)?;
             self.this = object;
             body.extend(call.into_iter().map(hir::Statement::Expression));
@@ -1283,8 +1286,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     let path = ["this".to_owned(), name.clone()];
                     return self.read(variable, &path, position);
                 }
+                let is_super = matches!(value.kind, ExpressionKind::Super);
                 let (ty, value) = self.expression(value)?;
-                self.member(position, ty, value, name)?
+                self.member_of(position, (ty, value), name, is_super)?
             }
             ExpressionKind::Index(array, index) => {
                 let mut statements = Vec::new();
@@ -1554,11 +1558,12 @@ mod tests {
 
     #[test]
     fn the_whole_library_compiles() {
-        let program = parser::parse(lexer::tokenize("class T {}").unwrap()).unwrap();
-        let library = parser::parse_library(lexer::tokenize(LIBRARY).unwrap()).unwrap();
+        let program = [parser::parse(lexer::tokenize("class T {}", 0).unwrap()).unwrap()];
+        let tokens = lexer::tokenize(LIBRARY, LIBRARY_FILE).unwrap();
+        let library = parser::parse_library(tokens).unwrap();
         let classes = Classes::new(&program, &library).unwrap_or_else(|error| panic!("{error}"));
         classes.request_library();
-        let program = assemble(&classes, "T", "T.java").unwrap_or_else(|error| {
+        let program = assemble(&classes, "T", &["T.java".to_owned()]).unwrap_or_else(|error| {
             let line = LIBRARY.lines().nth(error.line as usize - 1);
             panic!("{error}: {}", line.unwrap_or_default());
         });

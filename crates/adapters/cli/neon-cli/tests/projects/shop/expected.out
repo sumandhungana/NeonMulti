@@ -1,0 +1,19 @@
+Tea@4.00: 12.00
+Cup@9.00 -25% [goods]: 13.50
+Pot@19.99: 19.99
+[3 x Tea, 2 x Cup, 1 x Pot]
+name  |left  |
+Tea   |7     |
+Cup   |2     |
+Pot   |0     |
+own secret 7 121
+Point[x=1, y=2] true
+LOW 2
+shop.store.Store
+shop.Main$Discounted
+shop.model.Money$Unit
+tools.text.Table
+shop.model.Point
+shop.store.Point
+no Milk shop.store.Store$Missing: no Milk
+1 42

@@ -15,7 +15,7 @@ neon languages                        # list the languages
 
 | Language | State |
 |---|---|
-| Java | A growing subset: classes, interfaces, enums, records, generics and lambdas, collections, exceptions, input, strings and formatting, arrays, primitive types, control flow, `Math`, `StringBuilder` |
+| Java | A growing subset: classes, interfaces, enums, records, generics and lambdas, collections, exceptions, input, strings and formatting, arrays, primitive types, control flow, `Math`, `StringBuilder`, programs of several packages |
 | Go | The first two steps: functions, numbers, `bool`, strings, arrays, slices, constants, control flow, `fmt.Println` |
 | Rust, Python, JavaScript | Planned |
 

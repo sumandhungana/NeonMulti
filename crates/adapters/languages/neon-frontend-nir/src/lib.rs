@@ -23,6 +23,7 @@ impl Frontend for Nir {
         let module = tracer
             .stage("parse", || neon_nir::parse_module(source.text))
             .map_err(|error| FrontendError::At {
+                file: None,
                 line: error.line,
                 column: error.column,
                 message: error.kind.to_string(),

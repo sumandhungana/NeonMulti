@@ -1,5 +1,5 @@
 /** Classes with fields, constructors and methods, without inheritance. */
-public class Objects {
+public class ObjectValues {
     static int created;
 
     static class Point {
@@ -90,7 +90,7 @@ public class Objects {
     }
 
     private int secret = 7;
-    private static Objects shared = new Objects();
+    private static ObjectValues shared = new ObjectValues();
     private int reveal() { return secret + this.secret; }
 
     static Point nothing() { return null; }
@@ -136,7 +136,7 @@ public class Objects {
 }
 
 class Helper {
-    static int total = Objects.trace("total", 100);
+    static int total = ObjectValues.trace("total", 100);
     int times;
     Helper twice;
 

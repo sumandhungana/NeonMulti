@@ -19,7 +19,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     pub(crate) fn is_standard_output(&self, qualifier: &[String], method: &str) -> bool {
         qualifier == ["System", "out"]
             && matches!(method, "print" | "println")
-            && !self.classes.is_redefined("System")
+            && !self.classes.is_redefined("System", self.class)
     }
 
     pub(crate) fn print(

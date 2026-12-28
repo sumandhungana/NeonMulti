@@ -25,6 +25,10 @@ neon build Main.java -o main.exe          # create an executable
 neon languages                            # list the languages
 ```
 
+A Java program can have several files. Name the one with `main`, and the others are found by
+their packages: the class `shop.model.Item` is in `shop/model/Item.java`, next to
+`shop/Main.java`.
+
 The executable that `neon build` creates also runs on computers without `neon`.
 
 ## 3. Follow a compilation

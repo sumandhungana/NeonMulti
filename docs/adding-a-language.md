@@ -67,6 +67,7 @@ impl Frontend for Tiny {
         let number: i64 = tracer
             .stage("parse", || source.text.trim().parse())
             .map_err(|_| FrontendError::At {
+                file: None,
                 line: 1,
                 column: 1,
                 message: "expected a number".to_owned(),

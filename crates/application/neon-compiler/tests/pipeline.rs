@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use neon_compiler::ports::{
-    AdapterError, CodeGenerator, Event, Frontend, FrontendError, Language, Linker, Observer, Source,
+    AdapterError, CodeGenerator, Event, Frontend, FrontendError, Language, Linker, NoFiles,
+    Observer, Source,
 };
 use neon_compiler::{CompileError, Compiler, Tracer};
 use neon_nir::{Function, Module, Signature, parse_module};
@@ -24,6 +25,7 @@ impl Frontend for Toy {
     fn compile(&self, source: &Source<'_>, tracer: &Tracer<'_>) -> Result<Module, FrontendError> {
         tracer.stage("read", || match source.text {
             "error" => Err(FrontendError::At {
+                file: None,
                 line: 1,
                 column: 2,
                 message: "bad".to_owned(),
@@ -98,6 +100,7 @@ fn build(path: &str, text: &str) -> (Result<(), CompileError>, Vec<String>) {
         &Source {
             path: Path::new(path),
             text,
+            files: &NoFiles,
         },
         Path::new("out"),
     );

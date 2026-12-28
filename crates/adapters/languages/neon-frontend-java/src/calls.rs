@@ -4,7 +4,7 @@
 use neon_hir as hir;
 use neon_nir::{Constant, FieldIndex, IntPredicate, Type};
 
-use crate::ast::{self, Expression, ExpressionKind};
+use crate::ast::{self, Access, Expression, ExpressionKind};
 use crate::check::{MethodChecker, Receiver, Result};
 use crate::classes::{Callee, ClassIndex, Code, Intrinsic, Method, OBJECT_CLASS};
 use crate::error::Position;
@@ -247,7 +247,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let call = (&**name, &type_arguments[..], Given::Sources(arguments));
                 let Some(first) = qualifier.first() else {
                     let mut class = self.find_visible_method(name);
-                    if self.classes.methods(class, name).is_empty()
+                    if !self.classes.has_method(class, name)
                         && let Some(imported) = self.imported_method(name, position)?
                     {
                         class = imported;
@@ -277,6 +277,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                             return position.semantic(format!("variable `{first}` is not defined"));
                         }
                         None => {
+                            self.classes.explain(position, qualifier, self.class)?;
                             let name = format!("{}.{name}", qualifier.join("."));
                             return position.unsupported(format!("the method `{name}`"));
                         }
@@ -357,7 +358,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     pub(crate) fn find_visible_method(&self, name: &str) -> ClassIndex {
         let mut surrounding = Some(self.class);
         while let Some(class) = surrounding {
-            if !self.classes.methods(class, name).is_empty() {
+            if self.classes.has_method(class, name) {
                 return class;
             }
             surrounding = self.classes.list[class.0].outer;
@@ -554,7 +555,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .iter()
             .enumerate()
             .filter(|(_, candidate)| {
-                !candidate.method.is_private || self.is_friend(candidate.declaring)
+                let (access, declaring) = (candidate.method.access, candidate.declaring);
+                if candidate.is_super && access == Access::Protected {
+                    // This includes constructors for anonymous classes, which are not known here.
+                    true
+                } else if candidate.is_super || candidate.method.is_static {
+                    self.classes.can_access(access, declaring, self.class)
+                } else {
+                    self.classes
+                        .can_access_through(access, declaring, class, self.class)
+                }
             })
             .collect();
         // Java prefers methods that take the arguments as they are, then those that take them
@@ -717,9 +727,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let class = &classes.list[index.0];
         let class_name = class.name.trim_start_matches('$');
         let found = classes.methods(index, name);
+        let is_super = matches!(receiver, Receiver::Super(_));
         let candidates: Vec<_> = found
             .iter()
-            .map(|&method| Candidate::new(receiver_type, method, classes.method(method)))
+            .map(|&method| Candidate {
+                is_super,
+                ..Candidate::new(receiver_type, method, classes.method(method))
+            })
             .collect();
         let explicit: Result<Vec<_>> = type_arguments.iter().map(|ty| self.resolve(ty)).collect();
         let explicit = explicit?;
@@ -742,7 +756,6 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         // An object to check for null after the arguments are evaluated.
         let mut checked = None;
         let mut object = None;
-        let is_super = matches!(receiver, Receiver::Super(_));
         match receiver {
             Receiver::None => {}
             Receiver::This(this) | Receiver::Super(this) => object = Some(this),
@@ -801,7 +814,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             before.push(self.check_null(&checked)?);
         }
         let mut call = match object {
-            Some(object) if is_super || method.is_private => {
+            Some(object) if is_super || method.is_private() => {
                 self.direct_call(found[chosen.index], object, arguments, &method.parameters)
             }
             Some(object) => self.virtual_call(index, found[chosen.index], object, arguments),
@@ -1215,12 +1228,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
     }
 
-    /// Creates the function that names functions in stack traces, given all functions of the
-    /// program and the path of its source file.
+    /// Creates the function that names functions in stack traces and their files, given all
+    /// functions of the program and the paths of its source files.
     pub(crate) fn describe(
         mut self,
         functions: &[(ClassIndex, Code<'a>)],
-        path: &str,
+        paths: &[String],
     ) -> hir::Function {
         let number = self.new_local("method", JavaType::Int, true);
         let number = expression(Type::I32, hir::ExpressionKind::Local(number));
@@ -1232,8 +1245,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 body: vec![hir::Statement::Return(Some(name))],
             }
         };
-        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let mut cases = vec![case(-1, true, file)];
+        let mut cases = vec![case(-1, true, "")];
         for (index, &(class, code)) in (0..).zip(functions) {
             let lambda_name;
             let name = match code {
@@ -1249,8 +1261,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             };
             let is_hidden = name == "<init>" && self.classes.is_exception(class);
             let mark = if is_hidden { "!" } else { "" };
+            let file = self.classes.list[class.0].source.position.file;
+            let path = paths.get(file as usize).map_or("", |path| path);
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
             let class = self.classes.runtime_name(class);
-            cases.push(case(index, false, &format!("{mark}{class}.{name}")));
+            let text = format!("{mark}{class}.{name}({file}");
+            cases.push(case(index, false, &text));
         }
         let id = self.new_target_id();
         hir::Function {
@@ -1333,14 +1349,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Checks a constructor call for an object that already exists. The type has arguments, if
-    /// its class is generic, unless they have to be inferred. Returns the type with
-    /// them, and no call if there is no code to run.
+    /// its class is generic, unless they have to be inferred. `is_super` means that the object
+    /// is of a subclass. Returns the type with them, and no call if there is no code to run.
     pub(crate) fn construct(
         &mut self,
         position: Position,
         ty: JavaType,
         object: hir::Expression,
-        given: Given<'a>,
+        (given, is_super): (Given<'a>, bool),
         inferred_for: Option<Context>,
     ) -> Result<(JavaType, Option<hir::Expression>)> {
         let classes = self.classes;
@@ -1354,7 +1370,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .enumerate()
             .map(|(index, method)| {
                 if inferred_for.is_none() {
-                    return Candidate::new(ty, (class, index), method);
+                    return Candidate {
+                        is_super,
+                        ..Candidate::new(ty, (class, index), method)
+                    };
                 }
                 // The variables of the class are those of the constructor.
                 Candidate {
@@ -1456,6 +1475,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let object = expression(ty.nir(), hir::ExpressionKind::NewObject(ty.heap_type()));
         let object = self.hold(ty, object, &mut statements);
         self.link(position, class, &object, (outer, None), &mut statements)?;
+        let given = (given, false);
         let (ty, call) = self.construct(position, ty, object.clone(), given, inferred_for)?;
         statements.extend(call.map(hir::Statement::Expression));
         Ok((ty, sequence(statements, object)))
@@ -1491,7 +1511,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             statements.push(hir::Statement::Expression(expression(ty.nir(), kind)));
         }
         let own = as_type(object.clone(), own_type);
-        let given = Given::Sources(arguments);
+        let given = (Given::Sources(arguments), false);
         let (_, call) = self.construct(position, own_type, own.clone(), given, None)?;
         statements.extend(call.map(hir::Statement::Expression));
         if class != self.class && classes.initializes_fields(class) {
@@ -1583,6 +1603,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 pub(crate) struct Candidate<'m, 'a> {
     declaring: ClassIndex,
     method: &'m Method<'a>,
+    /// Whether the call begins with `super`.
+    is_super: bool,
     variables: Vec<JavaType>,
     parameters: Vec<JavaType>,
     result: Option<JavaType>,
@@ -1602,6 +1624,7 @@ impl<'m, 'a> Candidate<'m, 'a> {
         Self {
             declaring: class,
             method,
+            is_super: false,
             variables: method.variables.clone(),
             parameters: parameters.map(|&ty| view(ty, Side::In)).collect(),
             result: method.result.map(|ty| view(ty, Side::Out)),

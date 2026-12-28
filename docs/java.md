@@ -11,6 +11,10 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 ## What works
 
+- Programs of several files and packages. A class `a.b.C` is in `a/b/C.java`, below the folder
+  that the package of the first file implies, as with `java Main.java` since Java 22. Only files
+  whose classes are mentioned are read. Imports of single classes, of packages and of nested
+  classes; `public`, `protected`, `private` and access within a package, with Java's rules.
 - Classes with fields, constructors, methods, `this` and blocks that initialize objects; any
   number of classes per file; overloading and recursion.
 - `static` nested classes; inner classes, with `outer.new Inner()` and `Outer.this`; classes,
@@ -167,7 +171,11 @@ The program also ends with a message if all threads wait for each other.
 - A thread only lets others run in loops, and when it waits. Programs should not rely on
   that, since it will change: they need everything that Java requires for shared data.
 - Final variables cannot be assigned in loops, so a few valid programs are rejected.
-- The existence of imported classes is not checked, except with `import static`.
+- Whether the library has an imported class is only checked when the program uses it, and its
+  classes can be used without an import.
+- A method with the same name and parameters as one that is only visible in another package,
+  in a subclass, is not supported. In Java, both exist side by side.
+- Libraries of others cannot be used yet; see [ADR 20](adr/0020-libraries-from-source.md).
 
 ## Plan
 
@@ -188,7 +196,9 @@ The program also ends with a message if all threads wait for each other.
 | J7b (done) | Inner classes without `static`, local classes, initializer blocks | J6c |
 | J7c (done) | Streams, `import static` | J6 |
 
-The garbage collector has its own steps in [ADR 17](adr/0017-garbage-collection.md), and
+Programs of several files and libraries have their steps in
+[ADR 20](adr/0020-libraries-from-source.md), of which L1 is done. The garbage collector has its
+own steps in [ADR 17](adr/0017-garbage-collection.md), and
 threads have theirs in [ADR 18](adr/0018-threads.md).
 
 ## Testing
@@ -199,6 +209,9 @@ printed by `java` itself (OpenJDK 21). To add a program:
 ```sh
 java -Dstdout.encoding=UTF-8 Name.java > Name.out
 ```
+
+A program of several packages is in `tests/projects`. The cases in the frontend's
+`tests/packages.rs` were compared with what `javac` accepts and rejects.
 
 Programs in `tests/failures` end with an exception. Their `.err` files contain the stack
 traces of `java` for classes compiled with `javac`, since running the source directly adds

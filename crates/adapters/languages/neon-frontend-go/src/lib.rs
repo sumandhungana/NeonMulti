@@ -39,6 +39,7 @@ impl Frontend for Go {
         tracer: &Tracer<'_>,
     ) -> Result<neon_nir::Module, FrontendError> {
         let at = |error: GoError| FrontendError::At {
+            file: None,
             line: error.line as usize,
             column: error.column as usize,
             message: error.description(),

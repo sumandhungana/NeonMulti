@@ -725,8 +725,8 @@ class $Trace {
         for (int i = 0; i < trace.length; i++) trace[i] = frames[depth - 1 - i];
         return trace;
     }
-    // The name of a method, after `!` for constructors of exceptions. The name of the source
-    // file for -1.
+    // The name of a method and its source file, as in `Main.main(Main.java`, after `!` for
+    // constructors of exceptions.
     static native String describe(int method);
     static native void print_error(String text);
     static native String line_separator();
@@ -740,12 +740,12 @@ class $Trace {
 
     static String text(Throwable exception) {
         StringBuilder text = new StringBuilder();
-        add(text, exception, new long[0], "", line_separator(), describe(-1), null);
+        add(text, exception, new long[0], "", line_separator(), null);
         return text.toString();
     }
     // Adds an exception that happened because of or during another one. `line` begins a new line.
     private static void add(StringBuilder text, Throwable exception, long[] outer, String title,
-            String line, String file, $Seen seen) {
+            String line, $Seen seen) {
         text.append(title);
         for ($Seen other = seen; other != null; other = other.next) {
             if (other.exception == exception) {
@@ -764,17 +764,17 @@ class $Trace {
         for (int i = start; i < end; i++) {
             String method = describe((int) (trace[i] >>> 32));
             if (method.startsWith("!")) method = method.substring(1);
-            text.append(line).append("\tat ").append(method).append('(').append(file).append(':');
+            text.append(line).append("\tat ").append(method).append(':');
             text.append((int) trace[i]).append(')');
         }
         if (end < trace.length) {
             text.append(line).append("\t... ").append(trace.length - end).append(" more");
         }
         for (Throwable e : exception.getSuppressed()) {
-            add(text, e, trace, line + "\tSuppressed: ", line + "\t", file, seen);
+            add(text, e, trace, line + "\tSuppressed: ", line + "\t", seen);
         }
         Throwable cause = exception.getCause();
-        if (cause != null) add(text, cause, trace, line + "Caused by: ", line, file, seen);
+        if (cause != null) add(text, cause, trace, line + "Caused by: ", line, seen);
     }
 }
 class $Seen {

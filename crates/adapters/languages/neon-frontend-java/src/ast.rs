@@ -8,17 +8,30 @@ use crate::types::JavaType;
 pub(crate) struct File {
     /// The names of the package, separated by dots in the source.
     pub(crate) package: Vec<String>,
-    pub(crate) static_imports: Vec<StaticImport>,
+    pub(crate) imports: Vec<Import>,
     pub(crate) classes: Vec<Class>,
 }
 
-/// `import static`, which makes members of a class visible by their names.
+/// An `import`, which makes a class or, with `static`, members of one visible by their names.
 #[derive(Debug)]
-pub(crate) struct StaticImport {
+pub(crate) struct Import {
     pub(crate) position: Position,
-    pub(crate) class: Vec<String>,
-    /// The name of the members, or `None` for all.
-    pub(crate) member: Option<String>,
+    /// The names separated by dots, without the `*`.
+    pub(crate) path: Vec<String>,
+    pub(crate) is_static: bool,
+    /// Whether it ends with `*`.
+    pub(crate) is_for_all: bool,
+}
+
+/// Which code can use a class or member, starting with the least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Access {
+    Private,
+    /// The package, which is what no modifier means.
+    Package,
+    /// The package and subclasses.
+    Protected,
+    Public,
 }
 
 /// A type as it is written.
@@ -72,6 +85,7 @@ pub(crate) struct Class {
     pub(crate) environment: String,
     pub(crate) position: Position,
     pub(crate) form: ClassForm,
+    pub(crate) access: Access,
     pub(crate) type_parameters: Vec<TypeParameter>,
     pub(crate) is_interface: bool,
     pub(crate) is_abstract: bool,
@@ -134,8 +148,7 @@ pub(crate) struct Block {
 pub(crate) struct Method {
     pub(crate) name: String,
     pub(crate) position: Position,
-    pub(crate) is_public: bool,
-    pub(crate) is_private: bool,
+    pub(crate) access: Access,
     pub(crate) is_static: bool,
     pub(crate) is_abstract: bool,
     pub(crate) is_final: bool,
@@ -182,7 +195,7 @@ impl Method {
     /// Whether a program can start with this method.
     pub(crate) fn is_main(&self) -> bool {
         self.name == "main"
-            && self.is_public
+            && self.access == Access::Public
             && self.result.is_none()
             && self.is_static
             && matches!(&self.parameters[..], [parameter]
@@ -195,7 +208,7 @@ impl Method {
 #[derive(Debug)]
 pub(crate) struct Constructor {
     pub(crate) position: Position,
-    pub(crate) is_private: bool,
+    pub(crate) access: Access,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) throws: Vec<TypeName>,
     pub(crate) body: Vec<Statement>,
@@ -206,7 +219,7 @@ pub(crate) struct Constructor {
 pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) position: Position,
-    pub(crate) is_private: bool,
+    pub(crate) access: Access,
     pub(crate) is_final: bool,
     pub(crate) is_static: bool,
     pub(crate) ty: TypeName,

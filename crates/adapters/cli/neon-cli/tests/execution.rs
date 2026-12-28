@@ -42,8 +42,11 @@ fn neon(arguments: &[&str]) -> Output {
 
 /// Runs source code that is not worth a file of its own.
 fn run_source(name: &str, source: &str) -> Output {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let path = directory.join(name);
+    // Programs in the same folder could use each other's classes.
+    let folder = Path::new(name).file_stem().expect("the file has a name");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
+    fs::create_dir_all(&folder).expect("folder can be created");
+    let path = folder.join(name);
     fs::write(&path, source).expect("source can be written");
     neon(&["run", path.to_str().expect("path is Unicode")])
 }
@@ -83,6 +86,28 @@ fn programs_print_the_expected_output() {
             });
         }
     });
+}
+
+/// The program has files in several packages, and ends with an exception that passes through
+/// three of them. It can be named from any folder. `java` printed the output.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_can_have_several_packages() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/shop");
+    let expected = |name: &str| fs::read(folder.join(name)).expect("output exists");
+    for (current, path, setting) in [
+        (".", "shop/Main.java", "NEON_GC_CHECK"),
+        ("shop", "Main.java", "NEON_GC_INTERVAL"),
+        ("shop/store", "../Main.java", "NEON_TURNS"),
+    ] {
+        let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
+            .args(["run", path])
+            .current_dir(folder.join(current))
+            .env(setting, "1"));
+        assert_eq!(output.status.code(), Some(1), "{path}");
+        assert_eq!(text(&output.stdout), text(&expected("expected.out")));
+        assert_eq!(text(&output.stderr), text(&expected("expected.err")));
+    }
 }
 
 /// Overwrites every object that the garbage collector could free, and runs all programs again.
@@ -230,7 +255,6 @@ class $Name {
 "#;
     let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("threads");
-    fs::create_dir_all(&folder).expect("folder can be created");
     let check = |program: &Path| {
         let name = program.file_stem().expect("programs have names");
         let name = name.to_str().expect("name is Unicode");
@@ -240,9 +264,12 @@ class $Name {
         // The first class with this method starts, which is the one at the end.
         let source = source.replace(main, "static void original(");
         let other = OTHER.replace("$Name", "NextTo").replace("$Program", name);
+        // Programs in the same folder could use each other's classes.
+        let folder = folder.join(name);
+        fs::create_dir_all(&folder).expect("folder can be created");
         let copy = folder.join(format!("{name}.java"));
         fs::write(&copy, source + &other).expect("copy can be written");
-        let is_large = name == "Maps" || name == "Objects";
+        let is_large = name == "Maps" || name == "ObjectValues";
         let expected = fs::read(program.with_extension("out")).expect("output exists");
         for (seed, interval) in [("1", "1"), ("2", "997")] {
             let interval = if is_large { "997" } else { interval };
@@ -287,7 +314,7 @@ fn run_all_with(setting: &str) {
     let check = |program: &PathBuf| {
         let name = program.file_stem().expect("programs have names");
         // These keep many objects, all of which are visited each time.
-        let is_large = name == "Maps" || name == "Objects";
+        let is_large = name == "Maps" || name == "ObjectValues";
         let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
             .args(["run", program.to_str().expect("path is Unicode")])
             .env(setting, if is_large { "997" } else { "1" })

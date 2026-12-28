@@ -21,6 +21,8 @@ pub struct JavaError {
     pub kind: JavaErrorKind,
     /// A description. For unsupported features, just the feature.
     pub message: String,
+    /// The number of the file: 0 for the first one of the program, and so on.
+    pub file: u32,
     /// The line, starting at 1.
     pub line: u32,
     /// The column in characters, starting at 1.
@@ -45,9 +47,14 @@ impl JavaError {
     }
 }
 
+/// Stands for the library instead of the number of a file.
+pub(crate) const LIBRARY_FILE: u32 = u32::MAX;
+
 /// A place in the source code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Position {
+    /// The number of the file, or [`LIBRARY_FILE`].
+    pub(crate) file: u32,
     pub(crate) line: u32,
     pub(crate) column: u32,
 }
@@ -69,6 +76,7 @@ impl Position {
         JavaError {
             kind,
             message: message.into(),
+            file: self.file,
             line: self.line,
             column: self.column,
         }

@@ -12,10 +12,12 @@ mod check;
 mod classes;
 mod error;
 mod exceptions;
+mod files;
 mod fold;
 mod generics;
 mod lambdas;
 mod lexer;
+mod packages;
 mod parser;
 mod places;
 mod statements;
@@ -23,10 +25,13 @@ mod text;
 mod types;
 mod values;
 
+use std::path::Path;
+
 use neon_compiler::Tracer;
-use neon_compiler::ports::{Frontend, FrontendError, Language, Source};
+use neon_compiler::ports::{Frontend, FrontendError, Language, NoFiles, Source};
 
 pub use error::{JavaError, JavaErrorKind};
+use files::{Files, LoadError};
 
 /// Java as a source language.
 #[derive(Debug, Clone, Copy, Default)]
@@ -45,25 +50,20 @@ impl Frontend for Java {
         source: &Source<'_>,
         tracer: &Tracer<'_>,
     ) -> Result<neon_nir::Module, FrontendError> {
-        let at = |error: JavaError| FrontendError::At {
-            line: error.line as usize,
-            column: error.column as usize,
-            message: error.description(),
-        };
-        let file = tracer
-            .stage("parse", || parser::parse(lexer::tokenize(source.text)?))
-            .map_err(at)?;
-        let path = source.path.to_string_lossy();
+        let mut files = Files::default();
+        tracer
+            .stage("parse", || files.load(source))
+            .map_err(|error| files.describe(error))?;
         let program = tracer
-            .stage("check", || check::check(&path, &file))
-            .map_err(at)?;
+            .stage("check", || check::check(&files.names(), &files.parsed))
+            .map_err(|error| files.describe(LoadError::Java(error)))?;
         tracer
             .stage("lower", || neon_hir::lower(&program))
             .map_err(|error| FrontendError::Internal(error.to_string()))
     }
 }
 
-/// Compiles the source code of one Java file. `path` is used for source
+/// Compiles the source code of a Java program with a single file. `path` is used for source
 /// locations only.
 ///
 /// The program starts with the first class that has a `main` method, as with
@@ -76,7 +76,15 @@ impl Frontend for Java {
 ///
 /// Returns the first problem found.
 pub fn compile(path: &str, source: &str) -> Result<neon_hir::Program, JavaError> {
-    let tokens = lexer::tokenize(source)?;
-    let file = parser::parse(tokens)?;
-    check::check(path, &file)
+    let source = Source {
+        path: Path::new(path),
+        text: source,
+        files: &NoFiles,
+    };
+    let mut files = Files::default();
+    match files.load(&source) {
+        Ok(()) => check::check(&files.names(), &files.parsed),
+        Err(LoadError::Java(error)) => Err(error),
+        Err(LoadError::Unreadable(_)) => unreachable!("there are no other files"),
+    }
 }

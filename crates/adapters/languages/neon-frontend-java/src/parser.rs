@@ -1,9 +1,9 @@
 //! Parses tokens into the syntax tree.
 
 use crate::ast::{
-    BaseType, BinaryOp, Binding, Block, Case, Catch, Class, ClassForm, Constructor, Expression,
-    ExpressionKind, Field, File, ForEach, Lambda, LambdaBody, LambdaParameter, Literal, Loop,
-    Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind, StaticImport,
+    Access, BaseType, BinaryOp, Binding, Block, Case, Catch, Class, ClassForm, Constructor,
+    Expression, ExpressionKind, Field, File, ForEach, Import, Lambda, LambdaBody, LambdaParameter,
+    Literal, Loop, Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind,
     Switch, Try, TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
@@ -35,6 +35,7 @@ fn parse_as(tokens: Vec<Token>, is_library: bool) -> Result<File> {
 #[derive(Default)]
 struct Modifiers {
     is_public: bool,
+    is_protected: bool,
     is_private: bool,
     is_static: bool,
     is_final: bool,
@@ -46,6 +47,17 @@ struct Modifiers {
     is_transient: bool,
     /// Where `@Override` is, if it is there.
     override_position: Option<Position>,
+}
+
+impl Modifiers {
+    fn access(&self) -> Access {
+        match (self.is_public, self.is_protected, self.is_private) {
+            (true, ..) => Access::Public,
+            (_, true, _) => Access::Protected,
+            (.., true) => Access::Private,
+            _ => Access::Package,
+        }
+    }
 }
 
 struct Parser {
@@ -112,7 +124,7 @@ impl Parser {
     /// Creates a parser for code that the compiler adds because of the declaration at
     /// `position`.
     fn generated(position: Position, text: &str) -> Result<Self> {
-        let mut tokens = lexer::tokenize(text)?;
+        let mut tokens = lexer::tokenize(text, position.file)?;
         for token in &mut tokens {
             token.position = position;
         }
@@ -216,28 +228,26 @@ impl Parser {
             self.expect(";")?;
             self.path.clone_from(&package);
         }
-        let mut static_imports = Vec::new();
+        let mut imports = Vec::new();
         loop {
             let position = self.position();
             if self.eat_keyword("import") {
                 let is_static = self.eat_keyword("static");
-                let mut name = self.qualified_name()?;
-                if name.first().is_none_or(|first| first != "java") {
-                    return position.unsupported("imports from outside the Java library");
-                }
+                let path = self.qualified_name()?;
                 let is_for_all = self.eat(".");
                 if is_for_all {
                     self.expect("*")?;
                 }
                 self.expect(";")?;
-                if is_static {
-                    let member = if is_for_all { None } else { name.pop() };
-                    static_imports.push(StaticImport {
-                        position,
-                        class: name,
-                        member,
-                    });
+                if path.len() < 2 && (is_static || !is_for_all) {
+                    return position.syntax("an import needs the name of a package or class");
                 }
+                imports.push(Import {
+                    position,
+                    path,
+                    is_static,
+                    is_for_all,
+                });
             } else if !self.eat(";") {
                 break;
             }
@@ -250,7 +260,7 @@ impl Parser {
         }
         Ok(File {
             package,
-            static_imports,
+            imports,
             classes,
         })
     }
@@ -269,16 +279,27 @@ impl Parser {
         let mut modifiers = Modifiers::default();
         loop {
             let position = self.position();
+            let access = [
+                modifiers.is_public,
+                modifiers.is_protected,
+                modifiers.is_private,
+            ];
+            let has_access = access.contains(&true);
             let flag = match self.peek() {
+                TokenKind::Keyword("public" | "protected" | "private") if has_access => {
+                    return position
+                        .syntax("only one of `public`, `protected` and `private` is allowed");
+                }
                 TokenKind::Keyword("public") => &mut modifiers.is_public,
+                TokenKind::Keyword("protected") => &mut modifiers.is_protected,
                 TokenKind::Keyword("private") => &mut modifiers.is_private,
                 TokenKind::Keyword("static") => &mut modifiers.is_static,
                 TokenKind::Keyword("final") => &mut modifiers.is_final,
                 TokenKind::Keyword("native") if self.is_library => &mut modifiers.is_native,
                 TokenKind::Keyword("abstract") => &mut modifiers.is_abstract,
                 TokenKind::Keyword("default") => &mut modifiers.is_default,
-                // Neither affects what this subset can express.
-                TokenKind::Keyword("protected" | "strictfp") => {
+                // All calculations are exact in this sense since Java 17.
+                TokenKind::Keyword("strictfp") => {
                     self.bump();
                     continue;
                 }
@@ -340,6 +361,9 @@ impl Parser {
         if modifiers.is_synchronized || modifiers.is_volatile || modifiers.is_transient {
             return position.syntax("this modifier is only for fields or methods");
         }
+        if modifiers.is_private || modifiers.is_protected || modifiers.is_static {
+            return position.syntax("this modifier is only for classes within others");
+        }
         self.class_after_modifiers(&modifiers)
     }
 
@@ -368,7 +392,7 @@ impl Parser {
         let form = if is_enum {
             ClassForm::Enum
         } else if is_record {
-            ClassForm::Record(Box::new(self.record_header()?))
+            ClassForm::Record(Box::new(self.record_header(modifiers.access())?))
         } else {
             ClassForm::Plain
         };
@@ -396,6 +420,7 @@ impl Parser {
             environment: String::new(),
             position,
             form,
+            access: modifiers.access(),
             type_parameters,
             is_interface,
             is_abstract: modifiers.is_abstract || is_interface,
@@ -418,7 +443,7 @@ impl Parser {
             let field = |component: &Parameter| Field {
                 name: component.name.clone(),
                 position: component.position,
-                is_private: true,
+                access: Access::Private,
                 is_final: true,
                 is_static: false,
                 ty: component.ty.clone(),
@@ -454,7 +479,7 @@ impl Parser {
     }
 
     /// Reads the components of a record.
-    fn record_header(&mut self) -> Result<Record> {
+    fn record_header(&mut self, access: Access) -> Result<Record> {
         let position = self.position();
         self.expect("(")?;
         let components = self.parameter_list()?;
@@ -483,7 +508,7 @@ impl Parser {
         }
         let constructor = Constructor {
             position,
-            is_private: false,
+            access,
             parameters: components.clone(),
             throws: Vec::new(),
             body: component_assignments(position, &components)?,
@@ -532,7 +557,7 @@ impl Parser {
             class.fields.push(Field {
                 name,
                 position,
-                is_private: false,
+                access: Access::Public,
                 is_final: true,
                 is_static: true,
                 ty: own_type.clone(),
@@ -605,6 +630,7 @@ impl Parser {
             name: name.clone(),
             position,
             form,
+            access: Access::Package,
             type_parameters: Vec::new(),
             is_interface: false,
             is_abstract: false,
@@ -665,6 +691,12 @@ impl Parser {
                 ) =>
             {
                 let mut nested = self.nested(|parser| parser.class_after_modifiers(&modifiers))?;
+                if class.is_interface {
+                    nested.access = Access::Public;
+                    if let ClassForm::Record(record) = &mut nested.form {
+                        record.constructor.access = Access::Public;
+                    }
+                }
                 nested.is_inner = matches!(nested.form, ClassForm::Plain)
                     && !(nested.is_interface || modifiers.is_static || class.is_interface);
                 class.nested.push(nested);
@@ -674,8 +706,7 @@ impl Parser {
                 if class.is_interface || class.record().is_some() && !modifiers.is_static {
                     return position.syntax("initializer blocks are not allowed here");
                 }
-                if modifiers.is_public
-                    || modifiers.is_private
+                if modifiers.access() != Access::Package
                     || modifiers.is_final
                     || modifiers.is_abstract
                 {
@@ -704,7 +735,7 @@ impl Parser {
                     body.extend(component_assignments(position, &parameters)?);
                     class.constructors.push(Constructor {
                         position,
-                        is_private: modifiers.is_private,
+                        access: modifiers.access(),
                         parameters,
                         throws: Vec::new(),
                         body,
@@ -719,7 +750,7 @@ impl Parser {
                 if modifiers.is_static || modifiers.is_final {
                     return position.syntax("a constructor cannot have this modifier");
                 }
-                if class.is_enum() && modifiers.is_public {
+                if class.is_enum() && (modifiers.is_public || modifiers.is_protected) {
                     return position.syntax("the constructors of an enum are private");
                 }
                 self.bump();
@@ -727,7 +758,11 @@ impl Parser {
                 let (parameters, throws) = self.parameters()?;
                 class.constructors.push(Constructor {
                     position,
-                    is_private: modifiers.is_private || class.is_enum(),
+                    access: if class.is_enum() {
+                        Access::Private
+                    } else {
+                        modifiers.access()
+                    },
                     parameters,
                     throws,
                     body: self.block()?,
@@ -751,6 +786,7 @@ impl Parser {
                 return self.expected("`(`");
             };
             if class.is_interface {
+                modifiers.is_public = true;
                 modifiers.is_static = true;
                 modifiers.is_final = true;
                 if let Some(surroundings) = self.surroundings.last_mut() {
@@ -804,8 +840,7 @@ impl Parser {
         class.methods.push(Method {
             name,
             position,
-            is_public: modifiers.is_public,
-            is_private: modifiers.is_private,
+            access: modifiers.access(),
             is_static: modifiers.is_static,
             is_abstract: modifiers.is_abstract,
             is_final: modifiers.is_final,
@@ -872,7 +907,7 @@ impl Parser {
             fields.push(Field {
                 name,
                 position,
-                is_private: modifiers.is_private,
+                access: modifiers.access(),
                 is_final: modifiers.is_final,
                 is_static: modifiers.is_static,
                 ty: field_type,

@@ -4,7 +4,7 @@ use neon_hir as hir;
 use neon_hir::LocalId;
 use neon_nir::{FieldIndex, IntPredicate, Type};
 
-use crate::ast::{Expression, ExpressionKind};
+use crate::ast::{Access, Expression, ExpressionKind};
 use crate::check::{
     Blank, MethodChecker, Name, Place, Result, Variable, call_statement, without_number,
 };
@@ -134,10 +134,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             .classes
             .find_import(first, self.class, position, has_field)?;
         if let Some(class) = imported {
-            let (class, field) = self.accessible_field(class, first, position)?;
+            let (class, field) = self.accessible_field(class, first, position, false)?;
             return Ok((Variable::Static(class, field), 1));
         }
         let Some((class, count)) = self.classes.find_path(path, self.class) else {
+            self.classes.explain(position, path, self.class)?;
             return if path.len() == 1 {
                 position.semantic(format!("variable `{first}` is not defined"))
             } else {
@@ -147,7 +148,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let Some(name) = path.get(count) else {
             return position.semantic(format!("`{}` is a class", path.join(".")));
         };
-        let (class, field) = self.accessible_field(class, name, position)?;
+        let (class, field) = self.accessible_field(class, name, position, false)?;
         if self.classes.list[class.0].fields[field].member.is_some() {
             return position.semantic(format!("field `{name}` needs an object, not a class"));
         }
@@ -168,12 +169,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         None
     }
 
-    /// Finds a field of a class that this code may use.
+    /// Finds a field of a class that this code may use. `is_super` means that the object comes
+    /// from `super`.
     pub(crate) fn accessible_field(
         &self,
         class: ClassIndex,
         name: &str,
         position: Position,
+        is_super: bool,
     ) -> Result<(ClassIndex, usize)> {
         let info = &self.classes.list[class.0];
         let Some((declaring, field)) = self.classes.find_field(class, name) else {
@@ -184,15 +187,22 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             };
         };
         let info = &self.classes.list[declaring.0];
-        if info.fields[field].source.is_private && !self.is_friend(declaring) {
-            return position.semantic(format!("field `{}.{name}` is private", info.name));
+        let source = info.fields[field].source;
+        let (classes, from) = (self.classes, self.class);
+        let is_accessible = if is_super || source.is_static {
+            classes.can_access(source.access, declaring, from)
+        } else {
+            classes.can_access_through(source.access, declaring, class, from)
+        };
+        if is_accessible {
+            return Ok((declaring, field));
         }
-        Ok((declaring, field))
-    }
-
-    /// Whether this code can use the private members of a class.
-    pub(crate) fn is_friend(&self, class: ClassIndex) -> bool {
-        self.classes.outermost(class) == self.classes.outermost(self.class)
+        let access = match source.access {
+            Access::Private => "is private",
+            Access::Protected => "is protected",
+            _ => "is only visible in its package",
+        };
+        position.semantic(format!("field `{}.{name}` {access}", info.name))
     }
 
     /// Checks a variable with members, given as names separated by dots.
@@ -224,11 +234,22 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         value: hir::Expression,
         name: &str,
     ) -> Result<(JavaType, hir::Expression)> {
+        self.member_of(position, (ty, value), name, false)
+    }
+
+    /// Like [`member`](Self::member). `is_super` means that the value comes from `super`.
+    pub(crate) fn member_of(
+        &mut self,
+        position: Position,
+        (ty, value): (JavaType, hir::Expression),
+        name: &str,
+        is_super: bool,
+    ) -> Result<(JavaType, hir::Expression)> {
         let mut statements = Vec::new();
         let ty = self.with_field(ty, name);
         if let JavaType::Class(class) = ty {
-            let (declaring, index) =
-                self.accessible_field(ClassIndex(class.index as usize), name, position)?;
+            let class = ClassIndex(class.index as usize);
+            let (declaring, index) = self.accessible_field(class, name, position, is_super)?;
             let field = &self.classes.list[declaring.0].fields[index];
             let Some(member) = field.member else {
                 // Java evaluates the object but does not use it.
@@ -427,8 +448,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             ExpressionKind::Member(object, name) => match self.own_field(object, name) {
                 Some(variable) => (variable, format!("this.{name}")),
                 None => {
+                    let is_super = matches!(object.kind, ExpressionKind::Super);
                     let (ty, object) = self.expression(object)?;
-                    return self.object_place(position, ty, object, name, before);
+                    return self.object_place(position, (ty, object), name, is_super, before);
                 }
             },
             ExpressionKind::Name(path) => {
@@ -440,12 +462,12 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                         }
                         _ => (ty, object, &path[0]),
                     };
-                    return self.object_place(position, ty, object, name, before);
+                    return self.object_place(position, (ty, object), name, false, before);
                 }
                 let (variable, count) = self.find(path, position)?;
                 if let Some((name, object)) = path.split_last().filter(|_| count < path.len()) {
                     let (ty, object) = self.named(object, position)?;
-                    return self.object_place(position, ty, object, name, before);
+                    return self.object_place(position, (ty, object), name, false, before);
                 }
                 (variable, path.join("."))
             }
@@ -481,9 +503,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     pub(crate) fn object_place(
         &mut self,
         position: Position,
-        ty: JavaType,
-        object: hir::Expression,
+        (ty, object): (JavaType, hir::Expression),
         name: &str,
+        is_super: bool,
         before: &mut Vec<hir::Statement>,
     ) -> Result<(Place, JavaType)> {
         let ty = self.with_field(ty, name);
@@ -494,8 +516,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 format!("{ty} has no field `{name}`")
             });
         };
-        let (declaring, index) =
-            self.accessible_field(ClassIndex(class.index as usize), name, position)?;
+        let class = ClassIndex(class.index as usize);
+        let (declaring, index) = self.accessible_field(class, name, position, is_super)?;
         if self.classes.list[declaring.0].fields[index].source.is_final {
             return position.semantic(format!("cannot assign the final variable `{name}`"));
         }

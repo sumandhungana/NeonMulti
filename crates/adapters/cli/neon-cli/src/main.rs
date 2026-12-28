@@ -1,6 +1,7 @@
 //! The `neon` command-line interface, which also plugs the adapters into the
 //! compiler.
 
+mod files;
 mod languages;
 mod trace;
 
@@ -115,7 +116,12 @@ fn compile<T, E: Into<AdapterError>>(
     compiler.frontend_for(path)?;
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    compile(&compiler, &Source { path, text: &text }).map_err(Into::into)
+    let source = Source {
+        path,
+        text: &text,
+        files: &files::Disk,
+    };
+    compile(&compiler, &source).map_err(Into::into)
 }
 
 /// Compiles a program, runs it and returns its exit code.

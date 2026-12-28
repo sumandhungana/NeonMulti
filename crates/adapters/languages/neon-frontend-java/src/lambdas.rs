@@ -1444,7 +1444,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let given = (None, Some(environment));
         self.link(position, class, &object, given, &mut statements)?;
         let base = as_type(object.clone(), superclass);
-        let given = Given::Sources(arguments);
+        let given = (Given::Sources(arguments), true);
         let (_, call) = self.construct(position, superclass, base, given, None)?;
         statements.extend(call.map(hir::Statement::Expression));
         if classes.initializes_fields(class) {

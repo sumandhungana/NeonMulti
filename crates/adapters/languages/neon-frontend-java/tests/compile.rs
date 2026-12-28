@@ -931,7 +931,6 @@ fn reports_unsupported_features_instead_of_guessing() {
             "class T { boolean f(Object o) { return o == 1; } }",
             "comparing Object to int",
         ),
-        ("import org.example.Thing; class T {}", "imports"),
         (
             "class T { public static void main(String[] a) { System.out.println(a); } }",
             "printing a value of type String[]",

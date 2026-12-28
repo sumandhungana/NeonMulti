@@ -97,10 +97,14 @@ const SYMBOLS: &[&str] = &[
 ];
 
 /// Splits source code into tokens. The last one is always [`TokenKind::End`].
-pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, JavaError> {
+pub(crate) fn tokenize(source: &str, file: u32) -> Result<Vec<Token>, JavaError> {
     let mut lexer = Lexer {
         rest: source.strip_prefix('\u{feff}').unwrap_or(source),
-        position: Position { line: 1, column: 1 },
+        position: Position {
+            file,
+            line: 1,
+            column: 1,
+        },
     };
     let mut tokens = Vec::new();
     loop {
