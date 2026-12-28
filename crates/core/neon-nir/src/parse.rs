@@ -824,12 +824,14 @@ const BINARY_OPS: [BinaryOp; 18] = [
     BinaryOp::FRem,
 ];
 
-const CONVERT_OPS: [ConvertOp; 7] = [
+const CONVERT_OPS: [ConvertOp; 9] = [
     ConvertOp::SExt,
     ConvertOp::ZExt,
     ConvertOp::Trunc,
     ConvertOp::SiToFp,
+    ConvertOp::UiToFp,
     ConvertOp::FpToSi,
+    ConvertOp::FpToUi,
     ConvertOp::FpExt,
     ConvertOp::FpTrunc,
 ];

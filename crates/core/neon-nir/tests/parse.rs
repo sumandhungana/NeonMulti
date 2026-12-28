@@ -114,7 +114,9 @@ entry:
     %7 = fp_to_si i64, %d
     %8 = fp_ext f64, %6
     %9 = fp_trunc f32, %d
-    %10 = data_address &"raw bytes"
+    %10 = ui_to_fp f64, %3
+    %11 = fp_to_ui i16, %8
+    %12 = data_address &"raw bytes"
     return
 }
 "#;

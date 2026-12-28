@@ -8,6 +8,7 @@ installed. See [getting started](docs/getting-started.md).
 
 ```sh
 neon run examples/Main.java           # compile and run
+neon run examples/main.go             # the same for Go
 neon run --trace examples/Main.java   # also show the language and each stage
 neon languages                        # list the languages
 ```
@@ -15,7 +16,8 @@ neon languages                        # list the languages
 | Language | State |
 |---|---|
 | Java | A growing subset: classes, interfaces, enums, records, generics and lambdas, collections, exceptions, input, strings and formatting, arrays, primitive types, control flow, `Math`, `StringBuilder` |
-| Rust, Go, Python, JavaScript | Planned |
+| Go | The first step: functions, numbers, `bool`, constants, control flow, `fmt.Println` |
+| Rust, Python, JavaScript | Planned |
 
 ## Documentation
 
@@ -23,6 +25,7 @@ neon languages                        # list the languages
 |---|---|
 | Install and run it | [docs/getting-started.md](docs/getting-started.md) |
 | See what Java code works | [docs/java.md](docs/java.md) |
+| See what Go code works | [docs/go.md](docs/go.md) |
 | Find your way around the code | [docs/architecture.md](docs/architecture.md) |
 | Add a language | [docs/adding-a-language.md](docs/adding-a-language.md) |
 | Learn the intermediate representation | [docs/nir.md](docs/nir.md) |

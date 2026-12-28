@@ -17,6 +17,7 @@ description = "NeonMulti Tiny frontend"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
@@ -97,6 +98,7 @@ fn program(number: i64) -> Program {
         parameter_count: 0,
         locals: Vec::new(),
         result: None,
+        is_traced: false,
         body: vec![Statement::Expression(print)],
     };
     Program {
@@ -106,6 +108,9 @@ fn program(number: i64) -> Program {
         globals: Vec::new(),
         functions: vec![start],
         entry: vec![FunctionIndex(0)],
+        exception_type: None,
+        call_stack: None,
+        threads: None,
     }
 }
 ```
@@ -159,11 +164,9 @@ Use `neon-frontend-java` as the model for a complete frontend: `lexer.rs`,
 
 | Language | Fits today | Needs first |
 |---|---|---|
-| Go | Functions, integers, floats, loops, `switch`, arrays, structs | Unsigned conversions, slices, interfaces, a scheduler for goroutines |
-| Rust | Functions, integers, loops, `match` on integers | Unsigned conversions, structs in memory, generics, borrow checking |
+| Go | Its first step works | See the plan in [go.md](go.md) |
+| Rust | Functions, integers, loops, `match` on integers | Structs in memory, generics, borrow checking |
 | Python | Very little, since every value is an object and types are only known at run time | Type information at run time, garbage collection and dynamic operations in the runtime |
 | JavaScript | Like Python | Like Python, and an event loop |
 
-Go is therefore the most natural second language. Python and JavaScript have to wait
-for type information at run time (step J4b in [java.md](java.md)) and a garbage
-collector.
+Go was therefore the most natural second language.

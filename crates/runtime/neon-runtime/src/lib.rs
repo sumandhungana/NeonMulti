@@ -12,6 +12,7 @@
 )]
 
 pub mod array;
+pub mod go;
 pub mod java;
 pub mod math;
 pub mod thread;
@@ -27,8 +28,13 @@ static PENDING: AtomicU32 = AtomicU32::new(0);
 
 /// Prints text to standard output.
 pub(crate) fn print(text: &str) {
+    print_bytes(text.as_bytes());
+}
+
+/// Writes bytes to standard output as they are.
+fn print_bytes(bytes: &[u8]) {
     finish_character();
-    let _ = write_stdout(text.as_bytes());
+    let _ = write_stdout(bytes);
 }
 
 /// Prints UTF-16 text, with `?` for halves of characters that remain alone.
@@ -169,7 +175,7 @@ pub unsafe extern "C" fn neon_fail(message: *const u8, length: i64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neon_print_text(text: *const u8, length: i64) {
     // SAFETY: guaranteed by the caller.
-    print(&String::from_utf8_lossy(unsafe { bytes(text, length) }));
+    print_bytes(unsafe { bytes(text, length) });
 }
 
 /// Implements `neon_abi::runtime::PRINT_LINE`.
@@ -182,6 +188,12 @@ pub extern "C" fn neon_print_line() {
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_print_i64(value: i64) {
     print(&value.to_string());
+}
+
+/// Implements `neon_abi::runtime::PRINT_U64`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_print_u64(value: i64) {
+    print(&value.cast_unsigned().to_string());
 }
 
 /// Implements `neon_abi::runtime::PRINT_BOOL`.
@@ -210,11 +222,14 @@ mod tests {
         let _: unsafe extern "C" fn(*const u8, i64) = neon_fail;
         let _: unsafe extern "C" fn(*const u8, i64) = neon_print_text;
         let _: extern "C" fn() = neon_print_line;
-        let _: extern "C" fn(i64) = neon_print_i64;
+        let _: [extern "C" fn(i64); 2] = [neon_print_i64, neon_print_u64];
         let _: extern "C" fn(i32) = neon_print_bool;
         let _: extern "C" fn(i32) = neon_print_utf16;
         let _: extern "C" fn(f32) = java::neon_java_print_f32;
         let _: extern "C" fn(f64) = java::neon_java_print_f64;
+        let _: extern "C" fn(f32) = go::neon_go_print_f32;
+        let _: extern "C" fn(f64) = go::neon_go_print_f64;
+        let _: unsafe extern "C" fn(*const u8, i64) = go::neon_go_panic;
         let _: [extern "C" fn(f64) -> f64; 14] = [
             math::neon_math_sqrt,
             math::neon_math_floor,
@@ -307,10 +322,14 @@ mod tests {
                 ("neon_print_text", &[Ptr, I64], None),
                 ("neon_print_line", &[], None),
                 ("neon_print_i64", &[I64], None),
+                ("neon_print_u64", &[I64], None),
                 ("neon_print_bool", &[I32], None),
                 ("neon_print_utf16", &[I32], None),
                 ("neon_java_print_f32", &[F32], None),
                 ("neon_java_print_f64", &[F64], None),
+                ("neon_go_print_f32", &[F32], None),
+                ("neon_go_print_f64", &[F64], None),
+                ("neon_go_panic", &[Ptr, I64], None),
                 ("neon_math_sqrt", &[F64], Some(F64)),
                 ("neon_math_floor", &[F64], Some(F64)),
                 ("neon_math_ceil", &[F64], Some(F64)),

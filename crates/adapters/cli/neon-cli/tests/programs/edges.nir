@@ -82,6 +82,11 @@ entry:
     call @show(%1)
     %long = fp_to_si i64, %x
     call @show(%long)
+    %unsigned_byte = fp_to_ui i8, %x
+    %4 = zext i64, %unsigned_byte
+    call @show(%4)
+    %unsigned_long = fp_to_ui i64, %x
+    call @show(%unsigned_long)
     %different = fcmp.ne %x, %x
     %equal = fcmp.eq %x, %x
     %2 = zext i64, %different
@@ -120,6 +125,14 @@ entry:
     %small = const.f32 -100.9
     %4 = fp_ext f64, %small
     call @saturate(%4)
+    %8 = const.f64 1.8446744073709549568e19
+    call @saturate(%8)
+    %most = const.i64 -1
+    %5 = ui_to_fp f64, %most
+    %6 = fcmp.gt %5, %8
+    %7 = zext i64, %6
+    call @show(%7)
+    runtime_call @neon_print_line()
     runtime_call @neon_flush()
     %status = const.i32 0
     return %status

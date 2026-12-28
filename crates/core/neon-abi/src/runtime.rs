@@ -35,7 +35,7 @@ pub const FLUSH: RuntimeFunction = procedure("neon_flush", &[]);
 /// ends the process with exit code 1. Does not return.
 pub const FAIL: RuntimeFunction = procedure("neon_fail", &[Ptr, I64]);
 
-/// Prints UTF-8 text (address, length).
+/// Prints text (address, length). It should be UTF-8, but is written as it is.
 pub const PRINT_TEXT: RuntimeFunction = procedure("neon_print_text", &[Ptr, I64]);
 
 /// Prints the platform's line separator.
@@ -43,6 +43,9 @@ pub const PRINT_LINE: RuntimeFunction = procedure("neon_print_line", &[]);
 
 /// Prints a signed integer in decimal.
 pub const PRINT_I64: RuntimeFunction = procedure("neon_print_i64", &[I64]);
+
+/// Prints an unsigned integer in decimal.
+pub const PRINT_U64: RuntimeFunction = procedure("neon_print_u64", &[I64]);
 
 /// Prints `true` or `false`; any value but 0 is true.
 pub const PRINT_BOOL: RuntimeFunction = procedure("neon_print_bool", &[I32]);
@@ -55,6 +58,16 @@ pub const JAVA_PRINT_F32: RuntimeFunction = procedure("neon_java_print_f32", &[F
 
 /// Prints a `double` the way Java's `Double.toString` formats it.
 pub const JAVA_PRINT_F64: RuntimeFunction = procedure("neon_java_print_f64", &[F64]);
+
+/// Prints a `float32` the way Go's `fmt.Println` formats it.
+pub const GO_PRINT_F32: RuntimeFunction = procedure("neon_go_print_f32", &[F32]);
+
+/// Prints a `float64` the way Go's `fmt.Println` formats it.
+pub const GO_PRINT_F64: RuntimeFunction = procedure("neon_go_print_f64", &[F64]);
+
+/// Ends the program like a Go panic that nothing recovers from, with exit code 2, given its
+/// message (address, length). Does not return.
+pub const GO_PANIC: RuntimeFunction = procedure("neon_go_panic", &[Ptr, I64]);
 
 const fn math(symbol: &'static str, parameters: &'static [AbiType]) -> RuntimeFunction {
     RuntimeFunction {
@@ -341,10 +354,14 @@ pub const ALL: &[RuntimeFunction] = &[
     PRINT_TEXT,
     PRINT_LINE,
     PRINT_I64,
+    PRINT_U64,
     PRINT_BOOL,
     PRINT_UTF16,
     JAVA_PRINT_F32,
     JAVA_PRINT_F64,
+    GO_PRINT_F32,
+    GO_PRINT_F64,
+    GO_PANIC,
     MATH_SQRT,
     MATH_FLOOR,
     MATH_CEIL,

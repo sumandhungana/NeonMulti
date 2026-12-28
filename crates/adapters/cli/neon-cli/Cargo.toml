@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 neon-codegen-llvm.workspace = true
 neon-compiler.workspace = true
+neon-frontend-go.workspace = true
 neon-frontend-java.workspace = true
 neon-frontend-nir.workspace = true
 neon-linker.workspace = true

@@ -4,12 +4,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use neon_compiler::ports::{Frontend, Language};
+use neon_frontend_go::Go;
 use neon_frontend_java::Java;
 use neon_frontend_nir::Nir;
 
 /// Returns every frontend. To add a language, add its frontend here.
 pub(crate) fn frontends() -> Vec<Box<dyn Frontend>> {
-    vec![Box::new(Java), Box::new(Nir)]
+    vec![Box::new(Java), Box::new(Go), Box::new(Nir)]
 }
 
 /// Languages on the roadmap. Remove one when its frontend is registered.
@@ -17,10 +18,6 @@ const PLANNED: &[Language] = &[
     Language {
         name: "Rust",
         extensions: &["rs"],
-    },
-    Language {
-        name: "Go",
-        extensions: &["go"],
     },
     Language {
         name: "Python",

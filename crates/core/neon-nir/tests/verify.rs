@@ -405,7 +405,9 @@ fn rejects_conversions_between_unsuitable_types() {
         (Trunc, Type::I8, Type::I16),
         (Trunc, Type::I8, Type::Bool),
         (SiToFp, Type::Ptr, Type::F64),
+        (UiToFp, Type::Bool, Type::F64),
         (FpToSi, Type::F64, Type::Ptr),
+        (FpToUi, Type::I64, Type::I64),
         (FpExt, Type::F64, Type::F32),
         (FpTrunc, Type::F32, Type::F64),
     ] {

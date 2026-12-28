@@ -21,6 +21,7 @@ publish = false
 neon-abi = { path = "crates/core/neon-abi" }
 neon-codegen-llvm = { path = "crates/adapters/backend/neon-codegen-llvm" }
 neon-compiler = { path = "crates/application/neon-compiler" }
+neon-frontend-go = { path = "crates/adapters/languages/neon-frontend-go" }
 neon-frontend-java = { path = "crates/adapters/languages/neon-frontend-java" }
 neon-frontend-nir = { path = "crates/adapters/languages/neon-frontend-nir" }
 neon-gc = { path = "crates/runtime/neon-gc" }

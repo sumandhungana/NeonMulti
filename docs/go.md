@@ -1,0 +1,86 @@
+# Go
+
+`neon run main.go` compiles Go source to a native executable and runs it. The first step of
+the plan works. [ADR 19](adr/0019-go.md) has the decisions behind the others and the
+measurements.
+
+The reference is Go 1.27 with its specification. Programs compile without `go`, which is only
+used to test.
+
+## What works
+
+- `package main` in one file, with `init` functions and `import` of `fmt`.
+- Functions with any number of parameters and at most one result, which can have a name;
+  recursion.
+- All integer and floating-point types, `byte`, `rune` and `bool`, with every operator and
+  conversion between them.
+- Constants, also with `iota` and implicit repetition. They are exact, and get a type where
+  they are used, as in `var x uint8 = 1<<n + 3`.
+- Constant strings, with `+`, comparisons and `len`.
+- `if`, `for`, `switch` with `fallthrough`, `break` and `continue` with labels.
+- `fmt.Println` as a statement, for values of these types.
+- Go's rules on unused variables, imports and labels, on missing `return`, and on duplicate
+  cases.
+- Dividing by zero and shifting by a negative count end the program with Go's message and exit
+  code 2.
+
+Everything else is reported as "not supported yet" with its position. Only the first problem
+is reported, and the messages are not always those of Go.
+
+## Known differences
+
+- After a panic, the lines about goroutines are missing.
+- Go ends a program that calls functions too deeply with a message once they need 1 GB. Here,
+  the stack is smaller, and the program crashes.
+- Constants whose numerator or denominator has more than 4096 bits are not supported. Go
+  rounds them.
+- A shift count that is a constant of a floating-point type, as in `x << float64(2)`, is an
+  error, as the specification says. Go's compiler accepts it.
+
+## Plan
+
+Each step ends with programs that print the same as with `go run`, and with a list of invalid
+programs that both reject. Everything else is reported as "not supported yet".
+
+| Step | Adds | Needs first |
+|---|---|---|
+| GO1 (done) | `package main`, functions, all number types, `bool`, constants with `iota`, `if`, `for`, `switch`, constant text, `fmt.Println` for these, errors for unused variables and imports | - |
+| GO2 | Strings, arrays, slices, `append`, `copy`, `range`, several results, package variables | - |
+| GO3 | Structures, pointers, methods, embedding, functions as values | GO2 |
+| GO4 | Interfaces, `any`, type switches, `error`, `defer`, `panic`, `recover`, `fmt.Printf` | GO3 |
+| GO5 | Maps, generic functions and types | GO4 |
+| GO6 | Goroutines, channels, `select`, `sync`, recognizing deadlocks | GO4; fibers, after an ADR of their own |
+| GO7 | The library: `strings`, `strconv`, `sort`, `slices`, `maps`, `errors`, `math`, `os`, `bufio`, `time` | GO5 |
+| GO8 | Programs of several files and packages | The `Frontend` port hands over more than one file. Java needs that as well |
+
+Not planned: `unsafe`, `reflect`, cgo, assembly and packages from the internet.
+
+## Where Go differs from NIR and Java
+
+| Go | What the frontend does |
+|---|---|
+| Shifting by the width or more gives 0, or -1 for negative numbers. A negative count panics | NIR takes the count modulo the width, so compare first |
+| Division by zero, wrong indices and `nil` panic, which `recover` can handle | Explicit checks, as for Java |
+| Constants are exact, and errors if they do not fit | The frontend calculates with large integers and fractions. Constants beyond its limits are reported |
+| Each iteration of `for` has its own variables | Matters for functions that use them, so those get a new object each time |
+| Package variables are initialized in the order in which they depend on each other | Sort them; circles are errors |
+| Maps have a random order, but `fmt` prints them sorted | Start at a random element, so that programs do not rely on an order |
+| Strings are bytes, and `range` decodes UTF-8 | Text is not shared with Java's UTF-16 strings |
+| Converting a number that is too large to an integer gives any result | The result of NIR is allowed |
+| An uncaught panic prints to the error output and ends with exit code 2 | So does "all goroutines are asleep - deadlock!" |
+
+The lines that name goroutines and memory addresses after a panic will not be the same as
+with `go`. Tests compare the message and the exit code.
+
+## What the shared parts lack
+
+Found while planning; each is fixed in the step that needs it:
+
+- Functions for text, numbers and time in `neon-abi` are named after Java. Those that Go can
+  use as they are get neutral names. Go formats floating-point numbers differently, which `go.rs` in
+  `neon-runtime` does.
+- The runtime recognizes that all threads wait for each other only with `NEON_TURNS`.
+- Several files in one program, see GO8.
+
+What Java's frontend has in `lexer.rs`, `fold.rs` and the like stays there. Code is only
+shared once both languages turn out to need the same.

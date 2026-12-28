@@ -42,6 +42,7 @@ The first objective is to implement:
 7. A working `neon build hello.nir` command. (done)
 8. Java, in the steps planned in `docs/java.md`. (J1 to J7c done; threads follow
    `docs/adr/0018-threads.md`, T1 to T3 done)
+9. Go, in the steps planned in `docs/go.md`. (GO1 done)
 
 Update this list when an item is finished.
 
@@ -54,6 +55,7 @@ Update this list when an item is finished.
 | How to add a language | `docs/adding-a-language.md` |
 | NIR rules, text form and approved decisions | `docs/nir.md` |
 | What Java support covers, and its plan | `docs/java.md` |
+| What Go support covers, and its plan | `docs/go.md` |
 | Goals and philosophy | `.claude/context/vision.md` |
 | Pipeline, module and crate plan | `.claude/context/architecture.md` |
 | What NIR must support | `.claude/context/nir.md` |

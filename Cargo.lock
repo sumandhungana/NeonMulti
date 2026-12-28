@@ -12,6 +12,7 @@ version = "0.1.0"
 dependencies = [
  "neon-codegen-llvm",
  "neon-compiler",
+ "neon-frontend-go",
  "neon-frontend-java",
  "neon-frontend-nir",
  "neon-linker",
@@ -32,6 +33,16 @@ dependencies = [
 name = "neon-compiler"
 version = "0.1.0"
 dependencies = [
+ "neon-nir",
+]
+
+[[package]]
+name = "neon-frontend-go"
+version = "0.1.0"
+dependencies = [
+ "neon-abi",
+ "neon-compiler",
+ "neon-hir",
  "neon-nir",
 ]
 

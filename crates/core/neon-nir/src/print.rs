@@ -502,7 +502,9 @@ pub(crate) const fn convert_mnemonic(op: ConvertOp) -> &'static str {
         ConvertOp::ZExt => "zext",
         ConvertOp::Trunc => "trunc",
         ConvertOp::SiToFp => "si_to_fp",
+        ConvertOp::UiToFp => "ui_to_fp",
         ConvertOp::FpToSi => "fp_to_si",
+        ConvertOp::FpToUi => "fp_to_ui",
         ConvertOp::FpExt => "fp_ext",
         ConvertOp::FpTrunc => "fp_trunc",
     }

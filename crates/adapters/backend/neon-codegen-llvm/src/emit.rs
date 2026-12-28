@@ -38,6 +38,14 @@ declare i16 @llvm.fptosi.sat.i16.f32(float)
 declare i16 @llvm.fptosi.sat.i16.f64(double)
 declare i8 @llvm.fptosi.sat.i8.f32(float)
 declare i8 @llvm.fptosi.sat.i8.f64(double)
+declare i32 @llvm.fptoui.sat.i32.f32(float)
+declare i32 @llvm.fptoui.sat.i32.f64(double)
+declare i64 @llvm.fptoui.sat.i64.f32(float)
+declare i64 @llvm.fptoui.sat.i64.f64(double)
+declare i16 @llvm.fptoui.sat.i16.f32(float)
+declare i16 @llvm.fptoui.sat.i16.f64(double)
+declare i8 @llvm.fptoui.sat.i8.f32(float)
+declare i8 @llvm.fptoui.sat.i8.f64(double)
 ";
 
 pub(crate) fn module(module: &Module) -> Result<String, CodegenError> {
@@ -1142,10 +1150,15 @@ impl<'a> FunctionEmitter<'a> {
             ConvertOp::ZExt => "zext",
             ConvertOp::Trunc => "trunc",
             ConvertOp::SiToFp => "sitofp",
+            ConvertOp::UiToFp => "uitofp",
             ConvertOp::FpExt => "fpext",
             ConvertOp::FpTrunc => "fptrunc",
-            // The plain instruction is undefined for values out of range.
-            ConvertOp::FpToSi => {
+            // The plain instructions are undefined for values out of range.
+            ConvertOp::FpToSi | ConvertOp::FpToUi => {
+                let mnemonic = match op {
+                    ConvertOp::FpToUi => "fptoui",
+                    _ => "fptosi",
+                };
                 let from = match self.nir_type(operand) {
                     Type::F32 => "f32",
                     _ => "f64",
@@ -1153,7 +1166,7 @@ impl<'a> FunctionEmitter<'a> {
                 let operand = self.typed(operand);
                 line!(
                     self.code,
-                    "  {name} = call {ty} @llvm.fptosi.sat.{ty}.{from}({operand})"
+                    "  {name} = call {ty} @llvm.{mnemonic}.sat.{ty}.{from}({operand})"
                 );
                 return;
             }

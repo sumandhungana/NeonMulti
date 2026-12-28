@@ -7,7 +7,7 @@
 //! cargo test -p neon-cli --test execution -- --ignored
 //! ```
 //!
-//! The `.out` file next to each Java program is what `java` printed for it.
+//! The `.out` file next to each program is what `java` or `go run` printed for it.
 
 use std::fs;
 use std::io::Write;
@@ -501,6 +501,31 @@ entry:
     assert!(!run_source("trap.nir", source).status.success());
 }
 
+/// `go` also lists what the goroutines were doing, with addresses that differ between runs.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn panics_end_go_programs() {
+    for (name, code, message) in [
+        ("PanicDivide", "1 / zero", "integer divide by zero"),
+        (
+            "PanicRest",
+            "uint8(1) % uint8(zero)",
+            "integer divide by zero",
+        ),
+        ("PanicShift", "1 << (zero - 1)", "negative shift amount"),
+    ] {
+        let source = format!(
+            "package main\nimport \"fmt\"\nfunc main() {{\n\tzero := 0\n\
+             \tfmt.Println(\"before\")\n\tfmt.Println(\"never\", {code})\n}}\n"
+        );
+        let output = run_source(&format!("{name}.go"), &source);
+        assert_eq!(output.status.code(), Some(2), "{code}");
+        assert_eq!(text(&output.stdout), "before\n", "{code}");
+        let expected = format!("panic: runtime error: {message}\n");
+        assert_eq!(text(&output.stderr), expected, "{code}");
+    }
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn exit_codes_are_passed_on() {
@@ -543,4 +568,14 @@ fn deeply_nested_programs_compile() {
         let output = neon(&["emit", "nir", path.to_str().expect("path is Unicode")]);
         assert!(output.status.success(), "{name}: {}", text(&output.stderr));
     }
+    let shifts = "1<<n + ".repeat(190);
+    let source = format!(
+        "package main\nfunc main() {{\n\tn := 1\n\t{}n = {shifts}1{}\n}}\n",
+        "{".repeat(190),
+        "}".repeat(190)
+    );
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("DeepShift.go");
+    fs::write(&path, source).expect("source can be written");
+    let output = neon(&["emit", "nir", path.to_str().expect("path is Unicode")]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
 }

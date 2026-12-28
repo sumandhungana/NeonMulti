@@ -10,8 +10,9 @@ outside. [ADR 2](adr/0002-hexagonal-architecture.md) gives the reasons.
  neon-cli ------------------------------> Compiler
                                              |
  neon-frontend-java --- Frontend port -----> |
+ neon-frontend-go   ---|                     |
  neon-frontend-nir  ---/                     | -- CodeGenerator port --> neon-codegen-llvm
- (python, go, ...)  --/                      | -- Linker port ---------> neon-linker
+ (python, ...)      --/                      | -- Linker port ---------> neon-linker
                                              | -- Observer port -------> neon-cli (--trace)
                                              v
                                    core: NIR, HIR, ABI
@@ -30,6 +31,7 @@ crates/
   adapters/
     languages/             One crate for each source language
       neon-frontend-java
+      neon-frontend-go
       neon-frontend-nir
     backend/
       neon-codegen-llvm    NIR to LLVM IR
@@ -56,7 +58,8 @@ crates/
 | NIR to LLVM IR; which references the garbage collector must know | `neon-codegen-llvm`: `emit.rs`, `roots.rs` | `llvm` |
 | Machine code, linked with the runtime | `neon-linker` | `clang` |
 
-Only the first three rows are specific to a language.
+Only the first three rows are specific to a language. `neon-frontend-go` has the same
+stages, with exact numbers for constants in `number.rs`.
 
 ## Rules
 

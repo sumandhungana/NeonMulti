@@ -125,10 +125,16 @@ pub enum ConvertOp {
     /// Converts a signed integer to the nearest floating-point number, ties to
     /// even.
     SiToFp,
+    /// Converts an unsigned integer to the nearest floating-point number, ties to
+    /// even.
+    UiToFp,
     /// Converts a floating-point number to a signed integer, rounding toward
     /// zero. Values out of range become the nearest representable integer, and
     /// NaN becomes zero.
     FpToSi,
+    /// Converts a floating-point number to an unsigned integer like
+    /// [`FpToSi`](Self::FpToSi). Negative numbers become zero.
+    FpToUi,
     /// Widens `f32` to `f64`.
     FpExt,
     /// Narrows `f64` to the nearest `f32`, ties to even.
@@ -145,8 +151,8 @@ impl ConvertOp {
             Self::SExt => integers && widens,
             Self::ZExt => (integers && widens) || (from == Type::Bool && to.is_integer()),
             Self::Trunc => integers && from.integer_bits() > to.integer_bits(),
-            Self::SiToFp => from.is_integer() && to.is_float(),
-            Self::FpToSi => from.is_float() && to.is_integer(),
+            Self::SiToFp | Self::UiToFp => from.is_integer() && to.is_float(),
+            Self::FpToSi | Self::FpToUi => from.is_float() && to.is_integer(),
             Self::FpExt => from == Type::F32 && to == Type::F64,
             Self::FpTrunc => from == Type::F64 && to == Type::F32,
         }
