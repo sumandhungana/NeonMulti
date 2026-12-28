@@ -47,6 +47,21 @@ pub const PRINT_I64: RuntimeFunction = procedure("neon_print_i64", &[I64]);
 /// Prints an unsigned integer in decimal.
 pub const PRINT_U64: RuntimeFunction = procedure("neon_print_u64", &[I64]);
 
+/// Prints bytes of an array (array, offset, length), which must be within it. The array can be
+/// null if there are none.
+pub const PRINT_BYTES: RuntimeFunction = procedure("neon_print_bytes", &[Ref, I64, I64]);
+
+/// Copies elements between arrays of the same type, which can be the same array (target,
+/// offset, source, offset, number of elements, size of an element in bytes). All of them must
+/// be within the arrays, which can be null if there are none.
+pub const COPY_ELEMENTS: RuntimeFunction =
+    procedure("neon_copy_elements", &[Ref, I64, Ref, I64, I64, I64]);
+
+/// Compares bytes of two arrays (array, offset, length of each), which must be within them.
+/// Returns -1, 0 or 1 if the first ones are less, equal or greater.
+pub const COMPARE_BYTES: RuntimeFunction =
+    java("neon_compare_bytes", &[Ref, I64, I64, Ref, I64, I64], I32);
+
 /// Prints `true` or `false`; any value but 0 is true.
 pub const PRINT_BOOL: RuntimeFunction = procedure("neon_print_bool", &[I32]);
 
@@ -68,6 +83,41 @@ pub const GO_PRINT_F64: RuntimeFunction = procedure("neon_go_print_f64", &[F64])
 /// Ends the program like a Go panic that nothing recovers from, with exit code 2, given its
 /// message (address, length). Does not return.
 pub const GO_PANIC: RuntimeFunction = procedure("neon_go_panic", &[Ptr, I64]);
+
+/// Ends the program like [`GO_PANIC`] because of a wrong index (what is wrong, as in the
+/// constants below; the index; the number that it exceeds; 1 if the index is unsigned or else
+/// 0). Does not return.
+pub const GO_BOUNDS: RuntimeFunction = procedure("neon_go_bounds", &[I32, I64, I64, I32]);
+
+/// For [`GO_BOUNDS`]: `[x]`, compared to the length.
+pub const GO_INDEX: i32 = 0;
+/// For [`GO_BOUNDS`]: `[:x]`, compared to the length.
+pub const GO_HIGH_LENGTH: i32 = 1;
+/// For [`GO_BOUNDS`]: `[:x]`, compared to the capacity.
+pub const GO_HIGH_CAPACITY: i32 = 2;
+/// For [`GO_BOUNDS`]: `[x:y]`.
+pub const GO_LOW: i32 = 3;
+/// For [`GO_BOUNDS`]: `[::x]`, compared to the length.
+pub const GO_LIMIT_LENGTH: i32 = 4;
+/// For [`GO_BOUNDS`]: `[::x]`, compared to the capacity.
+pub const GO_LIMIT_CAPACITY: i32 = 5;
+/// For [`GO_BOUNDS`]: `[:x:y]`.
+pub const GO_HIGH: i32 = 6;
+/// For [`GO_BOUNDS`]: `[x:y:]`.
+pub const GO_LOW_OF_THREE: i32 = 7;
+
+/// Returns the capacity that Go gives a slice when it has to grow (old capacity, new length,
+/// size of an element in Go in bytes, 1 if elements contain pointers in Go or else 0).
+pub const GO_GROW: RuntimeFunction = java("neon_go_grow", &[I64, I64, I64, I32], I64);
+
+/// Ends the program like [`GO_PANIC`] unless Go can create a slice (length, capacity, size of
+/// an element in Go in bytes).
+pub const GO_CHECK_MAKE: RuntimeFunction = procedure("neon_go_check_make", &[I64, I64, I64]);
+
+/// Decodes the UTF-8 character of an array of bytes at an offset (array, offset, offset where
+/// the bytes end, which must be greater). Returns the character, and its length in the upper
+/// half. Invalid bytes are the character U+FFFD of length 1.
+pub const GO_DECODE: RuntimeFunction = java("neon_go_decode", &[Ref, I64, I64], I64);
 
 const fn math(symbol: &'static str, parameters: &'static [AbiType]) -> RuntimeFunction {
     RuntimeFunction {
@@ -355,6 +405,9 @@ pub const ALL: &[RuntimeFunction] = &[
     PRINT_LINE,
     PRINT_I64,
     PRINT_U64,
+    PRINT_BYTES,
+    COPY_ELEMENTS,
+    COMPARE_BYTES,
     PRINT_BOOL,
     PRINT_UTF16,
     JAVA_PRINT_F32,
@@ -362,6 +415,10 @@ pub const ALL: &[RuntimeFunction] = &[
     GO_PRINT_F32,
     GO_PRINT_F64,
     GO_PANIC,
+    GO_BOUNDS,
+    GO_GROW,
+    GO_CHECK_MAKE,
+    GO_DECODE,
     MATH_SQRT,
     MATH_FLOOR,
     MATH_CEIL,

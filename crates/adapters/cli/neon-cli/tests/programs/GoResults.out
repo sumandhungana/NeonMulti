@@ -1,0 +1,16 @@
+add 3 4
+trace 1 blank
+trace 2 early
+7 3 4 [zero one two] [[0 0] [3 4] [0 0]] textone true [ ] 6 late early early
+3 2 true
+0 false ok failed
+-3 -1 true
+key value true
+nothing true false
+a b=c
+[1 2 3 4] 3 4
+[9 4] [8 2]
+12586269025 20365011074
+-1 7
+[[100 4] [3 5] [7 0]] [[3 4] [3 4] [7 0]] [[3 5] [7 0]] [ tw] [zero one two three] 13
+4 3

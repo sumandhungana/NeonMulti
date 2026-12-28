@@ -281,7 +281,7 @@ fn run_all_with(setting: &str) {
         .map(|entry| entry.expect("entry is readable").path())
         .filter(|path| {
             path.extension()
-                .is_some_and(|extension| extension == "java")
+                .is_some_and(|extension| extension == "java" || extension == "go")
         })
         .collect();
     let check = |program: &PathBuf| {
@@ -513,9 +513,66 @@ fn panics_end_go_programs() {
             "integer divide by zero",
         ),
         ("PanicShift", "1 << (zero - 1)", "negative shift amount"),
+        (
+            "PanicIndex",
+            "list[zero+5]",
+            "index out of range [5] with length 3",
+        ),
+        ("PanicNegative", "list[zero-1]", "index out of range [-1]"),
+        (
+            "PanicText",
+            "\"abc\"[zero+3]",
+            "index out of range [3] with length 3",
+        ),
+        (
+            "PanicArray",
+            "array[uint64(zero)-1]",
+            "index out of range [18446744073709551615] with length 3",
+        ),
+        (
+            "PanicHigh",
+            "list[:zero+5]",
+            "slice bounds out of range [:5] with capacity 4",
+        ),
+        (
+            "PanicArrayHigh",
+            "array[:zero+4]",
+            "slice bounds out of range [:4] with length 3",
+        ),
+        (
+            "PanicLow",
+            "list[zero+4:]",
+            "slice bounds out of range [4:3]",
+        ),
+        (
+            "PanicLimit",
+            "list[:2:zero+5]",
+            "slice bounds out of range [::5] with capacity 4",
+        ),
+        (
+            "PanicMiddle",
+            "list[:zero+3:2]",
+            "slice bounds out of range [:3:2]",
+        ),
+        (
+            "PanicFirst",
+            "list[zero+3:2:3]",
+            "slice bounds out of range [3:2:]",
+        ),
+        (
+            "PanicMake",
+            "make([]int, zero-1)",
+            "makeslice: len out of range",
+        ),
+        (
+            "PanicCapacity",
+            "make([]int, 2, zero)",
+            "makeslice: cap out of range",
+        ),
     ] {
         let source = format!(
             "package main\nimport \"fmt\"\nfunc main() {{\n\tzero := 0\n\
+             \tarray := [3]int{{}}\n\tlist := make([]int, 3, 4)\n\t_, _ = list, array\n\
              \tfmt.Println(\"before\")\n\tfmt.Println(\"never\", {code})\n}}\n"
         );
         let output = run_source(&format!("{name}.go"), &source);

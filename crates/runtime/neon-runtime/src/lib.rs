@@ -19,6 +19,7 @@ pub mod thread;
 
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use array::Reference;
 use neon_gc::HeapType;
 use neon_platform::{LINE_SEPARATOR, exit, flush_stdout, write_stderr, write_stdout};
 
@@ -196,6 +197,17 @@ pub extern "C" fn neon_print_u64(value: i64) {
     print(&value.cast_unsigned().to_string());
 }
 
+/// Implements `neon_abi::runtime::PRINT_BYTES`.
+///
+/// # Safety
+///
+/// `array` must be an array of bytes that has these, or null if `length` is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_print_bytes(array: Reference, start: i64, length: i64) {
+    // SAFETY: guaranteed by the caller. Nothing changes the array in the meantime.
+    print_bytes(unsafe { array::part(array, start, length) });
+}
+
 /// Implements `neon_abi::runtime::PRINT_BOOL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_print_bool(value: i32) {
@@ -211,7 +223,6 @@ pub extern "C" fn neon_print_utf16(unit: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::array::Reference;
     use neon_abi::AbiType::{F32, F64, I32, I64, Ptr, Ref};
     use neon_abi::runtime;
 
@@ -230,6 +241,15 @@ mod tests {
         let _: extern "C" fn(f32) = go::neon_go_print_f32;
         let _: extern "C" fn(f64) = go::neon_go_print_f64;
         let _: unsafe extern "C" fn(*const u8, i64) = go::neon_go_panic;
+        let _: extern "C" fn(i32, i64, i64, i32) = go::neon_go_bounds;
+        let _: extern "C" fn(i64, i64, i64, i32) -> i64 = go::neon_go_grow;
+        let _: extern "C" fn(i64, i64, i64) = go::neon_go_check_make;
+        let _: unsafe extern "C" fn(Reference, i64, i64) -> i64 = go::neon_go_decode;
+        let _: unsafe extern "C" fn(Reference, i64, i64) = neon_print_bytes;
+        let _: unsafe extern "C" fn(Reference, i64, Reference, i64, i64, i64) =
+            array::neon_copy_elements;
+        let _: unsafe extern "C" fn(Reference, i64, i64, Reference, i64, i64) -> i32 =
+            array::neon_compare_bytes;
         let _: [extern "C" fn(f64) -> f64; 14] = [
             math::neon_math_sqrt,
             math::neon_math_floor,
@@ -323,6 +343,13 @@ mod tests {
                 ("neon_print_line", &[], None),
                 ("neon_print_i64", &[I64], None),
                 ("neon_print_u64", &[I64], None),
+                ("neon_print_bytes", &[Ref, I64, I64], None),
+                ("neon_copy_elements", &[Ref, I64, Ref, I64, I64, I64], None),
+                (
+                    "neon_compare_bytes",
+                    &[Ref, I64, I64, Ref, I64, I64],
+                    Some(I32)
+                ),
                 ("neon_print_bool", &[I32], None),
                 ("neon_print_utf16", &[I32], None),
                 ("neon_java_print_f32", &[F32], None),
@@ -330,6 +357,10 @@ mod tests {
                 ("neon_go_print_f32", &[F32], None),
                 ("neon_go_print_f64", &[F64], None),
                 ("neon_go_panic", &[Ptr, I64], None),
+                ("neon_go_bounds", &[I32, I64, I64, I32], None),
+                ("neon_go_grow", &[I64, I64, I64, I32], Some(I64)),
+                ("neon_go_check_make", &[I64, I64, I64], None),
+                ("neon_go_decode", &[Ref, I64, I64], Some(I64)),
                 ("neon_math_sqrt", &[F64], Some(F64)),
                 ("neon_math_floor", &[F64], Some(F64)),
                 ("neon_math_ceil", &[F64], Some(F64)),

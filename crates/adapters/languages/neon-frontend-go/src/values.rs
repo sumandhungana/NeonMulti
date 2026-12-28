@@ -3,14 +3,15 @@
 //! Constants are computed exactly. A shift like `1 << n` has no type until something around
 //! it decides on one, so it stays a tree of its own until then.
 
-use neon_abi::runtime;
+use neon_abi::runtime::{self, RuntimeFunction};
 use neon_hir as hir;
 use neon_hir::{ExpressionKind, FunctionIndex};
 use neon_nir::{BinaryOp as Nir, Constant, FloatPredicate, IntPredicate, Type};
 
 use crate::ast::{self, BinaryOp, Literal, UnaryOp};
-use crate::check::{Checker, Entity, Result, location};
+use crate::check::{Checker, Entity, Reference, Result, location};
 use crate::error::Position;
+use crate::lists::{compare, null, with_statements};
 use crate::number::{BitOp, Number};
 use crate::statements::{runtime_call, text_arguments};
 use crate::types::{GoType, Unrepresentable, Value};
@@ -30,13 +31,17 @@ pub(crate) struct Operand {
     pub(crate) position: Position,
     pub(crate) ty: GoType,
     pub(crate) kind: OperandKind,
+    /// Whether it is a variable or an element of one, so that slices can refer to it.
+    pub(crate) is_addressable: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum OperandKind {
     Constant(Value),
-    /// A value of a type that is not untyped.
+    /// A value of a scalar type.
     Value(hir::Expression),
+    /// The parts of a value of another type. `nil` without a type has none.
+    Parts(Vec<hir::Expression>),
     /// A value of an untyped type.
     Untyped(Untyped),
 }
@@ -52,14 +57,25 @@ pub(crate) enum Untyped {
 }
 
 impl Operand {
-    fn constant(position: Position, ty: GoType, value: Value) -> Self {
-        let kind = OperandKind::Constant(value);
-        Self { position, ty, kind }
+    fn new(position: Position, ty: GoType, kind: OperandKind) -> Self {
+        Self {
+            position,
+            ty,
+            kind,
+            is_addressable: false,
+        }
     }
 
-    fn value(position: Position, ty: GoType, value: hir::Expression) -> Self {
-        let kind = OperandKind::Value(value);
-        Self { position, ty, kind }
+    pub(crate) fn constant(position: Position, ty: GoType, value: Value) -> Self {
+        Self::new(position, ty, OperandKind::Constant(value))
+    }
+
+    pub(crate) fn is_constant(&self) -> bool {
+        matches!(self.kind, OperandKind::Constant(_))
+    }
+
+    pub(crate) fn value(position: Position, ty: GoType, value: hir::Expression) -> Self {
+        Self::new(position, ty, OperandKind::Value(value))
     }
 
     pub(crate) fn into_constant(self) -> Option<(GoType, Value)> {
@@ -88,14 +104,16 @@ impl Operand {
     }
 }
 
-/// Returns the code for an operand whose type is not untyped, and is not a string.
+/// Returns the code for an operand of a scalar type that is not untyped.
 pub(crate) fn value_of(operand: Operand) -> hir::Expression {
     let constant = match operand.kind {
         OperandKind::Value(value) => return value,
         OperandKind::Constant(Value::Bool(value)) => Constant::Bool(value),
         OperandKind::Constant(Value::Number(number)) => operand.ty.constant(&number),
         // The callers have excluded these.
-        OperandKind::Constant(Value::Text(_)) | OperandKind::Untyped(_) => Constant::Bool(false),
+        OperandKind::Constant(Value::Text(_)) | OperandKind::Untyped(_) | OperandKind::Parts(_) => {
+            Constant::Bool(false)
+        }
     };
     expression(
         operand.position,
@@ -130,8 +148,13 @@ pub(crate) fn convert(
     context: &str,
 ) -> Result<Operand> {
     let position = operand.position;
+    if let (GoType::Nil, GoType::Slice(_)) = (operand.ty, ty) {
+        let parts = checker.zero(ty);
+        return Ok(Operand::new(position, ty, OperandKind::Parts(parts)));
+    }
     if !operand.ty.is_untyped() || !ty.is_numeric() {
-        let from = operand.ty;
+        let from = checker.types.name(operand.ty);
+        let ty = checker.types.name(ty);
         return position.semantic(format!(
             "cannot use a value of type {from} as {ty} in {context}"
         ));
@@ -198,9 +221,15 @@ impl Checker<'_> {
                 let rhs = self.expression(rhs)?;
                 self.binary(position, *op, lhs, rhs)
             }
-            ast::ExpressionKind::Call(callee, arguments) => {
-                self.call_value(position, callee, arguments)
+            ast::ExpressionKind::Call(callee, arguments, is_spread) => {
+                self.call_value(position, callee, arguments, *is_spread)
             }
+            ast::ExpressionKind::Index(list, index) => self.index_expression(position, list, index),
+            ast::ExpressionKind::Slice(list, bounds) => {
+                self.slice_expression(position, list, bounds)
+            }
+            ast::ExpressionKind::Composite(ty, elements) => self.composite(position, ty, elements),
+            ast::ExpressionKind::Type(_) => position.semantic("a type is not an expression"),
             ast::ExpressionKind::Select(..) => match self.format_function(source)? {
                 Some(_) => position.unsupported("functions as values"),
                 None => position.unsupported("fields and methods"),
@@ -223,18 +252,48 @@ impl Checker<'_> {
                 None => position.semantic("cannot use iota outside constant declaration"),
             },
             Some(Entity::Variable(local, ty)) => {
-                self.unused.remove(&local);
-                let value = expression(position, ty.nir(), ExpressionKind::Local(local));
-                Ok(Operand::value(position, ty, value))
+                self.frame.unused.remove(&local);
+                let parts = self.local_parts(local, ty);
+                Ok(self.variable(position, ty, parts))
             }
+            Some(Entity::PackageVariable(index)) => {
+                let (ty, global) = self.used_package_variable(index, position)?;
+                let parts = self.global_parts(global, ty);
+                Ok(self.variable(position, ty, parts))
+            }
+            Some(Entity::Nil) => Ok(Operand::new(
+                position,
+                GoType::Nil,
+                OperandKind::Parts(Vec::new()),
+            )),
             Some(Entity::Type(_)) => position.semantic(format!("{name} is not an expression")),
             Some(Entity::Function(_)) => position.unsupported("functions as values"),
             Some(Entity::Format(_)) => {
                 position.semantic(format!("use of package {name} without selector"))
             }
-            Some(Entity::Length) => position.semantic("len (built-in) must be called"),
+            Some(Entity::Builtin(_)) => {
+                position.semantic(format!("{name} (built-in) must be called"))
+            }
             None => self.unknown(name, position),
         }
+    }
+
+    fn variable(&self, position: Position, ty: GoType, parts: Vec<hir::Expression>) -> Operand {
+        Operand {
+            position,
+            is_addressable: true,
+            ..self.operand(ty, parts)
+        }
+    }
+
+    /// Returns a variable of the package, and remembers that something refers to it.
+    pub(crate) fn used_package_variable(
+        &mut self,
+        index: usize,
+        position: Position,
+    ) -> Result<(GoType, hir::GlobalIndex)> {
+        self.references.insert(Reference::Variable(index));
+        self.package_variable(index, position)
     }
 
     // Calls
@@ -266,7 +325,12 @@ impl Checker<'_> {
         match &callee.kind {
             ast::ExpressionKind::Group(inner) => self.called_function(inner),
             ast::ExpressionKind::Name(name) => match self.lookup(name) {
-                Some(Entity::Function(index)) => Ok(Some(index)),
+                Some(Entity::Function(index)) => {
+                    if !callee.position.is_library {
+                        self.references.insert(Reference::Function(index));
+                    }
+                    Ok(Some(index))
+                }
                 Some(_) => Ok(None),
                 None => self.unknown(name, callee.position),
             },
@@ -274,32 +338,144 @@ impl Checker<'_> {
         }
     }
 
+    /// Checks several values. A call that returns several can stand for all of them.
+    pub(crate) fn operands(&mut self, sources: &[ast::Expression]) -> Result<Vec<Operand>> {
+        if let [source] = sources {
+            let mut call = source;
+            while let ast::ExpressionKind::Group(inner) = &call.kind {
+                call = inner;
+            }
+            if let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind
+                && let Some(index) = self.called_function(callee)?
+                && self.functions[index].results.len() > 1
+            {
+                let position = source.position;
+                let code = self.nested(position, |checker| {
+                    checker.call(position, index, arguments, *is_spread)
+                })?;
+                return Ok(self.results(position, index, code));
+            }
+        }
+        sources
+            .iter()
+            .map(|source| self.expression(source))
+            .collect()
+    }
+
+    /// Checks a call of a function of the program.
     pub(crate) fn call(
         &mut self,
         position: Position,
         index: usize,
         arguments: &[ast::Expression],
+        is_spread: bool,
     ) -> Result<hir::Expression> {
-        let count = self.functions[index].parameters.len();
-        if arguments.len() != count {
-            let what = if arguments.len() < count {
+        let mut arguments = self.operands(arguments)?;
+        let signature = self.functions[index].clone();
+        let mut types = signature.parameters;
+        let count = types.len();
+        if is_spread && !signature.is_variadic {
+            return position.semantic("have (...) but the function is not variadic");
+        }
+        let mut rest = None;
+        if signature.is_variadic
+            && !is_spread
+            && arguments.len() + 1 >= count
+            && let Some(ty) = types.pop()
+        {
+            rest = Some((ty, arguments.split_off(count - 1)));
+        }
+        if arguments.len() != types.len() {
+            let what = if arguments.len() < types.len() {
                 "not enough"
             } else {
                 "too many"
             };
             return position.semantic(format!("{what} arguments in call"));
         }
-        let mut values = Vec::new();
-        for (number, argument) in arguments.iter().enumerate() {
-            let value = self.expression(argument)?;
-            let ty = self.functions[index].parameters[number];
-            values.push(value_of(self.assignable(value, ty, "argument")?));
+        let mut parts = Vec::new();
+        for (argument, ty) in arguments.into_iter().zip(types) {
+            let argument = self.assignable(argument, ty, "argument")?;
+            parts.extend(self.by_value(argument));
         }
-        Ok(hir::Expression {
-            ty: self.functions[index].result.map(GoType::nir),
-            kind: ExpressionKind::Call(FunctionIndex(index), values),
+        if let Some((ty, values)) = rest {
+            // Without any, the slice is nil.
+            if values.is_empty() {
+                parts.extend(self.zero(ty));
+            } else {
+                let element = self.types.element(ty).unwrap_or(ty);
+                let length = values.len() as i64;
+                let values = values.into_iter().zip(0..).map(|(value, index)| {
+                    let value = self.assignable(value, element, "argument")?;
+                    Ok((index, value))
+                });
+                let values = values.collect::<Result<_>>()?;
+                parts.extend(self.new_list(ty, element, length, values));
+            }
+        }
+        Ok(self.invoke(position, index, parts))
+    }
+
+    /// Creates a call with the parts of all arguments. Its value is the first part of the first
+    /// result.
+    pub(crate) fn invoke(
+        &mut self,
+        position: Position,
+        index: usize,
+        arguments: Vec<hir::Expression>,
+    ) -> hir::Expression {
+        let result = self.functions[index].results.first().copied();
+        hir::Expression {
+            ty: result.map(|result| self.types.parts(result)[0]),
+            kind: ExpressionKind::Call(FunctionIndex(index), arguments),
             location: Some(location(position)),
-        })
+        }
+    }
+
+    /// Returns the results of a call. The called function has left all parts but the first in
+    /// global variables.
+    pub(crate) fn results(
+        &mut self,
+        position: Position,
+        index: usize,
+        call: hir::Expression,
+    ) -> Vec<Operand> {
+        let types = self.functions[index].results.clone();
+        let mut statements = Vec::new();
+        let mut call = Some(call);
+        let mut count = 0;
+        let mut results = Vec::new();
+        for ty in types {
+            let mut parts = Vec::new();
+            for ty in self.types.parts(ty) {
+                let part = call.take().unwrap_or_else(|| {
+                    let global = self.result_global(count, ty);
+                    expression(position, ty, ExpressionKind::Global(global))
+                });
+                parts.push(self.keep(part, &mut statements));
+                count += 1;
+            }
+            results.push(Operand {
+                position,
+                ..self.operand(ty, parts)
+            });
+        }
+        // The first part evaluates all others.
+        if let Some(first) = results.first_mut() {
+            let bundled = |value: &mut hir::Expression, statements| {
+                *value = with_statements(statements, value.clone());
+            };
+            match &mut first.kind {
+                OperandKind::Value(value) => bundled(value, statements),
+                OperandKind::Parts(parts) => {
+                    if let Some(first) = parts.first_mut() {
+                        bundled(first, statements);
+                    }
+                }
+                _ => {}
+            }
+        }
+        results
     }
 
     fn call_value(
@@ -307,57 +483,71 @@ impl Checker<'_> {
         position: Position,
         callee: &ast::Expression,
         arguments: &[ast::Expression],
+        is_spread: bool,
     ) -> Result<Operand> {
         if self.format_function(callee)?.is_some() {
             return position.unsupported("using the results of functions of `fmt`");
         }
         if let Some(index) = self.called_function(callee)? {
-            let call = self.call(position, index, arguments)?;
-            return match self.functions[index].result {
-                Some(ty) => Ok(Operand::value(position, ty, call)),
-                None => position.semantic("a call without a value is used as value"),
+            let call = self.call(position, index, arguments, is_spread)?;
+            let mut results = self.results(position, index, call);
+            return match (results.pop(), results.is_empty()) {
+                (Some(result), true) => Ok(result),
+                (Some(_), false) => {
+                    position.semantic("a call with several results is used as a single value")
+                }
+                (None, _) => position.semantic("a call without a value is used as value"),
             };
         }
         let mut function = callee;
         while let ast::ExpressionKind::Group(inner) = &function.kind {
             function = inner;
         }
-        let entity = match &function.kind {
-            ast::ExpressionKind::Name(name) => self.lookup(name),
-            _ => None,
+        let ty = match &function.kind {
+            ast::ExpressionKind::Type(ty) => self.ty(ty)?,
+            ast::ExpressionKind::Name(name) => match self.lookup(name) {
+                Some(Entity::Type(ty)) => ty,
+                Some(Entity::Builtin(builtin)) => {
+                    return self.builtin(position, builtin, arguments, is_spread);
+                }
+                _ => return self.not_callable(callee),
+            },
+            _ => return self.not_callable(callee),
         };
-        if !matches!(entity, Some(Entity::Type(_) | Entity::Length)) {
-            let callee = self.expression(callee)?;
-            let message = format!("cannot call a value of type {}", callee.ty);
-            return position.semantic(message);
-        }
-        let [argument] = arguments else {
-            return position.semantic("a conversion or `len` needs exactly one argument");
+        let ([argument], false) = (arguments, is_spread) else {
+            return position.semantic("a conversion needs exactly one argument");
         };
         let argument = self.expression(argument)?;
-        if let Some(Entity::Type(ty)) = entity {
-            return self.conversion(position, argument, ty);
-        }
-        match argument.kind {
-            OperandKind::Constant(Value::Text(text)) => {
-                let length = Value::Number((text.len() as i64).into());
-                Ok(Operand::constant(position, GoType::Int, length))
-            }
-            _ => position.semantic(format!("invalid argument of type {} for len", argument.ty)),
-        }
+        self.conversion(position, argument, ty)
+    }
+
+    fn not_callable<T>(&mut self, callee: &ast::Expression) -> Result<T> {
+        let ty = self.expression(callee)?.ty;
+        let ty = self.types.name(ty);
+        let position = callee.position;
+        position.semantic(format!("cannot call a value of type {ty}"))
     }
 
     /// Converts a value to a type explicitly.
     fn conversion(&mut self, position: Position, operand: Operand, ty: GoType) -> Result<Operand> {
         let from = operand.ty;
         if from == ty {
-            return Ok(Operand {
-                position,
-                ..operand
-            });
+            // The result does not belong to a variable any more.
+            let kind = match operand.kind {
+                OperandKind::Parts(_) => OperandKind::Parts(self.by_value(operand)),
+                kind => kind,
+            };
+            return Ok(Operand::new(position, ty, kind));
         }
-        if from.is_integer() && ty == GoType::String {
-            return position.unsupported("converting numbers to strings");
+        if !from.is_scalar() || !ty.is_scalar() {
+            let name = self.types.name(from);
+            return match self.list_conversion(position, operand, ty)? {
+                Some(value) => Ok(value),
+                None => {
+                    let ty = self.types.name(ty);
+                    position.semantic(format!("cannot convert a value of type {name} to {ty}"))
+                }
+            };
         }
         if !from.is_numeric() || !ty.is_numeric() {
             return position.semantic(format!("cannot convert a value of type {from} to {ty}"));
@@ -388,6 +578,7 @@ impl Checker<'_> {
                 UnaryOp::Not => "!",
                 UnaryOp::Complement => "^",
             };
+            let ty = self.types.name(ty);
             let message = format!("operator {symbol} not defined on a value of type {ty}");
             return position.semantic(message);
         }
@@ -416,13 +607,14 @@ impl Checker<'_> {
                 position,
                 ty,
                 kind: OperandKind::Untyped(Untyped::Unary(position, op, Box::new(tree))),
+                is_addressable: false,
             }),
             OperandKind::Value(value) => {
                 let value = unary_value(position, op, ty, value);
                 Ok(Operand::value(position, ty, value))
             }
             // No operator is defined on strings.
-            OperandKind::Constant(Value::Text(_)) => Ok(operand),
+            OperandKind::Constant(Value::Text(_)) | OperandKind::Parts(_) => Ok(operand),
         }
     }
 
@@ -450,20 +642,36 @@ impl Checker<'_> {
             }
             _ => {}
         }
+        if let (GoType::Slice(_), GoType::Nil) | (GoType::Nil, GoType::Slice(_)) = (lhs.ty, rhs.ty)
+            && matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
+        {
+            let list = if lhs.ty == GoType::Nil { rhs } else { lhs };
+            let array = self.parts_of(list).swap_remove(0);
+            let predicate = if op == BinaryOp::Equal {
+                IntPredicate::Eq
+            } else {
+                IntPredicate::Ne
+            };
+            let null = null(array.ty.unwrap_or(Type::Ptr));
+            let value = compare(predicate, array, null);
+            return Ok(Operand::value(position, GoType::Bool, value));
+        }
         let ty = lhs.ty;
         if ty != rhs.ty {
-            let message = format!("mismatched types {ty} and {} for {symbol}", rhs.ty);
+            let (ty, other) = (self.types.name(ty), self.types.name(rhs.ty));
+            let message = format!("mismatched types {ty} and {other} for {symbol}");
             return position.semantic(message);
         }
         let is_defined = match op {
-            BinaryOp::Equal | BinaryOp::NotEqual => true,
+            BinaryOp::Equal | BinaryOp::NotEqual => self.types.is_comparable(ty),
             BinaryOp::And | BinaryOp::Or => ty == GoType::Bool,
-            BinaryOp::Add => ty != GoType::Bool,
+            BinaryOp::Add => ty.is_numeric() || ty == GoType::String,
             BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => ty.is_numeric(),
-            _ if op.is_comparison() => ty != GoType::Bool,
+            _ if op.is_comparison() => ty.is_numeric() || ty == GoType::String,
             _ => ty.is_integer(),
         };
         if !is_defined {
+            let ty = self.types.name(ty);
             let message = format!("operator {symbol} not defined on values of type {ty}");
             return position.semantic(message);
         }
@@ -476,6 +684,11 @@ impl Checker<'_> {
 
         if let (OperandKind::Constant(lhs), OperandKind::Constant(rhs)) = (&lhs.kind, &rhs.kind) {
             return fold(position, op, ty, lhs, rhs);
+        }
+        match ty {
+            GoType::String => return Ok(self.text_binary(position, op, lhs, rhs)),
+            GoType::Array(_) => return Ok(self.array_binary(position, op, lhs, rhs)),
+            _ => {}
         }
         if ty.is_untyped() {
             if op.is_comparison() {
@@ -494,6 +707,7 @@ impl Checker<'_> {
                 position,
                 ty,
                 kind: OperandKind::Untyped(tree),
+                is_addressable: false,
             });
         }
         let value = binary_value(position, op, ty, value_of(lhs), value_of(rhs));
@@ -561,6 +775,7 @@ impl Checker<'_> {
             position,
             ty,
             kind: OperandKind::Untyped(tree),
+            is_addressable: false,
         })
     }
 
@@ -623,7 +838,7 @@ impl Checker<'_> {
         if !count_type.is_unsigned() {
             statements.push(hir::Statement::If {
                 condition: compare(IntPredicate::Slt, number(count_type, 0)),
-                then_body: panic(position, "runtime error: negative shift amount"),
+                then_body: panic_with(position, "runtime error: negative shift amount"),
                 else_body: Vec::new(),
             });
         }
@@ -656,17 +871,25 @@ impl Checker<'_> {
     }
 }
 
-/// Ends the program with a message.
-fn panic(position: Position, message: &str) -> Vec<hir::Statement> {
-    let arguments = text_arguments(message.as_bytes());
+/// Ends the program by calling a function of the runtime that does not return.
+pub(crate) fn panic(
+    position: Position,
+    function: &'static RuntimeFunction,
+    arguments: Vec<hir::Expression>,
+) -> Vec<hir::Statement> {
     vec![
-        runtime_call(position, &runtime::GO_PANIC, arguments),
+        runtime_call(position, function, arguments),
         hir::Statement::Unreachable,
     ]
 }
 
+fn panic_with(position: Position, message: &str) -> Vec<hir::Statement> {
+    let arguments = text_arguments(message.as_bytes());
+    panic(position, &runtime::GO_PANIC, arguments)
+}
+
 /// Converts between numeric types that are not untyped.
-fn cast(value: hir::Expression, from: GoType, to: GoType) -> hir::Expression {
+pub(crate) fn cast(value: hir::Expression, from: GoType, to: GoType) -> hir::Expression {
     match from.conversion_to(to) {
         Some(op) => hir::Expression {
             ty: Some(to.nir()),
@@ -706,7 +929,7 @@ fn unary_value(
 }
 
 /// Creates the code for an operation other than a shift on two values of a type.
-fn binary_value(
+pub(crate) fn binary_value(
     position: Position,
     op: BinaryOp,
     ty: GoType,
@@ -767,7 +990,7 @@ fn binary_value(
                 op,
                 lhs,
                 rhs,
-                on_zero: panic(position, "runtime error: integer divide by zero"),
+                on_zero: panic_with(position, "runtime error: integer divide by zero"),
             };
             return expression(position, ty.nir(), kind);
         }

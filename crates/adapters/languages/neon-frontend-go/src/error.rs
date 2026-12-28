@@ -50,9 +50,18 @@ impl GoError {
 pub(crate) struct Position {
     pub(crate) line: u32,
     pub(crate) column: u32,
+    /// Whether this is a place in the library instead of the program.
+    pub(crate) is_library: bool,
 }
 
 impl Position {
+    /// For code that the compiler creates.
+    pub(crate) const LIBRARY: Self = Self {
+        line: 1,
+        column: 1,
+        is_library: true,
+    };
+
     pub(crate) fn syntax<T>(self, message: impl Into<String>) -> Result<T, GoError> {
         Err(self.error(GoErrorKind::Syntax, message))
     }

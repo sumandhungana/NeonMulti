@@ -21,7 +21,9 @@ fn compile_body(statements: &str) -> Result<neon_nir::Module, GoError> {
         func f(a int) int {{ return a }}
         func v() {{ fmt.Println() }}
         func main() {{}}
-        func test(x, n int, b bool, d float64, u uint, y uint8) {{\n{statements}\n}}"
+        func two() (int, string) {{ return 1, \"a\" }}
+        func many(a int, b ...string) {{}}
+        func test(x, n int, b bool, d float64, u uint, y uint8, s string, l []int, a [3]int) {{\n{statements}\n}}"
     ))
 }
 
@@ -63,6 +65,7 @@ func main() { _ = sum(3) }
         "\
 module main
 source 0 \"t.go\"
+source 1 \"library/text.go\"
 
 function @main.sum(%n: i32) -> i32 {
 entry:
@@ -96,7 +99,7 @@ fn division_has_a_location() {
 fn accepts_valid_statements() {
     for statements in [
         "z := 1; { z := z; _ = z }; z++",
-        "a, x := 1, 2; _ = a",
+        "c, x := 1, 2; _ = c",
         "const unused = 1; for { break }",
         "x = f(2.0); f(1); (f(1)); (f)(1); ((x)) = 3",
         "int := 1; _ = int; true := false; _ = true",
@@ -111,6 +114,16 @@ fn accepts_valid_statements() {
         "if x := 1; b { } else if x > 0 { } else { _ = x }",
         "for i, j := 0, 9; i < j; i, j = i+1, j-1 { }",
         "return; x = 1",
+        "var z string; z += s + \"a\"; z = s[1:] + string(s[0]) + string(rune(x))",
+        "l = append(l, a[:]...); l = append(l[:1:2], x, 2.0); l[y]++; l[0], l[1] = l[1], l[0]",
+        "l = nil; _ = l == nil || nil != l; _ = a == [3]int{2: 1}; a[1<<n] = 1",
+        "_ = [][]int{{1}, nil, 5: {2: 3}}; _ = [...][2]string{{\"a\"}}; _ = []float32{1, 2.5}",
+        "const k = len([4]string{}) + cap(a); var z [k]int; _ = z[k-1]",
+        "_ = make([]string, u, 1<<n); copy(l, l[1:]); _ = copy([]byte(s), s); _ = []rune(s)",
+        "for range x { }; for i := range 3 { _ = i }; for y = range 5 { }; for x, a[0] = range l { }",
+        "for i, c := range s { x = i; var r rune = c; _ = r }; for _, z := range [2][]int{} { _ = z }",
+        "z, w := two(); _, _ = z, w; many(two()); many(1); many(1, s, \"b\"); many(1, []string{s}...)",
+        "switch { case s < \"a\": }; switch s { case \"a\", s: }; switch l { case nil: }",
     ] {
         if let Err(error) = compile_body(statements) {
             panic!("{statements}: {error}");
@@ -193,11 +206,8 @@ fn rejects_what_breaks_the_rules() {
             "_ = bool(1)",
             "cannot convert a value of type untyped int to bool",
         ),
-        (
-            "_ = int()",
-            "a conversion or `len` needs exactly one argument",
-        ),
-        ("_ = len(x)", "invalid argument of type int for len"),
+        ("_ = int()", "a conversion needs exactly one argument"),
+        ("_ = len(x)", "invalid argument of type int for len or cap"),
         ("_ = x(1)", "cannot call a value of type int"),
         ("_ = int", "int is not an expression"),
         ("_ = iota", "cannot use iota outside constant declaration"),
@@ -259,6 +269,131 @@ fn rejects_what_breaks_the_rules() {
             "label L already defined",
         ),
         ("fmt = 1", "cannot assign to fmt"),
+        ("z := nil", "use of untyped nil in assignment"),
+        (
+            "x = nil",
+            "cannot use a value of type untyped nil as int in assignment",
+        ),
+        (
+            "l = a",
+            "cannot use a value of type [3]int as []int in assignment",
+        ),
+        (
+            "a = [2]int{}",
+            "cannot use a value of type [2]int as [3]int in assignment",
+        ),
+        (
+            "s[0] = 1",
+            "cannot assign to an element of a value of type string",
+        ),
+        (
+            "[3]int{}[0] = 1",
+            "cannot assign to an element of a value of type [3]int",
+        ),
+        (
+            "_ = [3]int{}[:]",
+            "cannot slice an array that is not a variable",
+        ),
+        ("_ = x[0]", "cannot index a value of type int"),
+        ("_ = l[d]", "index of type float64 must be integer"),
+        ("_ = l[-1]", "index -1 must not be negative"),
+        ("_ = a[3]", "index 3 out of bounds [0:3]"),
+        ("_ = \"abc\"[3]", "index 3 out of bounds [0:3]"),
+        ("_ = a[:4]", "index 4 out of bounds [0:4]"),
+        ("_ = l[2:1]", "invalid slice indices"),
+        ("_ = s[0:1:2]", "cannot use 3-index slice of a string"),
+        (
+            "_ = l == l",
+            "operator == not defined on values of type []int",
+        ),
+        (
+            "_ = l + l",
+            "operator + not defined on values of type []int",
+        ),
+        ("_ = s + 1", "mismatched types string and untyped int for +"),
+        (
+            "_ = nil == nil",
+            "operator == not defined on values of type untyped nil",
+        ),
+        ("_ = [2]int{1, 2, 3}", "index 2 out of bounds"),
+        (
+            "_ = []int{1: 1, 1: 2}",
+            "duplicate index 1 in array or slice literal",
+        ),
+        ("_ = [x]int{}", "array length must be constant"),
+        (
+            "var z [...]int",
+            "invalid use of [...] array (outside a composite literal)",
+        ),
+        ("_ = []int{{1}}", "invalid composite literal type int"),
+        (
+            "_ = append(a, 1)",
+            "cannot append to a value of type [3]int",
+        ),
+        (
+            "_ = append(l, l)",
+            "cannot use a value of type []int as int in append",
+        ),
+        (
+            "_ = append(l, 1, l...)",
+            "can only use ... with one argument in append",
+        ),
+        ("append(l, 1)", "a value of type []int is not used"),
+        ("copy(l, s)", "cannot copy a value of type string to []int"),
+        ("_ = make([]int)", "make of a slice needs a length"),
+        ("_ = make([]int, 3, 2)", "length and capacity swapped"),
+        ("_ = make(int, 3)", "cannot make a value of type int"),
+        (
+            "_ = []int8(l)",
+            "cannot convert a value of type []int to []int8",
+        ),
+        (
+            "_ = string(d)",
+            "cannot convert a value of type float64 to string",
+        ),
+        (
+            "for i, j := range 3 { }",
+            "range over a number permits only one iteration variable",
+        ),
+        (
+            "for i := range d { }",
+            "cannot range over a value of type float64",
+        ),
+        ("for i := range l { }", "declared and not used: i"),
+        (
+            "for _ := range l { }",
+            "no new variables on left side of :=",
+        ),
+        ("for i, i := range l { }", "i repeated on left side of :="),
+        ("for y = range 300 { }", "constant 300 overflows uint8"),
+        (
+            "x = two()",
+            "assignment mismatch: 1 on the left but 2 on the right",
+        ),
+        (
+            "x = 1 + two()",
+            "a call with several results is used as a single value",
+        ),
+        ("x, n := two(), 1", "no new variables on left side of :="),
+        (
+            "x, n, z := two()",
+            "assignment mismatch: 3 on the left but 2 on the right",
+        ),
+        (
+            "x, n = two()",
+            "cannot use a value of type string as int in assignment",
+        ),
+        ("f(two())", "too many arguments in call"),
+        ("many()", "not enough arguments in call"),
+        (
+            "many(1, 2)",
+            "cannot use a value of type untyped int as string in argument",
+        ),
+        (
+            "many(1, \"a\", []string{}...)",
+            "too many arguments in call",
+        ),
+        ("f(l...)", "have (...) but the function is not variadic"),
         ("_ = fmt", "use of package fmt without selector"),
     ] {
         assert_rejected(compile_body(statements), statements, Semantic, message);
@@ -295,6 +430,12 @@ fn rejects_invalid_syntax() {
         ("const k", "missing value of a constant"),
         ("var z", "unexpected end of line, expected a type"),
         ("x, n", "unexpected end of line, expected `:=`, `=` or `,`"),
+        ("_ = l[]", "expected operand"),
+        ("_ = l[::2]", "middle index required in 3-index slice"),
+        ("_ = l[:1:]", "final index required in 3-index slice"),
+        ("_ = []int{1 2}", "unexpected a literal, expected `,`"),
+        ("x := range l", "unexpected `range`, expected an expression"),
+        ("many(l..., 1)", "unexpected a literal, expected `)`"),
     ] {
         assert_rejected(compile_body(statements), statements, Syntax, message);
     }
@@ -303,21 +444,14 @@ fn rejects_invalid_syntax() {
 #[test]
 fn reports_what_is_not_supported() {
     for (statements, feature) in [
-        ("var s string", "strings that are not constant"),
-        ("s := \"a\"", "strings that are not constant"),
-        ("_ = string(x)", "converting numbers to strings"),
-        ("var a [3]int", "arrays and slices"),
-        ("_ = []int{1}", "arrays and slices"),
         ("var m map[int]int", "maps"),
         ("p := &x", "pointers"),
         ("var p *int", "pointers"),
         ("g := func() {}", "functions as values"),
         ("g := f", "functions as values"),
-        ("_ = x[1]", "indexing"),
         ("_ = x.y", "fields and methods"),
         ("_ = t{1}", "composite literals"),
-        ("for i := range 3 { }", "`range`"),
-        ("for range 3 { }", "`range`"),
+        ("_ = int{1}", "composite literals"),
         ("go f(1)", "goroutines"),
         ("defer f(1)", "`defer`"),
         ("goto L", "`goto`"),
@@ -348,7 +482,6 @@ fn checks_declarations() {
             Syntax,
             "non-declaration statement outside function body",
         ),
-        ("package main; var x = 1", Unsupported, "package variables"),
         (
             "package main; import \"os\"",
             Unsupported,
@@ -412,21 +545,11 @@ fn checks_declarations() {
             Semantic,
             "result parameter r not in scope at return",
         ),
-        (
-            "package main; func f() (int, int) { return 1, 2 }",
-            Unsupported,
-            "functions with several results",
-        ),
         ("package main; func (t T) f() {}", Unsupported, "methods"),
         (
             "package main; func f[T any]() {}",
             Unsupported,
             "generic functions",
-        ),
-        (
-            "package main; func f(a ...int) {}",
-            Unsupported,
-            "functions with a variable number of arguments",
         ),
         (
             "package main; func init() int { return 1 }",
@@ -437,6 +560,51 @@ fn checks_declarations() {
             "package main; func g() { init() }",
             Semantic,
             "undefined: init",
+        ),
+        (
+            "package main; var a = b; var b = a",
+            Semantic,
+            "initialization cycle or refers to a",
+        ),
+        (
+            "package main; var a int = f(); func f() int { return a }",
+            Semantic,
+            "initialization cycle for a",
+        ),
+        (
+            "package main; var a = f(); func f() int { return g() }; func g() int { return a }",
+            Semantic,
+            "initialization cycle for a",
+        ),
+        (
+            "package main; var a, b = 1",
+            Semantic,
+            "assignment mismatch: 2 on the left but 1 on the right",
+        ),
+        (
+            "package main; var a = nil",
+            Semantic,
+            "use of untyped nil in assignment",
+        ),
+        (
+            "package main; var main = 1",
+            Semantic,
+            "cannot declare main - must be func",
+        ),
+        (
+            "package main; func f(a ...int, b int) {}",
+            Syntax,
+            "can only use ... with final parameter in list",
+        ),
+        (
+            "package main; func f() (a int, b bool) { { a := 1; _ = a; return } }",
+            Semantic,
+            "result parameter a not in scope at return",
+        ),
+        (
+            "package main; func f() (int, int) { return 1 }",
+            Semantic,
+            "not enough return values",
         ),
     ] {
         let source = source.to_owned() + main;
@@ -468,6 +636,45 @@ fn recognizes_functions_that_never_reach_their_end() {
     }
 }
 
+/// The library does not see the names of the program, which can redefine everything it uses.
+#[test]
+fn programs_can_redefine_what_the_library_uses() {
+    let source = "package main
+        const int64, len = 1, 2
+        func append() {}
+        func runesOf() {}
+        func byte(x int) string { return string(rune(x)) }
+        func main() { _ = []rune(byte(65)); append(); runesOf(); _ = int64 + len }";
+    if let Err(error) = compile_file(source) {
+        panic!("{error}");
+    }
+}
+
+/// Everything at the limit of nesting has to fit into the stack.
+#[test]
+fn deeply_nested_lists_compile() {
+    let statements = [
+        format!("x = {}0{}", "l[".repeat(190), "]".repeat(190)),
+        format!("var z {}int; _ = z", "[2]".repeat(35)),
+        format!("s = {}s", "s + ".repeat(190)),
+        format!("var z {}int; fmt.Println(z)", "[]".repeat(190)),
+        format!(
+            "{}for range l {{ {}",
+            "for _, x = range l { ".repeat(60),
+            "}".repeat(61)
+        ),
+    ];
+    let thread = std::thread::Builder::new().stack_size(16 << 20);
+    let compile = move || {
+        for statements in statements {
+            if let Err(error) = compile_body(&statements) {
+                panic!("{statements}: {error}");
+            }
+        }
+    };
+    thread.spawn(compile).unwrap().join().unwrap();
+}
+
 #[test]
 fn hostile_input_ends_with_an_error() {
     let deep = "code nested this deeply";
@@ -479,6 +686,12 @@ fn hostile_input_ends_with_an_error() {
         (format!("x = {}x", "x + ".repeat(5000)), deep),
         (format!("x = {}x", "- ".repeat(5000)), deep),
         ("{".repeat(5000), deep),
+        (
+            format!("x = {}0{}", "l[".repeat(5000), "]".repeat(5000)),
+            deep,
+        ),
+        (format!("var z {}int", "[]".repeat(5000)), deep),
+        (format!("_ = []int{}", "{".repeat(5000)), deep),
         (format!("if b {{ }} {}", "else if b { }".repeat(5000)), deep),
         (
             (0..60).fold("const a0 = 1.1".to_owned(), |text, index| {

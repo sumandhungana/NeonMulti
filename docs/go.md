@@ -1,7 +1,7 @@
 # Go
 
-`neon run main.go` compiles Go source to a native executable and runs it. The first step of
-the plan works. [ADR 19](adr/0019-go.md) has the decisions behind the others and the
+`neon run main.go` compiles Go source to a native executable and runs it. The first two
+steps of the plan work. [ADR 19](adr/0019-go.md) has the decisions behind the others and the
 measurements.
 
 The reference is Go 1.27 with its specification. Programs compile without `go`, which is only
@@ -10,19 +10,24 @@ used to test.
 ## What works
 
 - `package main` in one file, with `init` functions and `import` of `fmt`.
-- Functions with any number of parameters and at most one result, which can have a name;
+- Functions with any number of parameters and results, which can have names, and with `...`;
   recursion.
 - All integer and floating-point types, `byte`, `rune` and `bool`, with every operator and
   conversion between them.
 - Constants, also with `iota` and implicit repetition. They are exact, and get a type where
   they are used, as in `var x uint8 = 1<<n + 3`.
-- Constant strings, with `+`, comparisons and `len`.
-- `if`, `for`, `switch` with `fallthrough`, `break` and `continue` with labels.
+- Strings, with `+`, comparisons, indices, slices and `len`, and conversions between them and
+  numbers, `[]byte` and `[]rune`.
+- Arrays and slices of all these types, also nested, with composite literals, `append`, `copy`,
+  `make`, `len` and `cap`. Slices grow to the same capacities as in Go.
+- Variables of the package, initialized in the order in which they depend on each other.
+- `if`, `for`, also with `range` over numbers, strings, arrays and slices, `switch` with
+  `fallthrough`, `break` and `continue` with labels.
 - `fmt.Println` as a statement, for values of these types.
 - Go's rules on unused variables, imports and labels, on missing `return`, and on duplicate
   cases.
-- Dividing by zero and shifting by a negative count end the program with Go's message and exit
-  code 2.
+- Dividing by zero, shifting by a negative count, and wrong indices, bounds and sizes end the
+  program with Go's message and exit code 2.
 
 Everything else is reported as "not supported yet" with its position. Only the first problem
 is reported, and the messages are not always those of Go.
@@ -36,6 +41,8 @@ is reported, and the messages are not always those of Go.
   rounds them.
 - A shift count that is a constant of a floating-point type, as in `x << float64(2)`, is an
   error, as the specification says. Go's compiler accepts it.
+- Go can keep a small slice that does not leave its function on the stack, and `append` then
+  starts with room for 32 bytes. Here, `cap` is always what Go gives other slices.
 
 ## Plan
 
@@ -45,7 +52,7 @@ programs that both reject. Everything else is reported as "not supported yet".
 | Step | Adds | Needs first |
 |---|---|---|
 | GO1 (done) | `package main`, functions, all number types, `bool`, constants with `iota`, `if`, `for`, `switch`, constant text, `fmt.Println` for these, errors for unused variables and imports | - |
-| GO2 | Strings, arrays, slices, `append`, `copy`, `range`, several results, package variables | - |
+| GO2 (done) | Strings, arrays, slices, `append`, `copy`, `range`, several results, package variables | - |
 | GO3 | Structures, pointers, methods, embedding, functions as values | GO2 |
 | GO4 | Interfaces, `any`, type switches, `error`, `defer`, `panic`, `recover`, `fmt.Printf` | GO3 |
 | GO5 | Maps, generic functions and types | GO4 |

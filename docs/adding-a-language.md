@@ -164,7 +164,7 @@ Use `neon-frontend-java` as the model for a complete frontend: `lexer.rs`,
 
 | Language | Fits today | Needs first |
 |---|---|---|
-| Go | Its first step works | See the plan in [go.md](go.md) |
+| Go | Its first two steps work | See the plan in [go.md](go.md) |
 | Rust | Functions, integers, loops, `match` on integers | Structs in memory, generics, borrow checking |
 | Python | Very little, since every value is an object and types are only known at run time | Type information at run time, garbage collection and dynamic operations in the runtime |
 | JavaScript | Like Python | Like Python, and an event loop |

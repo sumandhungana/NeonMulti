@@ -1,13 +1,15 @@
 //! The Go frontend: turns Go source code into HIR.
 //!
-//! It supports the first step of `docs/go.md`: functions, numbers, truth values, exact
-//! constants, structured control flow and `fmt.Println`. Everything else is reported as an
+//! It supports the first steps of `docs/go.md`: functions, numbers, strings, arrays, slices,
+//! exact constants, structured control flow and `fmt.Println`. Everything else is reported as an
 //! error, never compiled to something approximate.
 
 mod ast;
 mod check;
 mod error;
+mod helpers;
 mod lexer;
+mod lists;
 mod number;
 mod parser;
 mod statements;
@@ -42,7 +44,9 @@ impl Frontend for Go {
             message: error.description(),
         };
         let file = tracer
-            .stage("parse", || parser::parse(lexer::tokenize(source.text)?))
+            .stage("parse", || {
+                parser::parse(lexer::tokenize(source.text, false)?)
+            })
             .map_err(at)?;
         let path = source.path.to_string_lossy();
         let program = tracer
@@ -64,6 +68,6 @@ impl Frontend for Go {
 ///
 /// Returns the first problem found.
 pub fn compile(path: &str, source: &str) -> Result<neon_hir::Program, GoError> {
-    let file = parser::parse(lexer::tokenize(source)?)?;
+    let file = parser::parse(lexer::tokenize(source, false)?)?;
     check::check(path, &file)
 }

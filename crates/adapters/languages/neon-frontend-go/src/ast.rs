@@ -15,7 +15,23 @@ pub(crate) struct Name {
 pub(crate) struct File {
     pub(crate) imports: Vec<Import>,
     pub(crate) constants: Vec<ConstantSpec>,
+    pub(crate) variables: Vec<VariableSpec>,
     pub(crate) functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Type {
+    pub(crate) position: Position,
+    pub(crate) kind: TypeKind,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TypeKind {
+    Name(String),
+    /// `[]element`
+    Slice(Rc<Type>),
+    /// `[length]element`, or `[...]element` without a length
+    Array(Option<Rc<Expression>>, Rc<Type>),
 }
 
 #[derive(Debug)]
@@ -30,7 +46,10 @@ pub(crate) struct Import {
 pub(crate) struct Function {
     pub(crate) name: Name,
     pub(crate) parameters: Vec<Parameter>,
-    pub(crate) result: Option<Parameter>,
+    /// Whether the last parameter takes any number of arguments. Its type is then that of a
+    /// slice.
+    pub(crate) is_variadic: bool,
+    pub(crate) results: Vec<Parameter>,
     pub(crate) body: Vec<Statement>,
     /// Where the closing brace is.
     pub(crate) end: Position,
@@ -40,7 +59,7 @@ pub(crate) struct Function {
 #[derive(Debug)]
 pub(crate) struct Parameter {
     pub(crate) name: Option<Name>,
-    pub(crate) ty: Name,
+    pub(crate) ty: Type,
 }
 
 /// `names type = values` within `const`. Declarations without values share those of the
@@ -55,7 +74,7 @@ pub(crate) struct ConstantSpec {
 
 #[derive(Debug)]
 pub(crate) struct ConstantSource {
-    pub(crate) ty: Option<Name>,
+    pub(crate) ty: Option<Type>,
     pub(crate) values: Vec<Expression>,
 }
 
@@ -63,7 +82,7 @@ pub(crate) struct ConstantSource {
 #[derive(Debug)]
 pub(crate) struct VariableSpec {
     pub(crate) names: Vec<Name>,
-    pub(crate) ty: Option<Name>,
+    pub(crate) ty: Option<Type>,
     pub(crate) values: Vec<Expression>,
 }
 
@@ -88,6 +107,8 @@ pub(crate) enum StatementKind {
     Block(Vec<Statement>),
     If(Box<If>),
     For(Box<For>),
+    /// The part of a `for` statement before its body.
+    Range(Box<Range>),
     Switch(Box<Switch>),
     Labeled(Name, Box<Statement>),
     Break(Option<Name>),
@@ -106,7 +127,16 @@ pub(crate) struct If {
 }
 
 #[derive(Debug)]
+pub(crate) struct Range {
+    pub(crate) targets: Vec<Expression>,
+    /// Whether the targets are new variables.
+    pub(crate) is_definition: bool,
+    pub(crate) value: Expression,
+}
+
+#[derive(Debug)]
 pub(crate) struct For {
+    /// A [`StatementKind::Range`] if the loop has one, and then nothing but a body.
     pub(crate) init: Option<Statement>,
     pub(crate) condition: Option<Expression>,
     pub(crate) post: Option<Statement>,
@@ -143,9 +173,32 @@ pub(crate) enum ExpressionKind {
     Group(Box<Expression>),
     Unary(UnaryOp, Box<Expression>),
     Binary(BinaryOp, Box<Expression>, Box<Expression>),
-    Call(Box<Expression>, Vec<Expression>),
+    /// A call, and whether the last argument stands for several, as in `f(a...)`
+    Call(Box<Expression>, Vec<Expression>, bool),
+    /// `list[index]`
+    Index(Box<Expression>, Box<Expression>),
+    /// `list[low:high:limit]`
+    Slice(Box<Expression>, [Option<Box<Expression>>; 3]),
+    /// `type{elements}`
+    Composite(Type, Vec<Element>),
+    /// A type that does not consist of a name.
+    Type(Type),
     /// `expression.name`
     Select(Box<Expression>, String),
+}
+
+/// `key: value` in a composite literal
+#[derive(Debug)]
+pub(crate) struct Element {
+    pub(crate) key: Option<Expression>,
+    pub(crate) value: ElementValue,
+}
+
+#[derive(Debug)]
+pub(crate) enum ElementValue {
+    Expression(Expression),
+    /// Another composite literal, whose type follows from the outer one.
+    Elements(Position, Vec<Element>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

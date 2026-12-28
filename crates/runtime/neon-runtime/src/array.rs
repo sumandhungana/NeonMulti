@@ -104,6 +104,80 @@ pub(crate) fn from_parts<T: Copy, const N: usize>(header: i64, parts: [&[T]; N])
     Some(array)
 }
 
+/// Views some bytes of an array.
+///
+/// # Safety
+///
+/// `array` must be an array of bytes that has these, or null if `length` is 0, and they must
+/// not change for the duration of `'a`.
+pub(crate) unsafe fn part<'a>(array: Reference, start: i64, length: i64) -> &'a [u8] {
+    let range = usize::try_from(start)
+        .ok()
+        .zip(usize::try_from(length).ok());
+    // SAFETY: guaranteed by the caller.
+    let bytes = unsafe { elements::<u8>(array) };
+    range
+        .and_then(|(start, length)| bytes.get(start..start.checked_add(length)?))
+        .unwrap_or_default()
+}
+
+/// Implements `neon_abi::runtime::COPY_ELEMENTS`.
+///
+/// # Safety
+///
+/// The arrays must have these elements, and be of the same type. They can be null if `count`
+/// is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_copy_elements(
+    target: Reference,
+    target_start: i64,
+    source: Reference,
+    source_start: i64,
+    count: i64,
+    size: i64,
+) {
+    let (Some(target), Some(source)) = (target, source) else {
+        return;
+    };
+    let bytes = |count: i64| usize::try_from(count.saturating_mul(size)).unwrap_or(0);
+    // SAFETY: guaranteed by the caller. The memory may overlap.
+    unsafe {
+        let target = target
+            .byte_add(ELEMENTS)
+            .cast::<u8>()
+            .add(bytes(target_start));
+        let source = source
+            .byte_add(ELEMENTS)
+            .cast::<u8>()
+            .add(bytes(source_start));
+        source.copy_to(target, bytes(count));
+    }
+}
+
+/// Implements `neon_abi::runtime::COMPARE_BYTES`.
+///
+/// # Safety
+///
+/// The arrays must be arrays of bytes that have these, or null if there are none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_compare_bytes(
+    first: Reference,
+    first_start: i64,
+    first_length: i64,
+    second: Reference,
+    second_start: i64,
+    second_length: i64,
+) -> i32 {
+    // SAFETY: guaranteed by the caller. Nothing changes the arrays in the meantime.
+    let (first, second) = unsafe {
+        (
+            part(first, first_start, first_length),
+            part(second, second_start, second_length),
+        )
+    };
+    first.cmp(second) as i32
+}
+
 /// Views the elements of an array. A null reference has none.
 ///
 /// # Safety
@@ -146,5 +220,30 @@ mod tests {
         assert_eq!(unsafe { elements::<u8>(joined) }, [1, 2, 3]);
         // SAFETY: null is allowed.
         assert!(unsafe { elements::<u16>(None) }.is_empty());
+    }
+
+    #[test]
+    fn elements_can_be_moved_within_an_array() {
+        let array = from_slice(5, &[1_u16, 2, 3, 4, 5]);
+        // SAFETY: all elements exist and have two bytes.
+        unsafe {
+            neon_copy_elements(array, 1, array, 0, 3, 2);
+            assert_eq!(elements::<u16>(array), [1, 1, 2, 3, 5]);
+            neon_copy_elements(array, 0, array, 2, 3, 2);
+            assert_eq!(elements::<u16>(array), [2, 3, 5, 3, 5]);
+            neon_copy_elements(None, 0, None, 0, 0, 2);
+        }
+    }
+
+    #[test]
+    fn bytes_are_compared_in_order() {
+        let array = from_slice(5, b"abcab\xff");
+        // SAFETY: all elements exist.
+        let compare = |a, b, c, d| unsafe { neon_compare_bytes(array, a, b, array, c, d) };
+        assert_eq!(compare(0, 2, 3, 2), 0);
+        assert_eq!(compare(0, 2, 0, 3), -1);
+        assert_eq!(compare(5, 1, 0, 3), 1);
+        // SAFETY: null is allowed for no elements.
+        assert_eq!(unsafe { neon_compare_bytes(None, 0, 0, array, 0, 1) }, -1);
     }
 }

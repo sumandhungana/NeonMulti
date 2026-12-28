@@ -4,12 +4,16 @@ use std::collections::{HashMap, HashSet};
 
 use neon_abi::runtime::{self, RuntimeFunction};
 use neon_hir as hir;
-use neon_hir::{ExpressionKind, LocalId, LoopId};
-use neon_nir::{Constant, Type};
+use neon_hir::{ExpressionKind, LoopId};
+use neon_nir::{Constant, IntPredicate, Type};
 
 use crate::ast::{self, BinaryOp, StatementKind};
-use crate::check::{Checker, Entity, Result, check_count, check_variable_type, location};
+use crate::check::{
+    Builtin, Checker, Entity, Result, check_count, check_values, constant, declare_parts, location,
+};
 use crate::error::Position;
+use crate::helpers::assign;
+use crate::lists::{Place, add, compare, int, local};
 use crate::types::{GoType, Value};
 use crate::values::{Operand, OperandKind, convert, value_of};
 
@@ -20,11 +24,11 @@ pub(crate) struct Target {
     is_loop: bool,
 }
 
-/// Where a value goes.
-#[derive(Clone, Copy)]
-enum Place {
-    Blank,
-    Variable(LocalId, GoType),
+/// A name before `:=`.
+enum Definition {
+    New(ast::Name),
+    /// A variable of the same block, or `_`.
+    Existing(Place),
 }
 
 impl Checker<'_> {
@@ -41,10 +45,10 @@ impl Checker<'_> {
 
     /// Checks statements that have a scope of their own.
     fn block(&mut self, statements: &[ast::Statement]) -> Result<Vec<hir::Statement>> {
-        self.scopes.push(HashMap::new());
+        self.frame.scopes.push(HashMap::new());
         let mut output = Vec::new();
         self.statements(statements, &mut output)?;
-        self.scopes.pop();
+        self.frame.scopes.pop();
         Ok(output)
     }
 
@@ -78,21 +82,43 @@ impl Checker<'_> {
                 self.define(position, targets, values, output)?;
             }
             StatementKind::Assign(targets, values) => {
-                check_values(position, targets.len(), values.len())?;
-                let places = targets.iter().map(|target| self.place(target));
+                let places = targets
+                    .iter()
+                    .map(|target| self.place(target, false, output));
                 let places = places.collect::<Result<Vec<_>>>()?;
-                self.assign(&places, values, output)?;
+                let values = self.operands(values)?;
+                check_values(position, places.len(), values.len())?;
+                let mut converted = Vec::new();
+                for (value, place) in values.into_iter().zip(&places) {
+                    converted.push(match place.ty() {
+                        Some(ty) => self.assignable(value, ty, "assignment")?,
+                        None => self.stored(value)?,
+                    });
+                }
+                let values = self.all_parts(converted, output);
+                for (place, value) in places.into_iter().zip(values) {
+                    self.store(place, value, output);
+                }
             }
             StatementKind::Update(target, op, value) => {
-                let old = self.expression(target)?;
-                let place = self.place(target)?;
-                let Place::Variable(local, ty) = place else {
-                    return target.position.semantic("cannot use _ as value");
+                let place = self.place(target, true, output)?;
+                let old = self.load(&place, output);
+                let old = Operand {
+                    position: target.position,
+                    ..old
                 };
                 let value = self.expression(value)?;
+                let ty = old.ty;
                 let new = self.binary(position, *op, old, value)?;
                 let new = self.assignable(new, ty, "assignment")?;
-                output.push(assign(local, value_of(new)));
+                let new = self.by_value(new);
+                self.store(place, new, output);
+            }
+            StatementKind::Range(range) => {
+                return range
+                    .value
+                    .position
+                    .semantic("range is only allowed in a for statement");
             }
             StatementKind::Block(statements) => {
                 let block = self.block(statements)?;
@@ -103,7 +129,8 @@ impl Checker<'_> {
             StatementKind::Switch(statement) => self.switch_statement(statement, label, output)?,
             StatementKind::Labeled(name, statement) => {
                 let entry = (name.position, false);
-                if name.text != "_" && self.labels.insert(name.text.clone(), entry).is_some() {
+                if name.text != "_" && self.frame.labels.insert(name.text.clone(), entry).is_some()
+                {
                     let message = format!("label {} already defined", name.text);
                     return name.position.semantic(message);
                 }
@@ -133,34 +160,50 @@ impl Checker<'_> {
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
         let ty = spec.ty.as_ref();
-        let ty = ty.map(|ty| self.variable_type(ty)).transpose()?;
+        let ty = ty.map(|ty| self.ty(ty)).transpose()?;
         if let (Some(ty), true) = (ty, spec.values.is_empty()) {
             for name in &spec.names {
+                let zero = self.zero(ty);
                 let local = self.declare_variable(name, ty)?;
-                output.push(hir::Statement::Declare(local, None));
+                declare_parts(local, zero, output);
             }
             return Ok(());
         }
-        check_values(spec.names[0].position, spec.names.len(), spec.values.len())?;
         // The names are only known after the declaration.
-        let mut values = Vec::new();
-        for value in &spec.values {
-            let value = self.expression(value)?;
-            values.push(match ty {
-                Some(ty) => self.assignable(value, ty, "variable declaration")?,
-                None => self.stored(value)?,
-            });
-        }
-        for (name, value) in spec.names.iter().zip(values) {
-            let local = self.declare_variable(name, value.ty)?;
-            output.push(hir::Statement::Declare(local, Some(value_of(value))));
+        let start = spec.names[0].position;
+        let values = self.initial_values(start, spec.names.len(), ty, &spec.values)?;
+        let types: Vec<GoType> = values.iter().map(|value| value.ty).collect();
+        let values = self.all_parts(values, output);
+        for ((name, ty), parts) in spec.names.iter().zip(types).zip(values) {
+            let local = self.declare_variable(name, ty)?;
+            declare_parts(local, parts, output);
         }
         Ok(())
     }
 
+    /// Checks the initial values of variables, which have a type unless it follows from the
+    /// values.
+    pub(crate) fn initial_values(
+        &mut self,
+        position: Position,
+        count: usize,
+        ty: Option<GoType>,
+        values: &[ast::Expression],
+    ) -> Result<Vec<Operand>> {
+        let values = self.operands(values)?;
+        check_values(position, count, values.len())?;
+        let values = values.into_iter().map(|value| match ty {
+            Some(ty) => self.assignable(value, ty, "variable declaration"),
+            None => self.stored(value),
+        });
+        values.collect()
+    }
+
     /// Gives a value the type that a variable with it has.
     fn stored(&mut self, value: Operand) -> Result<Operand> {
-        check_variable_type(value.ty, value.position)?;
+        if value.ty == GoType::Nil {
+            return value.position.semantic("use of untyped nil in assignment");
+        }
         let ty = value.ty.default();
         self.assignable(value, ty, "assignment")
     }
@@ -172,7 +215,40 @@ impl Checker<'_> {
         values: &[ast::Expression],
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
+        let names = self.new_names(position, targets, output)?;
+        let values = self.operands(values)?;
         check_values(position, targets.len(), values.len())?;
+        let mut converted = Vec::new();
+        for (value, target) in values.into_iter().zip(&names) {
+            converted.push(match target {
+                Definition::Existing(place) if place.ty().is_some() => {
+                    let ty = place.ty().unwrap_or(value.ty);
+                    self.assignable(value, ty, "assignment")?
+                }
+                _ => self.stored(value)?,
+            });
+        }
+        let types: Vec<GoType> = converted.iter().map(|value| value.ty).collect();
+        let values = self.all_parts(converted, output);
+        for ((target, ty), parts) in names.into_iter().zip(types).zip(values) {
+            match target {
+                Definition::New(name) => {
+                    let local = self.declare_variable(&name, ty)?;
+                    declare_parts(local, parts, output);
+                }
+                Definition::Existing(place) => self.store(place, parts, output),
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds out which names before `:=` are new, at least one of which must be.
+    fn new_names(
+        &mut self,
+        position: Position,
+        targets: &[ast::Expression],
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<Vec<Definition>> {
         let mut seen = HashSet::new();
         let mut names = Vec::new();
         for target in targets {
@@ -183,130 +259,23 @@ impl Checker<'_> {
                 let message = format!("{text} repeated on left side of :=");
                 return target.position.semantic(message);
             }
-            let scope = self.scopes.last();
-            let existing = scope.and_then(|scope| scope.get(text)).cloned();
-            names.push(match existing {
-                _ if text == "_" => (None, Some(Place::Blank)),
-                Some(_) => (None, Some(self.place(target)?)),
-                None => {
-                    let text = text.clone();
-                    let position = target.position;
-                    (Some(ast::Name { text, position }), None)
-                }
+            let scope = self.frame.scopes.last();
+            let is_known = scope.is_some_and(|scope| scope.contains_key(text));
+            names.push(if text == "_" || is_known {
+                Definition::Existing(self.place(target, false, output)?)
+            } else {
+                let text = text.clone();
+                let position = target.position;
+                Definition::New(ast::Name { text, position })
             });
         }
-        if names.iter().all(|(name, _)| name.is_none()) {
+        if names
+            .iter()
+            .all(|name| matches!(name, Definition::Existing(_)))
+        {
             return position.semantic("no new variables on left side of :=");
         }
-        let mut converted = Vec::new();
-        for (value, (_, place)) in values.iter().zip(&names) {
-            let value = self.expression(value)?;
-            converted.push(match place {
-                Some(Place::Variable(_, ty)) => self.assignable(value, *ty, "assignment")?,
-                Some(Place::Blank) => self.discarded(value)?,
-                None => self.stored(value)?,
-            });
-        }
-        let types: Vec<GoType> = converted.iter().map(|value| value.ty).collect();
-        let values = self.all_values(converted, output);
-        for (((name, place), ty), value) in names.into_iter().zip(types).zip(values) {
-            match (name, place, value) {
-                (Some(name), _, value) => {
-                    let local = self.declare_variable(&name, ty)?;
-                    output.push(hir::Statement::Declare(local, value));
-                }
-                (None, Some(place), Some(value)) => store(place, value, output),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Checks the value for `_`, which can be a constant string as well.
-    fn discarded(&mut self, value: Operand) -> Result<Operand> {
-        let ty = value.ty.default();
-        self.assignable(value, ty, "assignment")
-    }
-
-    /// Finds the variable to assign, which does not count as using it.
-    fn place(&mut self, target: &ast::Expression) -> Result<Place> {
-        let position = target.position;
-        match &target.kind {
-            ast::ExpressionKind::Group(inner) => self.place(inner),
-            ast::ExpressionKind::Name(name) if name == "_" => Ok(Place::Blank),
-            ast::ExpressionKind::Name(name) => match self.lookup(name) {
-                Some(Entity::Variable(local, ty)) => Ok(Place::Variable(local, ty)),
-                Some(_) => position.semantic(format!("cannot assign to {name}")),
-                None => self.unknown(name, position),
-            },
-            _ => position.semantic("cannot assign to this expression"),
-        }
-    }
-
-    fn assign(
-        &mut self,
-        places: &[Place],
-        values: &[ast::Expression],
-        output: &mut Vec<hir::Statement>,
-    ) -> Result<()> {
-        let mut converted = Vec::new();
-        for (value, place) in values.iter().zip(places) {
-            let value = self.expression(value)?;
-            converted.push(match *place {
-                Place::Variable(_, ty) => self.assignable(value, ty, "assignment")?,
-                Place::Blank => self.discarded(value)?,
-            });
-        }
-        let values = self.all_values(converted, output);
-        for (&place, value) in places.iter().zip(values) {
-            if let Some(value) = value {
-                store(place, value, output);
-            }
-        }
-        Ok(())
-    }
-
-    /// Evaluates several values before any of them is stored. There is none for a constant
-    /// string.
-    fn all_values(
-        &mut self,
-        values: Vec<Operand>,
-        output: &mut Vec<hir::Statement>,
-    ) -> Vec<Option<hir::Expression>> {
-        let is_single = values.len() == 1;
-        let mut results = Vec::new();
-        for value in values {
-            if value.ty == GoType::String {
-                results.push(None);
-                continue;
-            }
-            let value = value_of(value);
-            results.push(Some(if is_single {
-                value
-            } else {
-                self.keep(value, output)
-            }));
-        }
-        results
-    }
-
-    /// Evaluates an expression now, and returns one for its value that has no effects.
-    pub(crate) fn keep(
-        &mut self,
-        value: hir::Expression,
-        output: &mut Vec<hir::Statement>,
-    ) -> hir::Expression {
-        let (ty, location) = (value.ty, value.location);
-        let ((ExpressionKind::Constant(_), _) | (_, None)) = (&value.kind, ty) else {
-            let local = self.temporary(ty.unwrap_or(Type::Bool));
-            output.push(hir::Statement::Declare(local, Some(value)));
-            return hir::Expression {
-                ty,
-                kind: ExpressionKind::Local(local),
-                location,
-            };
-        };
-        value
+        Ok(names)
     }
 
     // Calls
@@ -320,22 +289,35 @@ impl Checker<'_> {
         while let ast::ExpressionKind::Group(inner) = &call.kind {
             call = inner;
         }
-        if let ast::ExpressionKind::Call(callee, arguments) = &call.kind {
+        if let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind {
             if let Some(name) = self.format_function(callee)? {
                 if name != "Println" {
                     let feature = format!("`fmt.{name}`");
                     return callee.position.unsupported(feature);
                 }
+                if *is_spread {
+                    return call.position.unsupported("`...` with `fmt.Println`");
+                }
                 return self.print_line(call.position, arguments, output);
             }
             if let Some(index) = self.called_function(callee)? {
-                let call = self.call(call.position, index, arguments)?;
+                let call = self.call(call.position, index, arguments, *is_spread)?;
                 output.push(hir::Statement::Expression(call));
                 return Ok(());
             }
         }
         let operand = self.expression(value)?;
-        let message = format!("a value of type {} is not used", operand.ty);
+        if let ast::ExpressionKind::Call(callee, ..) = &call.kind
+            && let ast::ExpressionKind::Name(name) = &callee.kind
+            && let Some(Entity::Builtin(Builtin::Copy)) = self.lookup(name)
+        {
+            output.push(hir::Statement::Expression(value_of(operand)));
+            return Ok(());
+        }
+        let message = format!(
+            "a value of type {} is not used",
+            self.types.name(operand.ty)
+        );
         value.position.semantic(message)
     }
 
@@ -347,12 +329,14 @@ impl Checker<'_> {
     ) -> Result<()> {
         // All arguments are evaluated before anything is printed.
         let mut values = Vec::new();
-        for argument in arguments {
-            let value = self.expression(argument)?;
+        for value in self.operands(arguments)? {
             let ty = value.ty.default();
             let mut value = self.assignable(value, ty, "argument to fmt.Println")?;
-            if let OperandKind::Value(expression) = value.kind {
-                value.kind = OperandKind::Value(self.keep(expression, output));
+            if ty == GoType::Nil {
+                value.kind = OperandKind::Constant(Value::Text(b"<nil>".to_vec()));
+            } else if !value.is_constant() {
+                let parts = self.detach(value, output);
+                value = self.operand(ty, parts);
             }
             values.push(value);
         }
@@ -369,7 +353,9 @@ impl Checker<'_> {
                 }
                 _ => {
                     print_text(position, &mut text, output);
-                    output.push(print_value(position, value));
+                    let ty = value.ty;
+                    let parts = self.parts_of(value);
+                    self.print_parts(ty, parts, output);
                 }
             }
         }
@@ -384,31 +370,64 @@ impl Checker<'_> {
         values: &[ast::Expression],
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
-        let value = match (self.result, values) {
-            (None, []) => None,
-            (Some(ty), [value]) => {
-                let value = self.expression(value)?;
-                Some(value_of(self.assignable(value, ty, "return statement")?))
+        let types = self.frame.results.clone();
+        let variables = self.frame.result_variables.clone();
+        let mut parts = Vec::new();
+        if values.is_empty() && !types.is_empty() {
+            if variables.is_empty() {
+                return position.semantic("not enough return values");
             }
-            (Some(ty), []) => {
-                let Some((name, local)) = self.result_variable.clone() else {
-                    return position.semantic("not enough return values");
-                };
+            for ((name, local), ty) in variables.into_iter().zip(types) {
                 if name != "_"
                     && !matches!(self.lookup(&name), Some(Entity::Variable(found, _)) if found == local)
                 {
                     let message = format!("result parameter {name} not in scope at return");
                     return position.semantic(message);
                 }
-                Some(hir::Expression {
-                    ty: Some(ty.nir()),
-                    kind: ExpressionKind::Local(local),
-                    location: None,
-                })
+                let result = Operand {
+                    is_addressable: true,
+                    ..{
+                        let parts = self.local_parts(local, ty);
+                        self.operand(ty, parts)
+                    }
+                };
+                parts.extend(self.detach(result, output));
             }
-            _ => return position.semantic("too many return values"),
-        };
-        output.push(hir::Statement::Return(value));
+        } else {
+            let values = self.operands(values)?;
+            if values.len() != types.len() {
+                let what = if values.len() < types.len() {
+                    "not enough"
+                } else {
+                    "too many"
+                };
+                return position.semantic(format!("{what} return values"));
+            }
+            let mut converted = Vec::new();
+            for (value, ty) in values.into_iter().zip(types) {
+                converted.push(self.assignable(value, ty, "return statement")?);
+            }
+            for value in self.all_parts(converted, output) {
+                parts.extend(value);
+            }
+        }
+        if parts.len() > 1 {
+            // Nothing may happen between assigning the global variables and returning.
+            let kept = parts.into_iter().map(|part| self.keep(part, output));
+            parts = kept.collect();
+        }
+        let mut parts = parts.into_iter();
+        let first = parts.next();
+        for (index, part) in parts.enumerate() {
+            let ty = part.ty;
+            let global = self.result_global(index + 1, ty.unwrap_or(Type::I64));
+            output.push(hir::Statement::Expression(hir::Expression {
+                ty,
+                kind: ExpressionKind::AssignGlobal(global, Box::new(part)),
+                location: None,
+            }));
+        }
+        output.push(hir::Statement::Return(first));
         Ok(())
     }
 
@@ -417,7 +436,10 @@ impl Checker<'_> {
     fn condition(&mut self, condition: &ast::Expression) -> Result<hir::Expression> {
         let value = self.expression(condition)?;
         if value.ty != GoType::Bool {
-            let message = format!("a condition of type {} must be boolean", value.ty);
+            let message = format!(
+                "a condition of type {} must be boolean",
+                self.types.name(value.ty)
+            );
             return condition.position.semantic(message);
         }
         Ok(value_of(value))
@@ -428,7 +450,7 @@ impl Checker<'_> {
         statement: &ast::If,
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
-        self.scopes.push(HashMap::new());
+        self.frame.scopes.push(HashMap::new());
         let mut statements = Vec::new();
         if let Some(init) = &statement.init {
             self.statement(init, None, &mut statements)?;
@@ -439,7 +461,7 @@ impl Checker<'_> {
         if let Some(otherwise) = &statement.otherwise {
             self.statement(otherwise, None, &mut else_body)?;
         }
-        self.scopes.pop();
+        self.frame.scopes.pop();
         statements.push(hir::Statement::If {
             condition,
             then_body,
@@ -455,9 +477,15 @@ impl Checker<'_> {
         label: Option<&str>,
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
-        self.scopes.push(HashMap::new());
+        self.frame.scopes.push(HashMap::new());
         let mut statements = Vec::new();
         if let Some(init) = &statement.init {
+            if let StatementKind::Range(range) = &init.kind {
+                self.range_statement(range, &statement.body, label, &mut statements)?;
+                self.frame.scopes.pop();
+                output.push(hir::Statement::Block(statements));
+                return Ok(());
+            }
             self.statement(init, None, &mut statements)?;
         }
         let condition = statement.condition.as_ref();
@@ -468,14 +496,14 @@ impl Checker<'_> {
             self.statement(post, None, &mut update)?;
         }
         let id = self.new_loop();
-        self.targets.push(Target {
+        self.frame.targets.push(Target {
             id,
             label: label.map(str::to_owned),
             is_loop: true,
         });
         let body = self.block(&statement.body)?;
-        self.targets.pop();
-        self.scopes.pop();
+        self.frame.targets.pop();
+        self.frame.scopes.pop();
         statements.push(hir::Statement::Loop(hir::Loop {
             id,
             condition,
@@ -484,6 +512,162 @@ impl Checker<'_> {
             update,
         }));
         output.push(hir::Statement::Block(statements));
+        Ok(())
+    }
+
+    /// Runs statements for each number, element or character.
+    fn range_statement(
+        &mut self,
+        range: &ast::Range,
+        body: &[ast::Statement],
+        label: Option<&str>,
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<()> {
+        let position = range.value.position;
+        let mut value = self.expression(&range.value)?;
+        let ty = value.ty;
+        let [key_target, value_target] = [0, 1].map(|index| {
+            let target = range.targets.get(index);
+            target
+                .filter(|target| !matches!(&target.kind, ast::ExpressionKind::Name(n) if n == "_"))
+        });
+        if range.targets.len() > 2 {
+            let position = range.targets[2].position;
+            return position.semantic("range clause permits at most two iteration variables");
+        }
+        let element = self.types.element(ty);
+        if element.is_none() && (!ty.is_integer() && !ty.is_untyped()) {
+            let ty = self.types.name(ty);
+            return position.semantic(format!("cannot range over a value of type {ty}"));
+        }
+        if element.is_none() && range.targets.len() > 1 {
+            let message = "range over a number permits only one iteration variable";
+            return range.targets[1].position.semantic(message);
+        }
+
+        // What is counted up to, and the parts of the list.
+        let mut key_ty = GoType::Int;
+        let mut parts = Vec::new();
+        let end = if element.is_some() {
+            if self.types.length(ty).is_some() && value_target.is_none() {
+                // Only the length matters, so nothing is copied.
+                value.is_addressable = false;
+            }
+            // Elements of slices can change during the loop, but not those of arrays.
+            parts = self.detach(value, output);
+            match self.types.length(ty) {
+                Some(length) => int(length),
+                None => parts[2].clone(),
+            }
+        } else {
+            key_ty = ty.default();
+            if ty.is_untyped()
+                && !range.is_definition
+                && let Some(target) = key_target
+            {
+                // The number gets the type of the variable.
+                let place = self.place(target, false, &mut Vec::new())?;
+                key_ty = place.ty().unwrap_or(key_ty);
+            }
+            let value = self.assignable(value, key_ty, "range clause")?;
+            if !key_ty.is_integer() {
+                return position.semantic(format!("cannot range over a value of type {key_ty}"));
+            }
+            self.keep(value_of(value), output)
+        };
+
+        let count_ty = key_ty.nir();
+        let one = constant(key_ty.constant(&1.into()));
+        let key = self.temporary(count_ty);
+        let zero = constant(key_ty.constant(&0.into()));
+        output.push(hir::Statement::Declare(key, Some(zero)));
+        let key_value = local(key, count_ty);
+        let next = self.temporary(count_ty);
+        if ty == GoType::String {
+            output.push(hir::Statement::Declare(next, None));
+        }
+
+        let id = self.new_loop();
+        self.frame.targets.push(Target {
+            id,
+            label: label.map(str::to_owned),
+            is_loop: true,
+        });
+        self.frame.scopes.push(HashMap::new());
+        let mut statements = Vec::new();
+        let mut current = vec![self.operand(key_ty, vec![key_value.clone()])];
+        if ty == GoType::String {
+            let (character, after) = self.decode(&parts, key_value.clone(), &mut statements);
+            statements.push(assign(next, after));
+            current.push(self.operand(GoType::Int32, vec![character]));
+        } else if let (Some(element), Some(_)) = (element, value_target) {
+            let start = match self.types.length(ty) {
+                Some(_) => int(0),
+                None => parts[1].clone(),
+            };
+            let index = add(start, key_value.clone());
+            let array = parts[0].clone();
+            let parts = self.element(array, index, element, &mut statements);
+            current.push(Operand {
+                is_addressable: true,
+                ..self.operand(element, parts)
+            });
+        }
+        let mut new = Vec::new();
+        for (target, value) in [key_target, value_target].into_iter().zip(current) {
+            let Some(target) = target else {
+                continue;
+            };
+            if !range.is_definition {
+                let place = self.place(target, false, &mut statements)?;
+                let ty = place.ty().unwrap_or(value.ty);
+                let value = self.assignable(value, ty, "range clause")?;
+                let parts = self.by_value(value);
+                self.store(place, parts, &mut statements);
+                continue;
+            }
+            let ast::ExpressionKind::Name(text) = &target.kind else {
+                return target.position.semantic("non-name on left side of :=");
+            };
+            let name = ast::Name {
+                text: text.clone(),
+                position: target.position,
+            };
+            if new.contains(&name.text) {
+                let message = format!("{text} repeated on left side of :=");
+                return target.position.semantic(message);
+            }
+            new.push(name.text.clone());
+            let ty = value.ty;
+            let parts = self.by_value(value);
+            let variable = self.declare_variable(&name, ty)?;
+            declare_parts(variable, parts, &mut statements);
+        }
+        if range.is_definition && new.is_empty() {
+            return position.semantic("no new variables on left side of :=");
+        }
+        statements.push(hir::Statement::Block(self.block(body)?));
+        self.frame.scopes.pop();
+        self.frame.targets.pop();
+
+        let update = if ty == GoType::String {
+            assign(key, local(next, count_ty))
+        } else {
+            let sum = crate::helpers::binary(neon_nir::BinaryOp::Add, key_value.clone(), one);
+            assign(key, sum)
+        };
+        let predicate = if key_ty.is_unsigned() {
+            IntPredicate::Ult
+        } else {
+            IntPredicate::Slt
+        };
+        output.push(hir::Statement::Loop(hir::Loop {
+            id,
+            condition: Some(compare(predicate, key_value, end)),
+            is_condition_last: false,
+            body: statements,
+            update: vec![update],
+        }));
         Ok(())
     }
 
@@ -496,19 +680,19 @@ impl Checker<'_> {
     ) -> Result<LoopId> {
         let word = if is_continue { "continue" } else { "break" };
         let Some(label) = label else {
-            let mut targets = self.targets.iter().rev();
+            let mut targets = self.frame.targets.iter().rev();
             return match targets.find(|target| target.is_loop || !is_continue) {
                 Some(target) => Ok(target.id),
                 None if is_continue => position.semantic("continue is not in a loop"),
                 None => position.semantic("break is not in a loop or switch"),
             };
         };
-        let Some((_, is_used)) = self.labels.get_mut(&label.text) else {
+        let Some((_, is_used)) = self.frame.labels.get_mut(&label.text) else {
             let message = format!("{word} label not defined: {}", label.text);
             return label.position.semantic(message);
         };
         *is_used = true;
-        let mut targets = self.targets.iter().rev();
+        let mut targets = self.frame.targets.iter().rev();
         match targets.find(|target| target.label.as_ref() == Some(&label.text)) {
             Some(target) if target.is_loop || !is_continue => Ok(target.id),
             _ => {
@@ -524,7 +708,7 @@ impl Checker<'_> {
         label: Option<&str>,
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
-        self.scopes.push(HashMap::new());
+        self.frame.scopes.push(HashMap::new());
         let mut statements = Vec::new();
         if let Some(init) = &statement.init {
             self.statement(init, None, &mut statements)?;
@@ -532,9 +716,11 @@ impl Checker<'_> {
         let mut tag = None;
         if let Some(value) = &statement.tag {
             let value = self.expression(value)?;
-            let mut value = self.discarded(value)?;
-            if let OperandKind::Value(expression) = value.kind {
-                value.kind = OperandKind::Value(self.keep(expression, &mut statements));
+            let mut value = self.stored(value)?;
+            if !value.is_constant() {
+                let ty = value.ty;
+                let parts = self.detach(value, &mut statements);
+                value = self.operand(ty, parts);
             }
             tag = Some(value);
         }
@@ -559,7 +745,7 @@ impl Checker<'_> {
         };
 
         let id = self.new_loop();
-        self.targets.push(Target {
+        self.frame.targets.push(Target {
             id,
             label: label.map(str::to_owned),
             is_loop: false,
@@ -588,8 +774,8 @@ impl Checker<'_> {
                 body,
             });
         }
-        self.targets.pop();
-        self.scopes.pop();
+        self.frame.targets.pop();
+        self.frame.scopes.pop();
         statements.push(hir::Statement::Switch(hir::Switch {
             id,
             value,
@@ -701,37 +887,6 @@ fn constant_labels(cases: &[Case]) -> Option<Vec<Vec<Constant>>> {
     cases.iter().map(labels).collect()
 }
 
-fn check_values(position: Position, targets: usize, values: usize) -> Result<()> {
-    if targets == values {
-        return Ok(());
-    }
-    let message = format!("assignment mismatch: {targets} on the left but {values} on the right");
-    position.semantic(message)
-}
-
-fn constant(constant: Constant) -> hir::Expression {
-    hir::Expression {
-        ty: Some(constant.ty()),
-        kind: ExpressionKind::Constant(constant),
-        location: None,
-    }
-}
-
-fn assign(local: LocalId, value: hir::Expression) -> hir::Statement {
-    hir::Statement::Expression(hir::Expression {
-        ty: value.ty,
-        location: value.location,
-        kind: ExpressionKind::Assign(local, Box::new(value)),
-    })
-}
-
-fn store(place: Place, value: hir::Expression, output: &mut Vec<hir::Statement>) {
-    output.push(match place {
-        Place::Variable(local, _) => assign(local, value),
-        Place::Blank => hir::Statement::Expression(value),
-    });
-}
-
 /// Calls a runtime function that returns nothing.
 pub(crate) fn runtime_call(
     position: Position,
@@ -765,9 +920,7 @@ fn print_text(position: Position, text: &mut Vec<u8>, output: &mut Vec<hir::Stat
     }
 }
 
-fn print_value(position: Position, value: Operand) -> hir::Statement {
-    let ty = value.ty;
-    let mut value = value_of(value);
+pub(crate) fn print_scalar(ty: GoType, mut value: hir::Expression) -> hir::Statement {
     let (function, op, target) = match ty {
         GoType::Bool => (
             &runtime::PRINT_BOOL,
@@ -793,7 +946,7 @@ fn print_value(position: Position, value: Operand) -> hir::Statement {
             location: None,
         };
     }
-    runtime_call(position, function, vec![value])
+    crate::lists::statement(ExpressionKind::RuntimeCall(function, vec![value]))
 }
 
 /// Whether control never reaches the end of statements, by the rules of the language.
@@ -814,7 +967,11 @@ fn terminates(statement: &ast::Statement, label: Option<&str>) -> bool {
                 && otherwise.is_some_and(|otherwise| terminates(otherwise, None))
         }
         StatementKind::For(statement) => {
-            statement.condition.is_none() && !has_break(&statement.body, label, true)
+            let is_range = statement
+                .init
+                .as_ref()
+                .is_some_and(|init| matches!(init.kind, StatementKind::Range(_)));
+            !is_range && statement.condition.is_none() && !has_break(&statement.body, label, true)
         }
         StatementKind::Switch(statement) => {
             let mut clauses = statement.clauses.iter();

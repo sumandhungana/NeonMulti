@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Clause, ConstantSource, ConstantSpec, Expression, ExpressionKind, File, For,
-    Function, If, Import, Literal, Name, Parameter, Statement, StatementKind, Switch, UnaryOp,
-    VariableSpec,
+    BinaryOp, Clause, ConstantSource, ConstantSpec, Element, ElementValue, Expression,
+    ExpressionKind, File, For, Function, If, Import, Literal, Name, Parameter, Range, Statement,
+    StatementKind, Switch, Type, TypeKind, UnaryOp, VariableSpec,
 };
 use crate::error::{GoError, Position};
 use crate::lexer::{Token, TokenKind};
@@ -184,6 +184,7 @@ impl Parser {
         let mut file = File {
             imports: Vec::new(),
             constants: Vec::new(),
+            variables: Vec::new(),
             functions: Vec::new(),
         };
         let mut may_import = true;
@@ -203,7 +204,7 @@ impl Parser {
                 }
                 "const" => file.constants.extend(self.constants()?),
                 "func" => file.functions.push(self.function()?),
-                "var" => return position.unsupported("package variables"),
+                "var" => file.variables.extend(self.variables()?),
                 "type" => return position.unsupported("type declarations"),
                 _ => {
                     return position.syntax("non-declaration statement outside function body");
@@ -262,7 +263,7 @@ impl Parser {
     }
 
     /// Parses a type unless there is `=` or the end of the declaration.
-    fn optional_type(&mut self) -> Result<Option<Name>> {
+    fn optional_type(&mut self) -> Result<Option<Type>> {
         if self.at("=") || self.at(")") || self.at_statement_end() {
             Ok(None)
         } else {
@@ -319,20 +320,15 @@ impl Parser {
         if self.at("[") {
             return self.position().unsupported("generic functions");
         }
-        let parameters = self.parameters()?;
-        let position = self.position();
-        let mut results = if self.at("(") {
-            self.parameters()?
+        let (parameters, is_variadic) = self.parameters(true)?;
+        let results = if self.at("(") {
+            self.parameters(false)?.0
         } else if self.at("{") || self.at_statement_end() {
             Vec::new()
         } else {
             let ty = self.ty()?;
             vec![Parameter { name: None, ty }]
         };
-        let result = results.pop();
-        if !results.is_empty() {
-            return position.unsupported("functions with several results");
-        }
         if !self.at("{") {
             return name.position.syntax("missing function body");
         }
@@ -340,24 +336,36 @@ impl Parser {
         Ok(Function {
             name,
             parameters,
-            result,
+            is_variadic,
+            results,
             body,
             end,
         })
     }
 
-    /// Parses `(a, b int, c bool)` or `(int, bool)`.
-    fn parameters(&mut self) -> Result<Vec<Parameter>> {
+    /// Parses `(a, b int, c bool)` or `(int, bool)`. Returns whether the last one is written
+    /// with `...`.
+    fn parameters(&mut self, may_be_variadic: bool) -> Result<(Vec<Parameter>, bool)> {
         self.expect("(")?;
         // Each with the type that follows. Without one, it can be a name or a type itself.
-        let mut entries: Vec<(Name, Option<Name>)> = Vec::new();
+        let mut entries: Vec<(Type, Option<Type>)> = Vec::new();
+        let mut is_variadic = false;
         while !self.eat(")") {
-            let first = self.ty()?;
+            if is_variadic {
+                return self
+                    .position()
+                    .syntax("can only use ... with final parameter in list");
+            }
+            let first = self.parameter_type(&mut is_variadic)?;
             let ty = if self.at(",") || self.at(")") {
                 None
             } else {
-                Some(self.ty()?)
+                Some(self.parameter_type(&mut is_variadic)?)
             };
+            if is_variadic && !may_be_variadic {
+                let position = first.position;
+                return position.syntax("can only use ... with final parameter in list");
+            }
             entries.push((first, ty));
             if !self.at(")") {
                 self.expect(",")?;
@@ -365,7 +373,8 @@ impl Parser {
         }
         if entries.iter().all(|(_, ty)| ty.is_none()) {
             let types = entries.into_iter();
-            return Ok(types.map(|(ty, _)| Parameter { name: None, ty }).collect());
+            let parameters = types.map(|(ty, _)| Parameter { name: None, ty }).collect();
+            return Ok((parameters, is_variadic));
         }
         let mut parameters = Vec::new();
         let mut ty = None;
@@ -374,14 +383,58 @@ impl Parser {
             let Some(ty) = ty.clone() else {
                 return name.position.syntax("mixed named and unnamed parameters");
             };
-            let name = Some(name);
+            let TypeKind::Name(text) = name.kind else {
+                return name.position.syntax("mixed named and unnamed parameters");
+            };
+            let name = Some(Name {
+                text,
+                position: name.position,
+            });
             parameters.push(Parameter { name, ty });
         }
         parameters.reverse();
-        Ok(parameters)
+        Ok((parameters, is_variadic))
     }
 
-    fn ty(&mut self) -> Result<Name> {
+    /// Parses a type that may follow `...`, which makes it that of a slice.
+    fn parameter_type(&mut self, is_variadic: &mut bool) -> Result<Type> {
+        let position = self.position();
+        if !self.eat("...") {
+            let following = self.tokens.get(self.next + 1).map(|token| &token.kind);
+            // This may be a name, which an array or slice can follow.
+            if let TokenKind::Identifier(_) = self.token().kind
+                && following == Some(&TokenKind::Symbol("["))
+            {
+                let kind = TypeKind::Name(self.name()?.text);
+                return Ok(Type { position, kind });
+            }
+            return self.ty();
+        }
+        *is_variadic = true;
+        let kind = TypeKind::Slice(Rc::new(self.ty()?));
+        Ok(Type { position, kind })
+    }
+
+    fn ty(&mut self) -> Result<Type> {
+        self.nested(Self::type_kind)
+    }
+
+    /// Parses the element type after `[length]`, where the length may be missing.
+    fn list_type(&mut self) -> Result<TypeKind> {
+        self.expect("[")?;
+        if self.eat("]") {
+            return Ok(TypeKind::Slice(Rc::new(self.ty()?)));
+        }
+        let length = if self.eat("...") {
+            None
+        } else {
+            Some(Rc::new(self.expression()?))
+        };
+        self.expect("]")?;
+        Ok(TypeKind::Array(length, Rc::new(self.ty()?)))
+    }
+
+    fn type_kind(&mut self) -> Result<Type> {
         let position = self.position();
         let what = match self.token().kind {
             TokenKind::Identifier(_) => {
@@ -392,11 +445,14 @@ impl Parser {
                 if self.at("[") {
                     return position.unsupported("generic types");
                 }
-                return Ok(name);
+                let kind = TypeKind::Name(name.text);
+                return Ok(Type { position, kind });
+            }
+            TokenKind::Symbol("[") => {
+                let kind = self.list_type()?;
+                return Ok(Type { position, kind });
             }
             TokenKind::Symbol("*") => "pointers",
-            TokenKind::Symbol("[") => "arrays and slices",
-            TokenKind::Symbol("...") => "functions with a variable number of arguments",
             TokenKind::Symbol("(") => "types in parentheses",
             TokenKind::Symbol("<-") | TokenKind::Keyword("chan") => "channels",
             TokenKind::Keyword("func") => "functions as values",
@@ -449,14 +505,14 @@ impl Parser {
                 let kind = StatementKind::Block(self.block()?.0);
                 return Ok(Statement { position, kind });
             }
-            let statement = self.simple_statement()?;
+            let statement = self.simple_statement(false)?;
             return self.label(statement);
         };
         if matches!(
             keyword,
             "func" | "struct" | "map" | "chan" | "interface" | "range"
         ) {
-            return self.simple_statement();
+            return self.simple_statement(false);
         }
         self.advance();
         let kind = match keyword {
@@ -521,18 +577,28 @@ impl Parser {
         })
     }
 
-    /// Parses an expression, an assignment or a short declaration.
-    fn simple_statement(&mut self) -> Result<Statement> {
+    /// Parses an expression, an assignment or a short declaration, or the part of a `for`
+    /// statement with `range` if there may be one.
+    fn simple_statement(&mut self, may_be_range: bool) -> Result<Statement> {
         let position = self.position();
-        if self.at_keyword("range") {
-            return position.unsupported("`range`");
+        let range = |targets, is_definition, value| {
+            StatementKind::Range(Box::new(Range {
+                targets,
+                is_definition,
+                value,
+            }))
+        };
+        if may_be_range && self.eat_keyword("range") {
+            let kind = range(Vec::new(), false, self.expression()?);
+            return Ok(Statement { position, kind });
         }
         let mut targets = self.expressions()?;
         let is_definition = self.at(":=");
         if is_definition || self.at("=") {
             self.advance();
-            if self.at_keyword("range") {
-                return self.position().unsupported("`range`");
+            if may_be_range && self.eat_keyword("range") {
+                let kind = range(targets, is_definition, self.expression()?);
+                return Ok(Statement { position, kind });
             }
             let values = self.expressions()?;
             let kind = if is_definition {
@@ -574,7 +640,7 @@ impl Parser {
     fn header(&mut self) -> Result<(Option<Statement>, Option<Expression>)> {
         let mut first = None;
         if !self.at("{") && !self.at_statement_end() {
-            first = Some(self.simple_statement()?);
+            first = Some(self.simple_statement(false)?);
         }
         if !self.at_statement_end() {
             return Ok((None, first.map(as_value).transpose()?));
@@ -583,7 +649,7 @@ impl Parser {
         if self.at("{") {
             return Ok((first, None));
         }
-        let value = as_value(self.simple_statement()?)?;
+        let value = as_value(self.simple_statement(false)?)?;
         Ok((first, Some(value)))
     }
 
@@ -614,9 +680,11 @@ impl Parser {
         let mut condition = None;
         let mut post = None;
         if !self.at("{") && !self.at_statement_end() {
-            init = Some(self.simple_statement()?);
+            init = Some(self.simple_statement(true)?);
         }
-        if self.at("{") {
+        if let Some(StatementKind::Range(_)) = init.as_ref().map(|init| &init.kind) {
+            // Nothing but the body follows.
+        } else if self.at("{") {
             // `for condition { }`
             condition = init.take().map(as_value).transpose()?;
         } else {
@@ -628,14 +696,14 @@ impl Parser {
                 return self.position().syntax("expected for loop condition");
             }
             if !self.at_statement_end() {
-                condition = Some(as_value(self.simple_statement()?)?);
+                condition = Some(as_value(self.simple_statement(false)?)?);
             }
             if !self.at_statement_end() {
                 return self.unexpected("`;`");
             }
             self.advance();
             if !self.at("{") {
-                let statement = self.simple_statement()?;
+                let statement = self.simple_statement(false)?;
                 if matches!(statement.kind, StatementKind::Define(..)) {
                     let position = statement.position;
                     return position.syntax("cannot declare in post statement of for loop");
@@ -748,27 +816,93 @@ impl Parser {
                 ExpressionKind::Select(Box::new(value), name.text)
             } else if self.eat("(") {
                 let mut arguments = Vec::new();
+                let mut is_spread = false;
                 while !self.eat(")") {
                     let argument = self.expression()?;
                     height = height.max(argument.height);
                     arguments.push(argument);
-                    if self.at("...") {
-                        return self
-                            .position()
-                            .unsupported("functions with a variable number of arguments");
-                    }
+                    is_spread = self.eat("...");
                     if !self.at(")") {
                         self.expect(",")?;
+                        if is_spread && !self.at(")") {
+                            return self.unexpected("`)`");
+                        }
                     }
                 }
-                ExpressionKind::Call(Box::new(value), arguments)
-            } else if self.at("[") {
-                return position.unsupported("indexing");
+                ExpressionKind::Call(Box::new(value), arguments, is_spread)
+            } else if self.eat("[") {
+                let kind = self.index(value)?;
+                height = height.max(match &kind {
+                    ExpressionKind::Index(_, index) => index.height,
+                    ExpressionKind::Slice(_, bounds) => {
+                        let heights = bounds.iter().flatten().map(|bound| bound.height);
+                        heights.max().unwrap_or(0)
+                    }
+                    _ => 0,
+                });
+                kind
             } else {
                 return Ok(value);
             };
             value = expression(start, kind, height)?;
         }
+    }
+
+    /// Parses what follows `[` after a value.
+    fn index(&mut self, value: Expression) -> Result<ExpressionKind> {
+        let mut bounds = [None, None, None];
+        let mut colons = 0;
+        loop {
+            if !self.at(":") && !self.at("]") {
+                bounds[colons] = Some(Box::new(self.expression()?));
+            }
+            if colons == 2 || !self.eat(":") {
+                break;
+            }
+            colons += 1;
+        }
+        let position = self.position();
+        self.expect("]")?;
+        let value = Box::new(value);
+        match (colons, bounds) {
+            (0, [Some(index), ..]) => Ok(ExpressionKind::Index(value, index)),
+            (0, _) => position.syntax("expected operand"),
+            (2, [_, None, _]) => position.syntax("middle index required in 3-index slice"),
+            (2, [_, _, None]) => position.syntax("final index required in 3-index slice"),
+            (_, bounds) => Ok(ExpressionKind::Slice(value, bounds)),
+        }
+    }
+
+    /// Parses the elements of a composite literal in braces.
+    fn elements(&mut self) -> Result<Vec<Element>> {
+        self.expect("{")?;
+        let mut elements = Vec::new();
+        while !self.eat("}") {
+            let mut key = None;
+            let mut value = self.element_value()?;
+            if self.at(":") {
+                let ElementValue::Expression(index) = value else {
+                    return self.unexpected("`,` or `}`");
+                };
+                self.advance();
+                key = Some(index);
+                value = self.element_value()?;
+            }
+            elements.push(Element { key, value });
+            if !self.at("}") {
+                self.expect(",")?;
+            }
+        }
+        Ok(elements)
+    }
+
+    fn element_value(&mut self) -> Result<ElementValue> {
+        let position = self.position();
+        if self.at("{") {
+            let elements = self.nested(Self::elements)?;
+            return Ok(ElementValue::Elements(position, elements));
+        }
+        self.expression().map(ElementValue::Expression)
     }
 
     fn operand(&mut self) -> Result<Expression> {
@@ -785,15 +919,31 @@ impl Parser {
             }
             TokenKind::Symbol("[")
             | TokenKind::Keyword("chan" | "func" | "interface" | "map" | "struct") => {
-                // Reports what is not supported.
-                self.ty()?;
-                return self.unexpected("an expression");
+                // This reports the types that are not supported.
+                let ty = self.ty()?;
+                if self.at("{") {
+                    let elements = self.nested(Self::elements)?;
+                    let height = elements.iter().map(element_height).max().unwrap_or(0);
+                    return expression(position, ExpressionKind::Composite(ty, elements), height);
+                }
+                return expression(position, ExpressionKind::Type(ty), 0);
             }
             _ => return self.unexpected("an expression"),
         };
         self.advance();
         expression(position, kind, 0)
     }
+}
+
+fn element_height(element: &Element) -> usize {
+    let key = element.key.as_ref().map_or(0, |key| key.height);
+    let value = match &element.value {
+        ElementValue::Expression(value) => value.height,
+        ElementValue::Elements(_, elements) => {
+            1 + elements.iter().map(element_height).max().unwrap_or(0)
+        }
+    };
+    key.max(value)
 }
 
 /// Creates an expression, given the greatest height of its parts.

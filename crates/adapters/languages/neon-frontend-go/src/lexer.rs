@@ -89,10 +89,14 @@ const SYMBOLS: &[&str] = &[
 ];
 
 /// Splits source code into tokens. The last one is always [`TokenKind::End`].
-pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, GoError> {
+pub(crate) fn tokenize(source: &str, is_library: bool) -> Result<Vec<Token>, GoError> {
     let mut lexer = Lexer {
         rest: source.strip_prefix('\u{feff}').unwrap_or(source),
-        position: Position { line: 1, column: 1 },
+        position: Position {
+            line: 1,
+            column: 1,
+            is_library,
+        },
     };
     let mut tokens: Vec<Token> = Vec::new();
     loop {
@@ -417,7 +421,7 @@ mod tests {
     use super::*;
 
     fn kinds(source: &str) -> Vec<TokenKind> {
-        let tokens = tokenize(source).unwrap();
+        let tokens = tokenize(source, false).unwrap();
         tokens.into_iter().map(|token| token.kind).collect()
     }
 
@@ -497,7 +501,11 @@ mod tests {
             ("/* a", "comment not terminated"),
             ("a # b", "invalid character '#'"),
         ] {
-            assert_eq!(tokenize(source).unwrap_err().message, message, "{source}");
+            assert_eq!(
+                tokenize(source, false).unwrap_err().message,
+                message,
+                "{source}"
+            );
         }
     }
 }
