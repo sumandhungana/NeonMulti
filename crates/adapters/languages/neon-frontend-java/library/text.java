@@ -956,6 +956,8 @@ final class Matcher {
 
 interface AutoCloseable { void close() throws Exception; }
 interface Closeable extends AutoCloseable { void close() throws IOException; }
+interface Flushable { void flush() throws IOException; }
+interface Serializable { }
 
 class PrintStream {
     private final boolean isError;
@@ -1016,22 +1018,159 @@ class InputStream implements Closeable {
 }
 
 abstract class Reader implements Closeable {
-    abstract String $line();
-    public void close() throws IOException { }
+    protected Reader() { }
+    public int read() throws IOException {
+        char[] one = new char[1];
+        return read(one, 0, 1) == -1 ? -1 : one[0];
+    }
+    public int read(char[] target) throws IOException { return read(target, 0, target.length); }
+    public abstract int read(char[] target, int start, int count) throws IOException;
+    public abstract void close() throws IOException;
+    public boolean ready() throws IOException { return false; }
+    public long skip(long count) throws IOException {
+        if (count < 0) throw new IllegalArgumentException("skip value is negative");
+        long skipped = 0;
+        while (skipped < count && read() != -1) skipped++;
+        return skipped;
+    }
+    // Some of the text that follows, with all of a line, or null at the end.
+    String $line() throws IOException {
+        StringBuilder line = new StringBuilder();
+        while (true) {
+            int next = read();
+            if (next == -1) return line.length() == 0 ? null : line.toString();
+            line.append((char) next);
+            if (next == '\n') return line.toString();
+        }
+    }
+    static void $check(int length, int start, int count) {
+        if (start < 0 || count < 0 || start > length - count) {
+            throw new IndexOutOfBoundsException("Range [" + start + ", " + start + " + " + count
+                    + ") out of bounds for length " + length);
+        }
+    }
 }
 class InputStreamReader extends Reader {
     private final InputStream input;
+    private String piece = "";
+    private int position;
     public InputStreamReader(InputStream input) { this.input = Objects.requireNonNull(input); }
-    String $line() { return input.$line(); }
+    private boolean fill() {
+        while (position == piece.length()) {
+            String next = input.$line();
+            if (next == null) return false;
+            piece = next;
+            position = 0;
+        }
+        return true;
+    }
+    public int read() throws IOException { return fill() ? piece.charAt(position++) : -1; }
+    public int read(char[] target, int start, int count) throws IOException {
+        Reader.$check(target.length, start, count);
+        if (count == 0) return 0;
+        if (!fill()) return -1;
+        count = Math.min(count, piece.length() - position);
+        for (int i = 0; i < count; i++) target[start + i] = piece.charAt(position + i);
+        position += count;
+        return count;
+    }
+    String $line() {
+        if (!fill()) return null;
+        String rest = piece.substring(position);
+        position = piece.length();
+        return rest;
+    }
+    public boolean ready() { return position < piece.length(); }
+    public void close() throws IOException { }
 }
 class StringReader extends Reader {
+    // Null after closing.
     private String text;
+    private int position;
     public StringReader(String text) { this.text = Objects.requireNonNull(text); }
-    String $line() {
-        String rest = text;
-        text = null;
-        return rest == null || rest.isEmpty() ? null : rest;
+    private void open() throws IOException { if (text == null) throw new IOException("Stream closed"); }
+    public int read() throws IOException {
+        open();
+        return position < text.length() ? text.charAt(position++) : -1;
     }
+    public int read(char[] target, int start, int count) throws IOException {
+        open();
+        Reader.$check(target.length, start, count);
+        if (count == 0) return 0;
+        if (position == text.length()) return -1;
+        count = Math.min(count, text.length() - position);
+        text.getChars(position, position + count, target, start);
+        position += count;
+        return count;
+    }
+    public long skip(long count) throws IOException {
+        open();
+        if (position == text.length()) return 0;
+        long moved = Math.max(-position, Math.min(text.length() - position, count));
+        position += (int) moved;
+        return moved;
+    }
+    String $line() throws IOException {
+        open();
+        if (position == text.length()) return null;
+        String rest = text.substring(position);
+        position = text.length();
+        return rest;
+    }
+    public boolean ready() throws IOException {
+        open();
+        return true;
+    }
+    public void close() { text = null; }
+}
+
+abstract class Writer implements Closeable, Flushable {
+    protected Writer() { }
+    public void write(int character) throws IOException {
+        char[] one = {(char) character};
+        write(one, 0, 1);
+    }
+    public void write(char[] source) throws IOException { write(source, 0, source.length); }
+    public abstract void write(char[] source, int start, int count) throws IOException;
+    public void write(String text) throws IOException { write(text, 0, text.length()); }
+    public void write(String text, int start, int count) throws IOException {
+        write(text.substring(start, start + count).toCharArray(), 0, count);
+    }
+    public Writer append(char character) throws IOException {
+        write(character);
+        return this;
+    }
+    public Writer append(String text) throws IOException {
+        write(String.valueOf(text));
+        return this;
+    }
+    public abstract void flush() throws IOException;
+    public abstract void close() throws IOException;
+}
+class StringWriter extends Writer {
+    private final StringBuilder text = new StringBuilder();
+    public StringWriter() { }
+    public StringWriter(int size) {
+        if (size < 0) throw new IllegalArgumentException("Negative buffer size");
+    }
+    public void write(int character) { text.append((char) character); }
+    public void write(char[] source, int start, int count) {
+        Reader.$check(source.length, start, count);
+        text.append(source, start, count);
+    }
+    public void write(String added) { text.append(added); }
+    public void write(String added, int start, int count) { text.append(added.substring(start, start + count)); }
+    public StringWriter append(char character) {
+        write(character);
+        return this;
+    }
+    public StringWriter append(String added) {
+        write(String.valueOf(added));
+        return this;
+    }
+    public String toString() { return text.toString(); }
+    public void flush() { }
+    public void close() throws IOException { }
 }
 class BufferedReader extends Reader {
     private final Reader source;
@@ -1048,13 +1187,30 @@ class BufferedReader extends Reader {
         position = 0;
         return line != null;
     }
-    String $line() {
+    String $line() throws IOException {
         String rest = buffer.substring(position);
         buffer = "";
         position = 0;
         return rest.isEmpty() ? source.$line() : rest;
     }
     public int read() throws IOException { return fill() ? buffer.charAt(position++) : -1; }
+    public int read(char[] target, int start, int count) throws IOException {
+        if (isClosed) throw new IOException("Stream closed");
+        Reader.$check(target.length, start, count);
+        int done = 0;
+        // Does not wait for more input than there is.
+        while (done < count && (done == 0 || position < buffer.length() || source.ready()) && fill()) {
+            int part = Math.min(count - done, buffer.length() - position);
+            for (int i = 0; i < part; i++) target[start + done + i] = buffer.charAt(position + i);
+            position += part;
+            done += part;
+        }
+        return done == 0 && count > 0 ? -1 : done;
+    }
+    public boolean ready() throws IOException {
+        if (isClosed) throw new IOException("Stream closed");
+        return position < buffer.length() || source.ready();
+    }
     public Stream<String> lines() {
         return new Stream<String>(null, false) {
             boolean $advance() { return ($value = readLine()) != null; }

@@ -257,15 +257,15 @@ fn reports_what_is_wrong_with_imports_and_files() {
     for (source, message) in [
         (
             "== M.java\nimport org.example.Thing; class M { }",
-            "1:1: cannot find the class `org.example.Thing`: no file of the program has it",
+            "1:1: cannot find the class `org.example.Thing`: no file of the program or in `libs` has it",
         ),
         (
             "== M.java\nimport static org.example.Thing.f; class M { }",
-            "1:1: cannot find the class `org.example.Thing`: no file of the program has it",
+            "1:1: cannot find the class `org.example.Thing`: no file of the program or in `libs` has it",
         ),
         (
             "== M.java\nimport org.example.*; class M { }",
-            "1:1: cannot find the package or class `org.example`: no file of the program has it",
+            "1:1: cannot find the package or class `org.example`: no file of the program or in `libs` has it",
         ),
         (
             "== M.java\nimport javax.swing.JFrame; class M { }",
@@ -352,4 +352,166 @@ fn locations_name_their_file() {
         "{text}"
     );
     assert!(text.contains("loc(1:2:"), "{text}");
+}
+
+/// A program that uses the library `x`, which has the class `x.L`.
+fn with_library(main: &str, library: &str) -> String {
+    format!("== M.java\nimport x.*;\n{main}\n== libs/x/x/L.java\npackage x;\n{library}")
+}
+
+const PARTLY_SUPPORTED: &str = "import java.util.concurrent.Phaser; import org.absent.*; import static org.absent.T.*;
+@Absent(value = {1, 2}, name = \"}\")
+public class L {
+    public static int good() { return 1; }
+    public static int pattern(Object o) { return o instanceof Point(int a, int b) ? a : 0; }
+    public static int unknown(Phaser p) { return 1; }
+    public static int unknown(@Absent String p) { return 2; }
+    public static Phaser result() { return null; }
+    public static int calls() { return deeper(); }
+    static int deeper() { return
+        new Phaser().getPhase(); }
+    public Phaser field;
+    public int plain = 3;
+    public L() { }
+    public L(Phaser p) { }
+    public L(int i) { this.assertTrue(i); }
+    public static class Sub extends Phaser { public static int f() { return 1; } }
+    public static class SubSub extends Sub { }
+    public static class Start { static Phaser p = new Phaser(); public static int f() { return 1; } }
+    public static class Bounded<T extends Phaser> { }
+    public interface Shape { Phaser unknown(); default int area() { return 4; } }
+    public static class Square implements Shape { public Phaser unknown() { return null; } }
+}
+class Hidden { }";
+
+#[test]
+fn only_what_is_used_of_a_library_must_be_supported() {
+    for main in [
+        "class M { int x = L.good() + new L().plain; }",
+        "class M { int x = L.unknown(\"text\"); }",
+        "class M { int x = new L.Square().area(); L.Shape s; }",
+        "class M { L.Start s; Object o = L.class; }",
+    ] {
+        if let Err(error) = compile(&with_library(main, PARTLY_SUPPORTED)) {
+            panic!("{main}: {error}");
+        }
+    }
+    let file = "libs/x/x/L.java";
+    for (main, message) in [
+        (
+            "class M {\n int x = L.pattern(1); }",
+            "6:68: not supported yet: record patterns (needed by M.java:3)",
+        ),
+        (
+            "class M { int x = L.unknown(null, 1); }",
+            "7:31: not supported yet: the class `Phaser` (needed by M.java:2)",
+        ),
+        (
+            "class M { Object x = L.result(); }",
+            "9:19: not supported yet: the class `Phaser` (needed by M.java:2)",
+        ),
+        (
+            "class M { int x =\n L.calls(); }",
+            "12:13: not supported yet: the class `Phaser` (needed by M.java:3)",
+        ),
+        (
+            "class M { Object x = new L().field; }",
+            "13:12: not supported yet: the class `Phaser` (needed by M.java:2)",
+        ),
+        (
+            "class M { L x = new L(3); }",
+            "17:28: class `x.L` has no method `assertTrue` (needed by M.java:2)",
+        ),
+        (
+            "class M { L.Sub x; }",
+            "18:37: not supported yet: the class `Phaser` (needed by M.java:2)",
+        ),
+        (
+            "class M { L.SubSub x; }",
+            "18:37: not supported yet: the class `Phaser` (needed by M.java:2)",
+        ),
+        (
+            "class M { int x = L.Start.f(); }",
+            "20:40: not supported yet: the class `Phaser` (needed by M.java:2)",
+        ),
+        (
+            "class M { Object x = new L.Square().unknown(); }",
+            "23:58: not supported yet: the class `Phaser` (needed by M.java:2)",
+        ),
+    ] {
+        let error = compile(&with_library(main, PARTLY_SUPPORTED)).err();
+        assert_eq!(error, Some(format!("{file}:{message}")), "{main}");
+    }
+}
+
+#[test]
+fn libraries_are_found_in_their_folders() {
+    // The program comes first, then the libraries in the order of their names.
+    let source = "== M.java\nclass M { int x = p.A.f() + p.B.f(); }
+== p/A.java\npackage p; public class A { public static int f() { return 1; } }
+== libs/one/p/A.java\nbroken
+== libs/one/p/B.java\npackage p; public class B { public static int f() { return A.f(); } }
+== libs/two/p/B.java\nbroken";
+    let text = compile(source).unwrap().to_string().replace("\\\\", "/");
+    assert!(
+        text.contains("source 1 \"p/A.java\"\nsource 2 \"libs/one/p/B.java\"\n"),
+        "{text}"
+    );
+
+    for (source, message) in [
+        (
+            "== M.java\nclass M { x.L l; }\n== libs/x/x/L.java\npackage x; public sealed class L { }",
+            "libs/x/x/L.java:1:19: not supported yet: sealed classes (needed by M.java:1)",
+        ),
+        (
+            "== M.java\nimport x.L; class M { L l; }\n== libs/x/x/L.java\npackage x; public sealed class L { }",
+            "libs/x/x/L.java:1:19: not supported yet: sealed classes (needed by M.java:1)",
+        ),
+        (
+            "== M.java\nimport x.L; class M { }\n== libs/x-1.0-sources.jar\n-",
+            "1:1: cannot find the class `x.L`: archives in `libs` cannot be used yet; extract the one that ends with `-sources.jar` to a folder there",
+        ),
+        (
+            "== M.java\nimport x.*; class M { Hidden h; }\n== libs/x/x/L.java\npackage x; public class L { }\n== libs/x/x/Hidden.java\npackage x; class Hidden { }",
+            "1:23: class `x.Hidden` is not public",
+        ),
+    ] {
+        let error = compile(source).err();
+        assert_eq!(error.as_deref(), Some(message), "{source}");
+    }
+}
+
+#[test]
+fn annotations_have_no_effect() {
+    let source = "== M.java
+import java.lang.annotation.*; import a.Note;
+@Note(value = \"a(\", kinds = {ElementType.METHOD}) @interface Own { int x() default 1; Class<?> y() default int.class; }
+@Own(x = 2, y = int.class) @a.Note class M<@Note T> {
+    @Note @Deprecated int field;
+    @Own @Override public String toString() { return \"\"; }
+    @java.lang.Override public int hashCode() { return 1; }
+    int f(@Note final int i, final @Note(\"b\") String... s) throws @Note RuntimeException {
+        @Note int x = 1; final @Note int y = 2; @Note class Local { }
+        for (@Note int z : new int[0]) x = z;
+        try { x++; } catch (@Note final RuntimeException e) { }
+        java.util.function.IntBinaryOperator g = (@Note int p, final int q) -> p;
+        java.util.List<@Note String> list = null;
+        return x + y;
+    }
+    enum E { @Note A }
+    @interface Nested { }
+    @Nested int nested;
+}
+== a/Note.java
+package a; import java.lang.annotation.*;
+@Documented @Retention(RetentionPolicy.RUNTIME) @Target({ElementType.TYPE_USE})
+public @interface Note { String value() default \"}\"; ElementType[] kinds() default {}; int MAX = 1; }";
+    if let Err(error) = compile(source) {
+        panic!("{error}");
+    }
+    let error = compile("== M.java\nclass M { @Misspelled int x; }").err();
+    assert_eq!(
+        error.as_deref(),
+        Some("1:11: not supported yet: the annotation `@Misspelled`")
+    );
 }

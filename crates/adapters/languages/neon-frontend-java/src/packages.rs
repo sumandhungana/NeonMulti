@@ -19,30 +19,54 @@ pub(crate) struct Packages<'a> {
     files: Vec<FileNames<'a>>,
     /// The classes that are not nested, by their names.
     classes: HashMap<&'a str, Vec<(PackageIndex, ClassIndex)>>,
+    /// The classes of dependencies whose files cannot be used, by package and name.
+    failures: HashMap<(String, String), &'a JavaError>,
 }
 
 /// What a file imports.
 struct FileNames<'a> {
     package: PackageIndex,
-    /// The classes with an import of their own. `None` for those that the library lacks.
-    single: HashMap<&'a str, Option<ClassIndex>>,
+    /// The classes with an import of their own, and their full names. There is no class if the
+    /// library lacks it, or a dependency has a problem.
+    single: HashMap<&'a str, (Option<ClassIndex>, &'a [String])>,
     /// The packages of which all classes are imported, as they are written.
     packages: Vec<String>,
     /// The classes of which all nested classes are imported.
     classes: Vec<ClassIndex>,
     /// Classes of static imports, with the name of the members or `None` for all.
     static_members: Vec<(ClassIndex, Option<&'a str>)>,
+    is_dependency: bool,
 }
 
 impl<'a> Packages<'a> {
+    /// Whether a file belongs to a library that the program uses.
+    pub(crate) fn is_dependency(&self, file: u32) -> bool {
+        let file = self.files.get(file as usize);
+        file.is_some_and(|file| file.is_dependency)
+    }
+
+    /// Why the file of a class cannot be used at all.
+    fn failure(&self, package: &str, class: &str) -> Option<&'a JavaError> {
+        let key = (package.to_owned(), class.to_owned());
+        self.failures.get(&key).copied()
+    }
+
+    /// Finds such a class by a full name.
+    fn failure_in(&self, path: &[String]) -> Option<&'a JavaError> {
+        (1..path.len()).find_map(|count| self.failure(&path[..count].join("."), &path[count]))
+    }
+
     fn index_of(&self, name: &str) -> Option<PackageIndex> {
         let mut names = self.names.iter();
         names.position(|known| known == name).map(PackageIndex)
     }
 
     /// Adds the next file of the program, without its imports.
-    pub(crate) fn add_file(&mut self, file: &ast::File) -> PackageIndex {
+    pub(crate) fn add_file(&mut self, file: &'a ast::File) -> PackageIndex {
         let name = file.package.join(".");
+        if let Some((class, problem)) = &file.failure {
+            self.failures.insert((name.clone(), class.clone()), problem);
+        }
         let package = self.index_of(&name).unwrap_or_else(|| {
             self.names.push(name);
             PackageIndex(self.names.len() - 1)
@@ -53,6 +77,7 @@ impl<'a> Packages<'a> {
             packages: Vec::new(),
             classes: Vec::new(),
             static_members: Vec::new(),
+            is_dependency: file.is_dependency,
         });
         package
     }
@@ -126,7 +151,15 @@ impl<'a> Classes<'a> {
                     Some((member, class)) if !import.is_for_all => (class, Some(&**member)),
                     _ => (path, None),
                 };
-                let Some(class) = self.imported_class(class, number, import)? else {
+                let found = match self.imported_class(class, number, import) {
+                    // It only matters if the program uses it.
+                    Err(_) | Ok(None) if file.is_dependency => continue,
+                    result => result?,
+                };
+                let Some(class) = found else {
+                    if let Some(problem) = self.packages.failure_in(class) {
+                        return Err(problem.clone());
+                    }
                     let name = class.join(".");
                     return import.position.unsupported(format!("the class `{name}`"));
                 };
@@ -140,10 +173,10 @@ impl<'a> Classes<'a> {
                 // classes here.
                 let is_class = self.packages.index_of(&name).is_none()
                     && (self.in_packages(path).is_some() || self.find_in_library(path).is_some());
-                let class = if is_class {
-                    self.imported_class(path, number, import)?
-                } else {
-                    None
+                let class = match self.imported_class(path, number, import) {
+                    _ if !is_class => None,
+                    Err(_) if file.is_dependency => None,
+                    result => result?,
                 };
                 let names = &mut self.packages.files[number];
                 match class {
@@ -153,7 +186,10 @@ impl<'a> Classes<'a> {
                 continue;
             }
             // The library lacks some classes. That only matters if the program uses them.
-            let class = self.imported_class(path, number, import)?;
+            let class = match self.imported_class(path, number, import) {
+                Err(_) if file.is_dependency => None,
+                result => result?,
+            };
             let Some(name) = path.last() else {
                 continue;
             };
@@ -163,12 +199,13 @@ impl<'a> Classes<'a> {
                 self.list[own.0].source.position.file as usize == number && class != Some(own)
             });
             let other = names.single.get(&**name);
-            if is_own || other.is_some_and(|other| *other != class) {
+            if is_own || other.is_some_and(|(other, _)| *other != class) {
                 return import
                     .position
                     .semantic(format!("`{name}` already means another class in this file"));
             }
-            self.packages.files[number].single.insert(name, class);
+            let single = &mut self.packages.files[number].single;
+            single.insert(name, (class, path));
         }
         Ok(())
     }
@@ -195,7 +232,9 @@ impl<'a> Classes<'a> {
             }
             None => match self.find_in_library(path) {
                 Some(found) => found,
-                None if path[0] == "java" => return Ok(None),
+                None if path[0] == "java" || self.packages.failure_in(path).is_some() => {
+                    return Ok(None);
+                }
                 None => {
                     let name = path.join(".");
                     return import
@@ -261,11 +300,17 @@ impl<'a> Classes<'a> {
             return self.in_library(name);
         }
         let names = self.names_for(from)?;
-        if let Some(&class) = names.single.get(name) {
-            return class;
+        let is_usable = |class: &ClassIndex| self.list[class.0].problem.is_none();
+        if let Some(&(class, _)) = names.single.get(name) {
+            return class.filter(is_usable);
         }
         if let Some(class) = self.packages.class(names.package, name) {
-            return Some(class);
+            return Some(class).filter(is_usable);
+        }
+        // This hides others as well.
+        let package = &self.packages.names[names.package.0];
+        if self.packages.failure(package, name).is_some() {
+            return None;
         }
         match self.imported_with_others(name, from)[..] {
             // The library's classes can be used without an import.
@@ -360,21 +405,65 @@ impl<'a> Classes<'a> {
         path: &[String],
         from: ClassIndex,
     ) -> Result<()> {
-        if self.list[from.0].is_library || self.find(&path[0], from).is_some() {
+        if self.list[from.0].is_library {
             return Ok(());
+        }
+        // Libraries have their problems in their own files.
+        let report = |problem: &JavaError| {
+            let mut problem = problem.clone();
+            if !self.packages.is_dependency(position.file) {
+                problem.needed_by = Some((position.file, position.line));
+            }
+            Err(problem)
+        };
+        if let Some(mut class) = self.find(&path[0], from) {
+            for name in &path[1..] {
+                let Some(nested) = self.find_member(class, name) else {
+                    break;
+                };
+                if let Some(problem) = &self.list[nested.0].problem {
+                    return report(problem);
+                }
+                class = nested;
+            }
+            return Ok(());
+        }
+        let mut around = std::iter::successors(Some(from), |class| self.list[class.0].outer);
+        let nested = around.find_map(|class| self.find_member(class, &path[0]));
+        if let Some(problem) = nested.and_then(|class| self.list[class.0].problem.as_ref()) {
+            return report(problem);
         }
         let candidates = self.imported_with_others(&path[0], from);
         if let [first, second, ..] = candidates[..] {
             let [first, second] = [first, second].map(|class| self.runtime_name(class));
             return position.semantic(format!("`{}` can mean `{first}` or `{second}`", path[0]));
         }
-        let imported = self.names_for(from).and_then(|names| {
-            names.packages.iter().find_map(|package| {
+        let Some(names) = self.names_for(from) else {
+            return Ok(());
+        };
+        let own = &self.packages.names[names.package.0];
+        let packages = || [own].into_iter().chain(&names.packages);
+        let single = names.single.get(&*path[0]);
+        let failure = match single {
+            Some((_, path)) => self.packages.failure_in(path),
+            None => {
+                let mut failures = packages();
+                failures.find_map(|package| self.packages.failure(package, &path[0]))
+            }
+        };
+        let mut hidden = single.and_then(|(class, _)| *class);
+        if single.is_none() {
+            hidden = packages().find_map(|package| {
                 let package = self.packages.index_of(package)?;
                 self.packages.class(package, &path[0])
-            })
-        });
-        let hidden = imported.or_else(|| Some(self.in_packages(path)?.0));
+            });
+        }
+        let hidden = hidden.or_else(|| Some(self.in_packages(path)?.0));
+        let failure = failure.or_else(|| self.packages.failure_in(path));
+        let problem = hidden.and_then(|class| self.list[class.0].problem.as_ref());
+        if let Some(problem) = problem.or(failure) {
+            return report(problem);
+        }
         match hidden.filter(|&class| !self.can_use_class(class, from)) {
             Some(class) => position.semantic(format!(
                 "class `{}` is not public",
@@ -384,13 +473,43 @@ impl<'a> Classes<'a> {
         }
     }
 
+    /// Checks that annotations exist. They have no effect, but their names could be misspelled.
+    pub(crate) fn check_annotations(&self, file: &ast::File) -> Result<()> {
+        if file.is_dependency {
+            return Ok(());
+        }
+        for (position, path) in &file.annotations {
+            // It can be declared within any class around it.
+            let classes = || {
+                (0..self.list.len()).map(ClassIndex).filter(|class| {
+                    let info = &self.list[class.0];
+                    !info.is_library && info.source.position.file == position.file
+                })
+            };
+            let is_found = classes().any(|from| {
+                let found = self.find_path(path, from);
+                found.is_some_and(|(_, count)| count == path.len())
+            });
+            if is_found {
+                continue;
+            }
+            if let Some(from) = classes().next() {
+                self.explain(*position, path, from)?;
+            }
+            let name = path.join(".");
+            return position.unsupported(format!("the annotation `@{name}`"));
+        }
+        Ok(())
+    }
+
     // Access
 
     /// Whether code in class `from` can use a class of this name at all.
     pub(crate) fn can_use_class(&self, class: ClassIndex, from: ClassIndex) -> bool {
         let info = &self.list[class.0];
-        info.source.is_in_method()
-            || self.can_access(info.source.access, info.outer.unwrap_or(class), from)
+        info.problem.is_none()
+            && (info.source.is_in_method()
+                || self.can_access(info.source.access, info.outer.unwrap_or(class), from))
     }
 
     /// Whether code in class `from` can use what class `declaring` declares.

@@ -270,6 +270,11 @@ final class Float extends Number implements Comparable<Float> {
     public float floatValue() { return (float) value; }
     public double doubleValue() { return (double) value; }
     static Float valueOf(float a) { return new Float(a); }
+    static Float valueOf(String text) { return new Float(parseFloat(text)); }
+    static float parseFloat(String text) {
+        Double.$check(text);
+        return $Text.parse_f32(text);
+    }
     static int floatToIntBits(float a) { return $Text.bits_f32(a); }
     static int hashCode(float a) { return Record.$hash(a); }
     static int compare(float a, float b) {
@@ -346,13 +351,16 @@ final class Double extends Number implements Comparable<Double> {
     static boolean isFinite(double a) { return a - a == 0; }
     static String toString(double a) { return "" + a; }
     static double parseDouble(String text) {
+        $check(text);
+        return $Text.parse_f64(text);
+    }
+    static void $check(String text) {
         if (text.trim().isEmpty()) {
             throw new NumberFormatException("empty String");
         }
         if ($Text.is_number(text) == 0) {
             throw new NumberFormatException("For input string: \"" + text.trim() + "\"");
         }
-        return $Text.parse_f64(text);
     }
 }
 
@@ -643,6 +651,15 @@ class String {
         int length = a.length;
         return $Text.from_chars(a);
     }
+    static String valueOf(char[] a, int start, int count) {
+        if (start < 0 || count < 0 || start > a.length - count) {
+            $Throw.part(start, count, a.length);
+        }
+        char[] part = new char[count];
+        System.arraycopy(a, start, part, 0, count);
+        return $Text.from_chars(part);
+    }
+    static String copyValueOf(char[] a, int start, int count) { return valueOf(a, start, count); }
 }
 
 // What the checks that the compiler adds do when they fail.
@@ -663,6 +680,10 @@ class $Throw {
     }
     static void range(int begin, int end, int length) {
         throw new StringIndexOutOfBoundsException("Range [" + begin + ", " + end
+                + ") out of bounds for length " + length);
+    }
+    static void part(int start, int count, int length) {
+        throw new StringIndexOutOfBoundsException("Range [" + start + ", " + start + " + " + count
                 + ") out of bounds for length " + length);
     }
     static void arrayStore(Object value) {
@@ -776,6 +797,10 @@ class $Trace {
         Throwable cause = exception.getCause();
         if (cause != null) add(text, cause, trace, line + "Caused by: ", line, seen);
     }
+}
+// Stands for types in the declarations of other libraries that are not known.
+final class $Unknown {
+    private $Unknown() { }
 }
 class $Seen {
     final Throwable exception;
@@ -937,6 +962,19 @@ class CloneNotSupportedException extends Exception {
     public CloneNotSupportedException(String message) { super(message); }
 }
 
+class ReflectiveOperationException extends Exception {
+    public ReflectiveOperationException() { }
+    public ReflectiveOperationException(String message) { super(message); }
+    public ReflectiveOperationException(String message, Throwable cause) { super(message, cause); }
+    public ReflectiveOperationException(Throwable cause) { super(cause); }
+}
+
+class ClassNotFoundException extends ReflectiveOperationException {
+    public ClassNotFoundException() { }
+    public ClassNotFoundException(String message) { super(message); }
+    public ClassNotFoundException(String message, Throwable cause) { super(message, cause); }
+}
+
 class InterruptedException extends Exception {
     public InterruptedException() { }
     public InterruptedException(String message) { super(message); }
@@ -1038,6 +1076,7 @@ class $Text {
     static native char[] to_chars(String text);
     static native int is_number(String text);
     static native double parse_f64(String text);
+    static native float parse_f32(String text);
     static native int bits_f32(float a);
     static native long bits_f64(double a);
 
@@ -1131,6 +1170,12 @@ class $String {
         return unit(text, index);
     }
     static char[] toCharArray(String text) { return $Text.to_chars(text); }
+    static void getChars(String text, int start, int end, char[] target, int at) {
+        int length = units(text);
+        if (start < 0 || start > end || end > length) $Throw.range(start, end, length);
+        if (at < 0 || at > target.length - (end - start)) $Throw.part(at, end - start, target.length);
+        for (int i = start; i < end; i++) target[at++] = unit(text, i);
+    }
     static Class<?> getClass(String text) { return Class.$of("java.lang.String", false); }
     static IntStream chars(String text) {
         return new IntStream(null, false) {
@@ -1399,6 +1444,17 @@ final class StringBuilder {
     StringBuilder append(char[] a) {
         reserve(a.length);
         for (char c : a) units[count++] = c;
+        return this;
+    }
+    StringBuilder append(char[] a, int start, int length) {
+        int end = start + length;
+        if (start < 0 || start > end || end > a.length) {
+            throw new IndexOutOfBoundsException("Range [" + start + ", " + end
+                    + ") out of bounds for length " + a.length);
+        }
+        reserve(length);
+        System.arraycopy(a, start, units, count, length);
+        count += length;
         return this;
     }
     StringBuilder append(Object a) { return append("" + a); }

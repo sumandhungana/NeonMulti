@@ -78,6 +78,8 @@ pub(crate) struct Method<'a> {
     pub(crate) is_variable: bool,
     /// The exceptions that it declares.
     pub(crate) throws: Vec<JavaType>,
+    /// Why it cannot be called. This only happens in dependencies.
+    pub(crate) problem: Option<JavaError>,
     code: Code<'a>,
     target: Target,
 }
@@ -91,6 +93,8 @@ impl Method<'_> {
 pub(crate) struct Field<'a> {
     pub(crate) source: &'a ast::Field,
     pub(crate) ty: JavaType,
+    /// Why it cannot be used. This only happens in dependencies.
+    pub(crate) problem: Option<JavaError>,
     /// The value, if the field is a constant in the sense of the language.
     pub(crate) constant: Option<ExpressionKind>,
     /// The initial value, if it is a constant expression or `null`.
@@ -128,6 +132,10 @@ pub(crate) struct Class<'a> {
     pub(crate) name: String,
     pub(crate) outer: Option<ClassIndex>,
     pub(crate) is_library: bool,
+    /// Why no code can name the class. This only happens in dependencies.
+    pub(crate) problem: Option<JavaError>,
+    /// Why the class can be named, but no code of it can run.
+    pub(crate) code_problem: Option<JavaError>,
     pub(crate) fields: Vec<Field<'a>>,
     pub(crate) methods: Vec<Method<'a>>,
     pub(crate) constructors: Vec<Method<'a>>,
@@ -179,6 +187,10 @@ pub(crate) struct Classes<'a> {
     kept: RefCell<HashMap<usize, hir::Function>>,
     /// What to compile, in the order of the functions' indices.
     pub(crate) functions: RefCell<Vec<(ClassIndex, Code<'a>)>>,
+    /// For each of them, the function that requested it and the call there.
+    origins: RefCell<Vec<Option<(usize, Position)>>>,
+    /// The function that is being compiled and the call in it.
+    current: Cell<Option<(usize, Position)>>,
 }
 
 impl<'a> Classes<'a> {
@@ -203,6 +215,8 @@ impl<'a> Classes<'a> {
             created: RefCell::new(Vec::new()),
             kept: RefCell::new(HashMap::new()),
             functions: RefCell::new(Vec::new()),
+            origins: RefCell::new(Vec::new()),
+            current: Cell::new(None),
         };
         generics::reset();
         // `Object`, the first class of the library, must be the first of all.
@@ -227,9 +241,18 @@ impl<'a> Classes<'a> {
         for (number, file) in program.iter().enumerate() {
             classes.add_imports(number, file)?;
         }
+        for file in program {
+            classes.check_annotations(file)?;
+        }
         for index in 0..classes.list.len() {
             let parameters = &classes.list[index].source.type_parameters;
-            let variables = classes.declare_variables(parameters, ClassIndex(index), &[])?;
+            let variables = match classes.declare_variables(parameters, ClassIndex(index), &[]) {
+                Err(problem) if classes.is_dependency(ClassIndex(index)) => {
+                    classes.list[index].problem = Some(problem);
+                    unbounded(parameters)
+                }
+                result => result?,
+            };
             // Inner classes share the variables of the class around them.
             let class = &classes.list[index];
             let outer = class.outer.filter(|_| {
@@ -247,14 +270,26 @@ impl<'a> Classes<'a> {
             for method in &classes.list[index].source.methods {
                 let outer = classes.visible_variables(ClassIndex(index), method.is_static, &[]);
                 let parameters = &method.type_parameters;
-                variables.push(classes.declare_variables(parameters, ClassIndex(index), &outer)?);
+                let own = classes.declare_variables(parameters, ClassIndex(index), &outer);
+                variables.push(match own {
+                    // Reading the bounds again reports the problem, if the method is used.
+                    Err(_) if classes.is_dependency(ClassIndex(index)) => unbounded(parameters),
+                    result => result?,
+                });
             }
             classes.list[index].method_variables = variables;
         }
         for index in 0..classes.list.len() {
             let class = &classes.list[index];
             let (parameters, variables) = (&class.source.type_parameters, &class.parameters);
-            classes.resolve_bounds(parameters, variables, ClassIndex(index), variables)?;
+            let result =
+                classes.resolve_bounds(parameters, variables, ClassIndex(index), variables);
+            match result {
+                Err(problem) if classes.is_dependency(ClassIndex(index)) => {
+                    classes.list[index].problem = Some(problem);
+                }
+                result => result?,
+            }
         }
         // Names of supertypes can be those of classes that others inherit, so all must be known
         // before the names have their final meaning. Errors are reported then.
@@ -268,8 +303,28 @@ impl<'a> Classes<'a> {
             }
             unknown = count;
         }
-        for index in 0..classes.list.len() {
-            classes.add_supertypes(ClassIndex(index))?;
+        // A class cannot be used without its supertypes, and those that need it cannot either.
+        loop {
+            let mut has_problem = false;
+            for index in 0..classes.list.len() {
+                if classes.list[index].problem.is_some() {
+                    let class = &mut classes.list[index];
+                    class.superclass = Some(OBJECT_CLASS);
+                    class.interfaces = Vec::new();
+                    class.supertypes = vec![OBJECT];
+                    continue;
+                }
+                match classes.add_supertypes(ClassIndex(index)) {
+                    Err(problem) if classes.is_dependency(ClassIndex(index)) => {
+                        classes.list[index].problem = Some(problem);
+                        has_problem = true;
+                    }
+                    result => result?,
+                }
+            }
+            if !has_problem {
+                break;
+            }
         }
         for index in 0..classes.list.len() {
             let mut ancestors = Vec::new();
@@ -278,7 +333,9 @@ impl<'a> Classes<'a> {
             classes.list[index].ancestors = ancestors;
         }
         for index in (0..classes.list.len()).map(ClassIndex) {
-            classes.check_surrounding_classes(index)?;
+            if !classes.is_dependency(index) {
+                classes.check_surrounding_classes(index)?;
+            }
         }
         for class in &classes.list {
             generics::add_class(&class.parameters, &class.supertypes);
@@ -302,6 +359,10 @@ impl<'a> Classes<'a> {
             classes.add_members(ClassIndex(index))?;
         }
         for index in (0..classes.list.len()).map(ClassIndex) {
+            if classes.is_dependency(index) {
+                classes.list[index.0].code_problem = classes.check_overrides(index).err();
+                continue;
+            }
             classes.check_declared_types(index)?;
             classes.check_overrides(index)?;
         }
@@ -381,6 +442,8 @@ impl<'a> Classes<'a> {
             name,
             outer,
             is_library,
+            problem: None,
+            code_problem: None,
             fields: Vec::new(),
             methods: Vec::new(),
             constructors: Vec::new(),
@@ -646,13 +709,13 @@ impl<'a> Classes<'a> {
             }
             let member = (!field.is_static).then(|| FieldIndex::from_raw(members));
             members += u32::from(member.is_some());
+            let visible = self.visible_variables(index, field.is_static, &[]);
+            let ty = self.resolve(&field.ty, index, &visible);
+            let (ty, problem) = self.or_unknown(index, ty)?;
             fields.push(Field {
                 source: field,
-                ty: self.resolve(
-                    &field.ty,
-                    index,
-                    &self.visible_variables(index, field.is_static, &[]),
-                )?,
+                ty,
+                problem,
                 constant: None,
                 initial: None,
                 global: None,
@@ -693,16 +756,34 @@ impl<'a> Classes<'a> {
             };
             let variables = self.list[index.0].method_variables[position].clone();
             let visible = self.visible_variables(index, method.is_static, &variables);
-            self.resolve_bounds(&method.type_parameters, &variables, index, &visible)?;
+            let bounds = self.resolve_bounds(&method.type_parameters, &variables, index, &visible);
+            let mut problem = self.or_problem(index, bounds)?.err();
             let result = match &method.result {
-                Some(result) => Some(self.resolve(result, index, &visible)?),
+                Some(result) => {
+                    let ty = self.resolve(result, index, &visible);
+                    let (ty, unknown) = self.or_unknown(index, ty)?;
+                    problem = problem.or(unknown);
+                    Some(ty)
+                }
                 None => None,
             };
+            let parameters =
+                self.known_parameters(&method.parameters, index, &visible, &mut problem)?;
+            let throws = self.resolve_exceptions(&method.throws, index, &visible);
+            let throws = match self.or_problem(index, throws)? {
+                Ok(throws) => throws,
+                Err(unknown) => {
+                    problem = problem.or(Some(unknown));
+                    Vec::new()
+                }
+            };
+            let is_new = problem.is_none();
             methods.push(Method {
                 name: &method.name,
                 variables,
-                parameters: self.resolve_parameters(&method.parameters, index, &visible)?,
+                parameters,
                 result,
+                problem,
                 access: method.access,
                 is_static: method.is_static,
                 is_abstract: method.is_abstract,
@@ -711,17 +792,21 @@ impl<'a> Classes<'a> {
                     .parameters
                     .iter()
                     .any(|parameter| parameter.is_variable),
-                throws: self.resolve_exceptions(&method.throws, index, &visible)?,
+                throws,
                 code,
                 target,
             });
-            require_new(&methods, method.position)?;
+            if is_new {
+                require_new(&methods, method.position)?;
+            }
         }
 
         let mut constructors: Vec<Method<'a>> = Vec::new();
         for constructor in &source.constructors {
             constructors.push(self.constructor(index, constructor)?);
-            require_new(&constructors, constructor.position)?;
+            if constructors.last().is_some_and(|new| new.problem.is_none()) {
+                require_new(&constructors, constructor.position)?;
+            }
         }
         if let Some(record) = source.record() {
             check_accessors(record, &fields, &methods, source)?;
@@ -744,6 +829,7 @@ impl<'a> Classes<'a> {
                 is_final: false,
                 is_variable: false,
                 throws: Vec::new(),
+                problem: None,
                 code: Code::Constructor(None),
                 target: Target::Function(Cell::new(None)),
             });
@@ -763,15 +849,23 @@ impl<'a> Classes<'a> {
         class: ClassIndex,
         source: &'a ast::Constructor,
     ) -> Result<Method<'a>, JavaError> {
+        let visible = &self.list[class.0].parameters;
+        let mut problem = None;
+        let parameters = self.known_parameters(&source.parameters, class, visible, &mut problem)?;
+        let throws = self.resolve_exceptions(&source.throws, class, visible);
+        let throws = match self.or_problem(class, throws)? {
+            Ok(throws) => throws,
+            Err(unknown) => {
+                problem = problem.or(Some(unknown));
+                Vec::new()
+            }
+        };
         Ok(Method {
             name: &self.list[class.0].source.name,
             variables: Vec::new(),
-            parameters: self.resolve_parameters(
-                &source.parameters,
-                class,
-                &self.list[class.0].parameters,
-            )?,
+            parameters,
             result: None,
+            problem,
             access: source.access,
             is_static: false,
             is_abstract: false,
@@ -780,11 +874,7 @@ impl<'a> Classes<'a> {
                 .parameters
                 .iter()
                 .any(|parameter| parameter.is_variable),
-            throws: self.resolve_exceptions(
-                &source.throws,
-                class,
-                &self.list[class.0].parameters,
-            )?,
+            throws,
             code: Code::Constructor(Some(source)),
             target: Target::Function(Cell::new(None)),
         })
@@ -836,16 +926,60 @@ impl<'a> Classes<'a> {
         is_kind("Throwable") && !is_kind("RuntimeException") && !is_kind("Error")
     }
 
-    fn resolve_parameters(
+    /// The types of parameters. In a dependency, those that are not known set the problem.
+    fn known_parameters(
         &self,
         parameters: &[ast::Parameter],
         from: ClassIndex,
         variables: &[JavaType],
+        problem: &mut Option<JavaError>,
     ) -> Result<Vec<JavaType>, JavaError> {
-        parameters
-            .iter()
-            .map(|parameter| self.resolve(&parameter.ty, from, variables))
-            .collect()
+        let mut types = Vec::new();
+        for parameter in parameters {
+            let ty = self.resolve(&parameter.ty, from, variables);
+            let (ty, unknown) = self.or_unknown(from, ty)?;
+            *problem = problem.take().or(unknown);
+            types.push(ty);
+        }
+        Ok(types)
+    }
+
+    /// Whether a class belongs to a library that the program uses. Only what the program needs of
+    /// it has to be supported.
+    pub(crate) fn is_dependency(&self, class: ClassIndex) -> bool {
+        let class = &self.list[class.0];
+        !class.is_library && self.packages.is_dependency(class.source.position.file)
+    }
+
+    /// Allows an error in a dependency for now.
+    fn or_problem<T>(
+        &self,
+        class: ClassIndex,
+        result: Result<T, JavaError>,
+    ) -> Result<Result<T, JavaError>, JavaError> {
+        match result {
+            Err(error) if !self.is_dependency(class) => Err(error),
+            result => Ok(result),
+        }
+    }
+
+    /// Replaces the type of a member of a dependency that is not known by one that nothing else
+    /// has.
+    fn or_unknown(
+        &self,
+        class: ClassIndex,
+        ty: Result<JavaType, JavaError>,
+    ) -> Result<(JavaType, Option<JavaError>), JavaError> {
+        Ok(match self.or_problem(class, ty)? {
+            Ok(ty) => (ty, None),
+            Err(problem) => {
+                let unknown = self.in_library("$Unknown");
+                (
+                    unknown.map_or(OBJECT, |unknown| self.raw_type(unknown)),
+                    Some(problem),
+                )
+            }
+        })
     }
 
     /// Finds the type that a name in class `from` refers to, given the type variables that
@@ -1617,6 +1751,10 @@ impl<'a> Classes<'a> {
             | "Reader"
             | "StringReader"
             | "BufferedReader"
+            | "Writer"
+            | "StringWriter"
+            | "Serializable"
+            | "Flushable"
             | "Closeable" => "java.io.",
             "Pattern" | "Matcher" | "PatternSyntaxException" => "java.util.regex.",
             "BaseStream"
@@ -1730,7 +1868,7 @@ impl<'a> Classes<'a> {
         for (index, class) in self.list.iter().enumerate() {
             let index = ClassIndex(index);
             // Classes within methods are compiled along with the code around them.
-            if class.is_library || self.is_in_method(index) {
+            if class.is_library || self.is_in_method(index) || self.is_dependency(index) {
                 continue;
             }
             let has_constructor = if class.source.is_constant_body() {
@@ -1822,6 +1960,7 @@ impl<'a> Classes<'a> {
                     _ => None,
                 };
                 needs_code |= field.source.value.is_some() && initial.is_none();
+                needs_code |= field.problem.is_some();
                 let initial = initial.filter(|_| !needs_code);
                 field.global = Some(GlobalIndex(self.globals.len()));
                 self.globals.push(hir::Global {
@@ -1842,8 +1981,8 @@ impl<'a> Classes<'a> {
                 GlobalIndex(self.globals.len() - 1)
             });
             self.list[index].initializer = Some(Initializer { started, unusual });
-            // Those of the library are requested when their class is used.
-            if !self.list[index].is_library {
+            // Those of libraries are requested when their class is used.
+            if !self.list[index].is_library && !self.is_dependency(ClassIndex(index)) {
                 self.initializer(ClassIndex(index));
             }
         }
@@ -1871,7 +2010,58 @@ impl<'a> Classes<'a> {
     pub(crate) fn request(&self, class: ClassIndex, code: Code<'a>) -> FunctionIndex {
         let mut functions = self.functions.borrow_mut();
         functions.push((class, code));
+        self.origins.borrow_mut().push(self.current.get());
         FunctionIndex(functions.len() - 1)
+    }
+
+    /// Remembers which function is being compiled.
+    pub(crate) fn start_function(&self, function: usize) {
+        let (class, _) = self.functions.borrow()[function];
+        let position = self.list[class.0].source.position;
+        self.current.set(Some((function, position)));
+    }
+
+    /// Remembers the call that is being compiled, which can request functions.
+    pub(crate) fn note_call(&self, position: Position) {
+        let current = self.current.get();
+        self.current
+            .set(current.map(|(function, _)| (function, position)));
+    }
+
+    /// Adds the place in the program to an error that is in a dependency, or that came up while
+    /// compiling the code of one.
+    pub(crate) fn needed(&self, mut error: JavaError) -> JavaError {
+        if error.needed_by.is_some() || !self.packages.is_dependency(error.file) {
+            return error;
+        }
+        let origins = self.origins.borrow();
+        let mut current = self.current.get();
+        // Requests come from functions with a lower number, so this ends.
+        while let Some((function, position)) = current {
+            if (position.file as usize) < self.packages.file_count() as usize
+                && !self.packages.is_dependency(position.file)
+            {
+                error.needed_by = Some((position.file, position.line));
+                break;
+            }
+            current = origins[function].filter(|(other, _)| *other < function);
+        }
+        error
+    }
+
+    /// Why the code of a class that is used cannot be compiled.
+    pub(crate) fn check_code(&self, class: ClassIndex) -> Result<(), JavaError> {
+        match &self.list[class.0].code_problem {
+            Some(problem) => Err(problem.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks the classes that objects are created of, even if they have no code.
+    pub(crate) fn check_created(&self) -> Result<(), JavaError> {
+        let created = self.created.borrow();
+        let mut created = (0..self.list.len()).filter(|&index| created[index]);
+        created.try_for_each(|index| self.check_code(ClassIndex(index)))
     }
 
     /// Finds a class by the name that code in class `from` uses.
@@ -2012,6 +2202,15 @@ impl<'a> Classes<'a> {
             })),
         }
     }
+}
+
+/// Creates type variables without their bounds.
+fn unbounded(parameters: &[ast::TypeParameter]) -> Vec<JavaType> {
+    let variable = |parameter: &ast::TypeParameter| {
+        let variable = VariableType::new(generics::new_variable(), &parameter.name, OBJECT);
+        JavaType::Variable(variable)
+    };
+    parameters.iter().map(variable).collect()
 }
 
 /// What a call refers to in HIR.

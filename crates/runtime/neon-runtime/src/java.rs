@@ -1,6 +1,8 @@
 //! Services with Java semantics.
 
 use std::fmt::{Display, LowerExp};
+use std::ops::Neg;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::array::{
@@ -277,6 +279,17 @@ pub unsafe extern "C" fn neon_java_parse_f64(text: Reference) -> f64 {
     parse_double(unsafe { units(text) }).unwrap_or(f64::NAN)
 }
 
+/// Implements `neon_abi::runtime::JAVA_PARSE_F32`.
+///
+/// # Safety
+///
+/// `text` must be a string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_java_parse_f32(text: Reference) -> f32 {
+    // SAFETY: guaranteed by the caller. Rounding the `double` would round twice.
+    parse_number(unsafe { units(text) }).unwrap_or(f32::NAN)
+}
+
 /// Implements `neon_abi::runtime::JAVA_BITS_F32`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_java_bits_f32(value: f32) -> i32 {
@@ -301,11 +314,16 @@ pub extern "C" fn neon_java_bits_f64(value: f64) -> i64 {
 
 /// Parses a decimal number like `Double.parseDouble`.
 fn parse_double(units: &[u16]) -> Option<f64> {
+    parse_number(units)
+}
+
+/// Parses a decimal number to the nearest one of a type.
+fn parse_number<T: FromStr + Neg<Output = T>>(units: &[u16]) -> Option<T> {
     let text = String::from_utf16(units).ok()?;
     let text = text.trim_matches(|c| c <= ' ');
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     match digits {
-        "NaN" => return Some(f64::NAN),
+        "NaN" => return "NaN".parse().ok(),
         "Infinity" => return text.replace("Infinity", "inf").parse().ok(),
         _ => {}
     }
@@ -318,7 +336,7 @@ fn parse_double(units: &[u16]) -> Option<f64> {
     if !is_decimal {
         return None;
     }
-    let value: f64 = digits.parse().ok()?;
+    let value: T = digits.parse().ok()?;
     Some(if text.starts_with('-') { -value } else { value })
 }
 
@@ -489,6 +507,9 @@ mod tests {
 
     #[test]
     fn parses_doubles_like_java() {
+        // The nearest `double` is exactly between two of `float`, and would round down.
+        let between: Vec<_> = "1.00000005960464477540".encode_utf16().collect();
+        assert_eq!(parse_number(&between), Some(1.000_000_1_f32));
         let parse = |text: &str| parse_double(&text.encode_utf16().collect::<Vec<_>>());
         assert_eq!(parse(" -1.5e3 "), Some(-1500.0));
         assert_eq!(parse("+.5f"), Some(0.5));

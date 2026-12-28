@@ -327,6 +327,7 @@ mod tests {
         let _: extern "C" fn(f64) -> Reference = java::neon_java_text_f64;
         let _: unsafe extern "C" fn(Reference) -> i32 = java::neon_java_is_number;
         let _: unsafe extern "C" fn(Reference) -> f64 = java::neon_java_parse_f64;
+        let _: unsafe extern "C" fn(Reference) -> f32 = java::neon_java_parse_f32;
         let _: extern "C" fn(f32) -> i32 = java::neon_java_bits_f32;
         let _: extern "C" fn(f64) -> i64 = java::neon_java_bits_f64;
 
@@ -396,6 +397,7 @@ mod tests {
                 ("neon_java_text_f64", &[F64], Some(Ref)),
                 ("neon_java_is_number", &[Ref], Some(I32)),
                 ("neon_java_parse_f64", &[Ref], Some(F64)),
+                ("neon_java_parse_f32", &[Ref], Some(F32)),
                 ("neon_java_bits_f32", &[F32], Some(I32)),
                 ("neon_java_bits_f64", &[F64], Some(I64)),
                 ("neon_java_upper", &[Ref], Some(Ref)),

@@ -23,13 +23,14 @@ use crate::files::LIBRARY_PATH;
 use crate::fold::{fold, integer_value};
 use crate::generics::{Context, is_within_bounds, pair, parameters};
 use crate::lambdas::{Surrounding, needs_target};
+use crate::lexer;
+use crate::parser::{self, Origin};
 use crate::statements::{Expected, JumpTarget, State, merge};
 use crate::types::{ClassType, JavaType, LONG, intern_types};
 use crate::values::{
     add_pieces, array_get, array_set, as_type, compare, conditional_type, constant, convert,
     expression, runtime_statement, sequence, string, type_index, unary,
 };
-use crate::{lexer, parser};
 pub(crate) type Result<T> = std::result::Result<T, JavaError>;
 
 /// From this length on, an array is only created if there is memory for it.
@@ -49,12 +50,15 @@ const LIBRARY: &str = concat!(
 pub(crate) fn check(paths: &[String], program: &[ast::File]) -> Result<hir::Program> {
     // Parsed once, however many programs are compiled.
     static PARSED: LazyLock<Result<ast::File>> =
-        LazyLock::new(|| parser::parse_library(lexer::tokenize(LIBRARY, LIBRARY_FILE)?));
+        LazyLock::new(|| parser::parse(lexer::tokenize(LIBRARY, LIBRARY_FILE)?, Origin::Library));
     let library = PARSED.as_ref().map_err(Clone::clone)?;
     let classes = Classes::new(program, library)?;
 
     // Some rules concern fields that no code may use.
     for index in (0..classes.list.len()).map(ClassIndex) {
+        if classes.is_dependency(index) {
+            continue;
+        }
         check_final_fields(&classes.list[index.0])?;
         if classes.list[index.0].initializer.is_none() {
             MethodChecker::new(&classes, index).static_values()?;
@@ -71,7 +75,7 @@ fn assemble(classes: &Classes<'_>, name: &str, paths: &[String]) -> Result<hir::
         start: start_function,
         has_library_code,
         threads,
-    } = compile_all(classes, paths)?;
+    } = compile_all(classes, paths).map_err(|error| classes.needed(error))?;
 
     let mut source_files = paths.to_vec();
     if has_library_code {
@@ -121,6 +125,8 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
         let index = functions.len();
         let request = classes.functions.borrow().get(index).copied();
         if let Some((class, code)) = request {
+            classes.start_function(index);
+            classes.check_code(class)?;
             let info = &classes.list[class.0];
             has_library_code |= info.is_library;
             let mut checker = MethodChecker::new(classes, class);
@@ -173,6 +179,7 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
             break;
         }
     }
+    classes.check_created()?;
 
     let mut compiled = Vec::new();
     for (index, function) in functions.into_iter().enumerate() {
@@ -635,7 +642,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 first: index,
                 is_static: true,
             });
-            let value = self.assigned_expression(value, field.ty)?;
+            let value = self.assigned_expression(value, field.ty);
+            let value = value.map_err(|error| field.problem.clone().unwrap_or(error))?;
             if let Some(global) = field.global {
                 let kind = hir::ExpressionKind::AssignGlobal(global, Box::new(value));
                 body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
@@ -821,6 +829,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             types = self.declare_parameters(&source.parameters)?;
         }
         let parameter_count = self.locals.len();
+        if let Some(problem) = source.and_then(|source| source.problem.as_ref()) {
+            return Err(problem.clone());
+        }
 
         let position = source.map_or(class.source.position, |source| source.position);
         let mut statements = source.map_or(&[][..], |source| &source.body);
@@ -933,7 +944,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 first: index,
                 is_static: false,
             });
-            let value = Box::new(self.assigned_expression(value, field.ty)?);
+            let value = self.assigned_expression(value, field.ty);
+            let value = value.map_err(|error| field.problem.clone().unwrap_or(error))?;
+            let value = Box::new(value);
             let kind = hir::ExpressionKind::SetField(Box::new(this.clone()), member, value);
             body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
         }
@@ -947,6 +960,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     pub(crate) fn method(mut self, method: &'a Method) -> Result<hir::Function> {
+        if let Some(problem) = &method.problem {
+            return Err(problem.clone());
+        }
         self.variables = self.classes.variables_of(self.class, method);
         if !method.is_static {
             self.declare_this();
@@ -1558,9 +1574,10 @@ mod tests {
 
     #[test]
     fn the_whole_library_compiles() {
-        let program = [parser::parse(lexer::tokenize("class T {}", 0).unwrap()).unwrap()];
+        let tokens = lexer::tokenize("class T {}", 0).unwrap();
+        let program = [parser::parse(tokens, Origin::Program).unwrap()];
         let tokens = lexer::tokenize(LIBRARY, LIBRARY_FILE).unwrap();
-        let library = parser::parse_library(tokens).unwrap();
+        let library = parser::parse(tokens, Origin::Library).unwrap();
         let classes = Classes::new(&program, &library).unwrap_or_else(|error| panic!("{error}"));
         classes.request_library();
         let program = assemble(&classes, "T", &["T.java".to_owned()]).unwrap_or_else(|error| {

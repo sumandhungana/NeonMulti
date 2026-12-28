@@ -1,0 +1,73 @@
+{"name":"Café 世 \"quoted\" \\ / \n","numbers":[0,-1,2.50,1e3,-1.5E-2,123456789012],"nested":{"empty":{},"list":[],"deep":[[[1]]]},"yes":true,"no":false,"nothing":null}
+[name, numbers, nested, yes, no, nothing] 6
+Café 世 "quoted" \ / 
+default
+1.23456790013485E11 1000.0 123456789012
+name falsefalsetruefalsefalsefalsefalse
+numbers falsetruefalsefalsefalsefalsefalse
+nested truefalsefalsefalsefalsefalsefalse
+yes falsefalsefalsefalsetruetruefalse
+no falsefalsefalsefalsetruefalsefalse
+nothing falsefalsefalsefalsefalsefalsetrue
+{
+  "name": "Café 世 \"quoted\" \\ / \n",
+  "numbers": [
+    0,
+    -1,
+    2.50,
+    1e3,
+    -1.5E-2,
+    123456789012
+  ],
+  "nested": {
+    "empty": {
+      
+    },
+    "list": [
+      
+    ],
+    "deep": [
+      [
+        [
+          1
+        ]
+      ]
+    ]
+  },
+  "yes": true,
+  "no": false,
+  "nothing": null
+}
+{"empty": {}, "list": [], "deep": [[[1]]]}
+[
+	0,
+	-1,
+	2.50,
+	1e3,
+	-1.5E-2,
+	123456789012
+]
+[{"x":0,"y":0},{"x":1,"y":1},{"x":2,"y":4},"text",1,0.1,null,7] 8 1
+Point[x=2, y=4] Point[x=0, y=-1]
+{"name":"Café 世 \"quoted\" \\ / \n","nested":{"empty":{},"list":[],"deep":[[[1]]]},"yes":1,"no":false,"nothing":null,"a":[false,{"x":2,"y":4},"text",1,0.1,null,7],"x":5,"y":6}
+true false true
+167 true true
+3000 "item 2999" true
+3 5 {name=Café 世 "quoted" \ / 
+, nested={deep=[[[1.0]]], empty={}, list=[]}, no=false, nothing=null, numbers=[0.0, -1.0, 2.5, 1000.0, -0.015, 1.23456789012E11], yes=true}
+Unexpected end of input at 1:1 | 1:1 0
+Unexpected end of input at 1:2 | 1:2 1
+Expected value at 1:4 | 1:4 3
+Expected ':' at 1:6 | 1:6 5
+Unexpected end of input at 1:4 | 1:4 3
+Expected valid escape sequence at 1:3 | 1:3 2
+Unexpected character at 1:2 | 1:2 1
+Unexpected character at 2:3 | 2:3 6
+Expected valid string character at 1:2 | 1:2 1
+Unexpected end of input at 1:3 | 1:3 2
+Unexpected end of input at 1:2 | 1:2 1
+Nesting too deep at 1:1002 | 1:1002 1001
+Infinite and NaN values not permitted in JSON
+Not a string: true
+com.eclipsesource.json.JsonString
+6

@@ -673,6 +673,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             (specific.next(), specific.next())
         {
             let candidate = &candidates[*index];
+            if let Some(problem) = &candidate.method.problem {
+                return Err(problem.clone());
+            }
             return Ok(Chosen {
                 index: *index,
                 collects: *collects,
@@ -682,6 +685,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 inferred: inferred.clone(),
                 inference: inference.clone(),
             });
+        }
+        // The types of a method that is not known completely suit no arguments.
+        if applicable.is_empty()
+            && let Some(problem) = accessible
+                .iter()
+                .find_map(|(_, candidate)| candidate.method.problem.clone())
+        {
+            return Err(problem);
         }
         let info = &self.classes.list[class.0];
         let class_name = info.name.trim_start_matches('$');
@@ -718,6 +729,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         expected: Context,
     ) -> Result<(Option<JavaType>, hir::Expression)> {
         let classes = self.classes;
+        classes.note_call(position);
         let index = match receiver_type {
             JavaType::Class(class) => ClassIndex(class.index as usize),
             _ => classes
@@ -779,6 +791,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let shown = (&arguments, hidden_count);
         let mut chosen = self.select(position, index, &candidates, shown, &explicit, expected)?;
         self.complete(position, &mut chosen, &mut arguments)?;
+        // The arguments can contain other calls.
+        classes.note_call(position);
         let (declaring, method) = {
             let candidate = &candidates[chosen.index];
             (candidate.declaring, candidate.method)
@@ -1389,6 +1403,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let shown = (&arguments, 0);
         let mut chosen = self.select(position, class, &candidates, shown, &[], expected)?;
         self.complete(position, &mut chosen, &mut arguments)?;
+        classes.note_call(position);
         let constructor = candidates[chosen.index].method;
         let ty = if inferred_for.is_some() {
             chosen.result().unwrap_or(ty)
@@ -1566,7 +1581,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 statements.push(self.check_null(&value)?);
                 sequence(statements, join(value, string(&[])))
             }
-            (JavaType::String, [array]) if array.element() == Some(JavaType::Char) => {
+            (JavaType::String, [array, rest @ ..])
+                if array.element() == Some(JavaType::Char)
+                    && (rest.is_empty() || rest == [JavaType::Int, JavaType::Int]) =>
+            {
                 self.library_call("String", "valueOf", &types, values)
             }
             _ => {

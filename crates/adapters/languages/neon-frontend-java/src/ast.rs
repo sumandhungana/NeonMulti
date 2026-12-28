@@ -1,6 +1,6 @@
 //! The abstract syntax tree.
 
-use crate::error::Position;
+use crate::error::{JavaError, Position};
 use crate::types::JavaType;
 
 /// A source file.
@@ -10,6 +10,13 @@ pub(crate) struct File {
     pub(crate) package: Vec<String>,
     pub(crate) imports: Vec<Import>,
     pub(crate) classes: Vec<Class>,
+    /// The annotations whose names have no meaning to the compiler.
+    pub(crate) annotations: Vec<(Position, Vec<String>)>,
+    /// Whether the file belongs to a library that the program uses. Only what the program needs
+    /// of it has to be supported.
+    pub(crate) is_dependency: bool,
+    /// Why nothing in the file can be used, and the class that it is for.
+    pub(crate) failure: Option<(String, JavaError)>,
 }
 
 /// An `import`, which makes a class or, with `static`, members of one visible by their names.
@@ -160,6 +167,8 @@ pub(crate) struct Method {
     pub(crate) throws: Vec<TypeName>,
     /// `None` for an abstract method, or a native one, which only the library has.
     pub(crate) body: Option<Vec<Statement>>,
+    /// Why the body is not known. This only happens in dependencies.
+    pub(crate) problem: Option<JavaError>,
 }
 
 impl Class {
@@ -212,6 +221,8 @@ pub(crate) struct Constructor {
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) throws: Vec<TypeName>,
     pub(crate) body: Vec<Statement>,
+    /// Why the body is not known. This only happens in dependencies.
+    pub(crate) problem: Option<JavaError>,
 }
 
 /// A field.

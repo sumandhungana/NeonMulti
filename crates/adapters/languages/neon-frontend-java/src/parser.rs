@@ -18,18 +18,35 @@ type Result<T> = std::result::Result<T, JavaError>;
 /// over the tree, so this keeps them from exhausting the stack.
 const MAXIMUM_DEPTH: usize = 200;
 
+/// Annotations that need no declaration. They only inform `javac` and other tools, except for
+/// `@Override`.
+const KNOWN_ANNOTATIONS: &[&str] = &[
+    "Deprecated",
+    "Documented",
+    "FunctionalInterface",
+    "Inherited",
+    "Native",
+    "Override",
+    "Repeatable",
+    "Retention",
+    "SafeVarargs",
+    "SuppressWarnings",
+    "Target",
+];
+
+/// Where a source file comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Program,
+    /// A library that the program uses. Methods that cannot be parsed are left out.
+    Dependency,
+    /// The part of Java's library that NeonMulti provides, which may declare native methods.
+    Library,
+}
+
 /// Parses a source file.
-pub(crate) fn parse(tokens: Vec<Token>) -> Result<File> {
-    parse_as(tokens, false)
-}
-
-/// Parses the source of the library, which may declare native methods.
-pub(crate) fn parse_library(tokens: Vec<Token>) -> Result<File> {
-    parse_as(tokens, true)
-}
-
-fn parse_as(tokens: Vec<Token>, is_library: bool) -> Result<File> {
-    Parser::new(tokens, is_library).source_file()
+pub(crate) fn parse(tokens: Vec<Token>, origin: Origin) -> Result<File> {
+    Parser::new(tokens, origin).source_file()
 }
 
 #[derive(Default)]
@@ -70,7 +87,7 @@ struct Parser {
     tallest: usize,
     /// Whether a `->` ends the current expression instead of starting a lambda.
     is_in_label: bool,
-    is_library: bool,
+    origin: Origin,
     /// The names of the package and of the classes around the next token.
     path: Vec<String>,
     /// For each class around the next token, what anonymous classes in it need to know.
@@ -79,6 +96,7 @@ struct Parser {
     name_count: usize,
     /// The classes within methods that are visible, with their unique names.
     local_classes: Vec<(String, String)>,
+    annotations: Vec<(Position, Vec<String>)>,
 }
 
 /// The class around anonymous classes.
@@ -106,18 +124,19 @@ impl Surroundings {
 }
 
 impl Parser {
-    const fn new(tokens: Vec<Token>, is_library: bool) -> Self {
+    const fn new(tokens: Vec<Token>, origin: Origin) -> Self {
         Self {
             tokens,
             next: 0,
             depth: 0,
             tallest: 0,
             is_in_label: false,
-            is_library,
+            origin,
             path: Vec::new(),
             surroundings: Vec::new(),
             name_count: 0,
             local_classes: Vec::new(),
+            annotations: Vec::new(),
         }
     }
 
@@ -128,7 +147,7 @@ impl Parser {
         for token in &mut tokens {
             token.position = position;
         }
-        Ok(Self::new(tokens, false))
+        Ok(Self::new(tokens, Origin::Program))
     }
 
     // Token access
@@ -262,6 +281,9 @@ impl Parser {
             package,
             imports,
             classes,
+            annotations: std::mem::take(&mut self.annotations),
+            is_dependency: self.origin == Origin::Dependency,
+            failure: None,
         })
     }
 
@@ -295,7 +317,9 @@ impl Parser {
                 TokenKind::Keyword("private") => &mut modifiers.is_private,
                 TokenKind::Keyword("static") => &mut modifiers.is_static,
                 TokenKind::Keyword("final") => &mut modifiers.is_final,
-                TokenKind::Keyword("native") if self.is_library => &mut modifiers.is_native,
+                TokenKind::Keyword("native") if self.origin == Origin::Library => {
+                    &mut modifiers.is_native
+                }
                 TokenKind::Keyword("abstract") => &mut modifiers.is_abstract,
                 TokenKind::Keyword("default") => &mut modifiers.is_default,
                 // All calculations are exact in this sense since Java 17.
@@ -312,7 +336,7 @@ impl Parser {
                 TokenKind::Keyword("native") => {
                     return position.unsupported("the modifier `native`");
                 }
-                TokenKind::Symbol("@") => {
+                TokenKind::Symbol("@") if !self.is_annotation_type(0) => {
                     self.annotation(&mut modifiers)?;
                     continue;
                 }
@@ -326,19 +350,67 @@ impl Parser {
         }
     }
 
-    /// Reads an annotation. Except for `@Override`, those that only inform tools have no
-    /// effect.
+    /// Whether `@interface` starts at an offset.
+    fn is_annotation_type(&self, offset: usize) -> bool {
+        self.is_symbol_at(offset, "@")
+            && matches!(self.kind_at(offset + 1), TokenKind::Keyword("interface"))
+    }
+
+    /// The offset after an annotation that starts at another one.
+    fn annotation_end(&self, mut offset: usize) -> usize {
+        offset += 2;
+        while self.is_symbol_at(offset, ".") {
+            offset += 2;
+        }
+        if self.is_symbol_at(offset, "(") {
+            let mut depth = 0_usize;
+            while *self.kind_at(offset) != TokenKind::End {
+                if self.is_symbol_at(offset, "(") {
+                    depth += 1;
+                } else if self.is_symbol_at(offset, ")") {
+                    depth -= 1;
+                }
+                offset += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        offset
+    }
+
+    /// Reads the modifiers of a variable, and returns whether it is final.
+    fn variable_modifiers(&mut self) -> Result<bool> {
+        self.annotations()?;
+        let is_final = self.eat_keyword("final");
+        self.annotations()?;
+        Ok(is_final)
+    }
+
+    /// Reads annotations where `@Override` cannot be.
+    fn annotations(&mut self) -> Result<()> {
+        while self.is_symbol("@") && !self.is_annotation_type(0) {
+            self.annotation(&mut Modifiers::default())?;
+        }
+        Ok(())
+    }
+
+    /// Reads an annotation. Except for `@Override`, they have no effect.
     fn annotation(&mut self, modifiers: &mut Modifiers) -> Result<()> {
         let position = self.position();
         self.bump();
-        if matches!(self.peek(), TokenKind::Keyword("interface")) {
-            return position.unsupported("annotation types");
+        let mut name = self.qualified_name()?;
+        if let ["java", "lang", rest @ ..] =
+            &name.iter().map(|name| &**name).collect::<Vec<_>>()[..]
+            && let Some(last) = rest.last()
+        {
+            name = vec![(*last).to_owned()];
         }
-        let name = self.qualified_name()?.join(".");
-        match &*name {
-            "Override" => modifiers.override_position = Some(position),
-            "FunctionalInterface" | "SuppressWarnings" | "Deprecated" | "SafeVarargs" => {}
-            _ => return position.unsupported(format!("the annotation `@{name}`")),
+        if name == ["Override"] {
+            modifiers.override_position = Some(position);
+        }
+        if name.len() > 1 || !KNOWN_ANNOTATIONS.contains(&&*name[0]) {
+            self.annotations.push((position, name));
         }
         if self.eat("(") {
             let mut depth = 1;
@@ -374,6 +446,7 @@ impl Parser {
         }
         let is_record = self.is_record();
         let is_enum = !is_record && self.eat_keyword("enum");
+        let is_annotation = self.eat("@");
         let is_interface = self.eat_keyword("interface");
         if is_record {
             self.bump();
@@ -413,6 +486,10 @@ impl Parser {
             }
         }
         self.expect("{")?;
+        if is_annotation {
+            // Nothing can ask for the members, which only exist for tools and reflection.
+            self.skip_block()?;
+        }
         let mut class = Class {
             simple_name: name.clone(),
             name,
@@ -451,7 +528,9 @@ impl Parser {
             };
             class.fields = record.components.iter().map(field).collect();
         }
-        self.members(&mut class)?;
+        if !is_annotation {
+            self.members(&mut class)?;
+        }
         if is_record {
             add_record_methods(&mut class)?;
         }
@@ -459,6 +538,45 @@ impl Parser {
         let surroundings = self.surroundings.pop().unwrap_or_default();
         class.nested.extend(surroundings.classes);
         Ok(class)
+    }
+
+    /// Skips everything up to the brace that closes a block, after the one that opens it.
+    fn skip_block(&mut self) -> Result<()> {
+        let mut depth = 1;
+        while depth > 0 {
+            match self.peek() {
+                TokenKind::Symbol("{") => depth += 1,
+                TokenKind::Symbol("}") => depth -= 1,
+                TokenKind::End => return self.expected("`}`"),
+                _ => {}
+            }
+            self.bump();
+        }
+        Ok(())
+    }
+
+    /// Reads the body of a method or constructor. In a dependency, one that cannot be parsed is
+    /// skipped, and only matters if the program uses it.
+    fn body(&mut self) -> Result<(Vec<Statement>, Option<JavaError>)> {
+        let state = (self.next, self.depth, self.tallest, self.is_in_label);
+        let (path, local_classes) = (self.path.len(), self.local_classes.len());
+        let surroundings = self.surroundings.len();
+        let classes = self.surroundings.last().map_or(0, |own| own.classes.len());
+        match self.block() {
+            Err(problem) if self.origin == Origin::Dependency => {
+                (self.next, self.depth, self.tallest, self.is_in_label) = state;
+                self.path.truncate(path);
+                self.local_classes.truncate(local_classes);
+                self.surroundings.truncate(surroundings);
+                if let Some(own) = self.surroundings.last_mut() {
+                    own.classes.truncate(classes);
+                }
+                self.expect("{")?;
+                self.skip_block()?;
+                Ok((Vec::new(), Some(problem)))
+            }
+            result => Ok((result?, None)),
+        }
     }
 
     /// Reads members up to the closing brace.
@@ -512,6 +630,7 @@ impl Parser {
             parameters: components.clone(),
             throws: Vec::new(),
             body: component_assignments(position, &components)?,
+            problem: None,
         };
         Ok(Record {
             components,
@@ -533,9 +652,7 @@ impl Parser {
         }
         let mut ordinal = 0;
         while !self.is_symbol(";") && !self.is_symbol("}") {
-            while self.is_symbol("@") {
-                self.annotation(&mut Modifiers::default())?;
-            }
+            self.annotations()?;
             let position = self.position();
             let name = self.identifier()?;
             let arguments = if self.eat("(") {
@@ -671,7 +788,7 @@ impl Parser {
             || is_constructor
             || matches!(
                 self.peek(),
-                TokenKind::Keyword("class" | "interface" | "enum") | TokenKind::Symbol("{")
+                TokenKind::Keyword("class" | "interface" | "enum") | TokenKind::Symbol("{" | "@")
             );
         if is_other && (is_for_fields || modifiers.is_synchronized) {
             return position.syntax("this modifier is only for fields or methods");
@@ -687,7 +804,7 @@ impl Parser {
             _ if is_record
                 || matches!(
                     self.peek(),
-                    TokenKind::Keyword("class" | "interface" | "enum")
+                    TokenKind::Keyword("class" | "interface" | "enum") | TokenKind::Symbol("@")
                 ) =>
             {
                 let mut nested = self.nested(|parser| parser.class_after_modifiers(&modifiers))?;
@@ -729,7 +846,7 @@ impl Parser {
                 if *name == class.name && class.record().is_some() && self.is_symbol_at(1, "{") =>
             {
                 self.bump();
-                let mut body = self.block()?;
+                let (mut body, problem) = self.body()?;
                 if let Some(record) = class.record() {
                     let parameters = record.components.clone();
                     body.extend(component_assignments(position, &parameters)?);
@@ -739,6 +856,7 @@ impl Parser {
                         parameters,
                         throws: Vec::new(),
                         body,
+                        problem,
                     });
                 }
                 return Ok(());
@@ -756,6 +874,7 @@ impl Parser {
                 self.bump();
                 self.bump();
                 let (parameters, throws) = self.parameters()?;
+                let (body, problem) = self.body()?;
                 class.constructors.push(Constructor {
                     position,
                     access: if class.is_enum() {
@@ -765,7 +884,8 @@ impl Parser {
                     },
                     parameters,
                     throws,
-                    body: self.block()?,
+                    body,
+                    problem,
                 });
                 return Ok(());
             }
@@ -821,11 +941,13 @@ impl Parser {
         if let Some(surroundings) = self.surroundings.last_mut() {
             surroundings.method = Some(class.methods.len());
         }
+        let mut problem = None;
         let body = if modifiers.is_native || modifiers.is_abstract {
             self.expect(";")?;
             None
         } else {
-            let mut body = self.block()?;
+            let mut body;
+            (body, problem) = self.body()?;
             if modifiers.is_synchronized {
                 let kind = if modifiers.is_static {
                     ExpressionKind::ClassLiteral(None)
@@ -850,6 +972,7 @@ impl Parser {
             result,
             throws,
             body,
+            problem,
         });
         Ok(())
     }
@@ -922,8 +1045,9 @@ impl Parser {
     }
 
     fn parameter(&mut self) -> Result<Parameter> {
-        let is_final = self.eat_keyword("final");
+        let is_final = self.variable_modifiers()?;
         let mut ty = self.ty()?;
+        self.annotations()?;
         let is_variable = self.eat("...");
         ty.dimensions += usize::from(is_variable);
         let position = self.position();
@@ -949,6 +1073,7 @@ impl Parser {
 
     /// Reads a type without `[]`.
     fn base_type(&mut self) -> Result<TypeName> {
+        self.annotations()?;
         let position = self.position();
         let base = match self.peek() {
             TokenKind::Identifier(name) if name == "String" => {
@@ -1010,6 +1135,7 @@ impl Parser {
             return Ok(parameters);
         }
         loop {
+            self.annotations()?;
             let position = self.position();
             let name = self.identifier()?;
             if self.local_classes.iter().any(|(other, _)| *other == name) {
@@ -1087,6 +1213,10 @@ impl Parser {
                 | TokenKind::Symbol("." | "," | "?" | "[" | "]")
                 | TokenKind::Keyword("extends" | "super") => {}
                 TokenKind::Keyword(word) if JavaType::from_keyword(word).is_some() => {}
+                TokenKind::Symbol("@") => {
+                    offset = self.annotation_end(offset);
+                    continue;
+                }
                 _ => return None,
             }
             offset += 1;
@@ -1282,11 +1412,12 @@ impl Parser {
     /// Finds the name of a class that is declared here, within a method.
     fn local_class_name(&self) -> Option<String> {
         let mut offset = 0;
-        while matches!(
-            self.kind_at(offset),
-            TokenKind::Keyword("final" | "abstract" | "static" | "strictfp")
-        ) {
-            offset += 1;
+        loop {
+            match self.kind_at(offset) {
+                TokenKind::Keyword("final" | "abstract" | "static" | "strictfp") => offset += 1,
+                TokenKind::Symbol("@") => offset = self.annotation_end(offset),
+                _ => break,
+            }
         }
         let is_record = matches!(self.kind_at(offset), TokenKind::Identifier(name) if name == "record")
             && (self.is_symbol_at(offset + 2, "(") || self.is_symbol_at(offset + 2, "<"));
@@ -1480,7 +1611,7 @@ impl Parser {
             return Ok(None);
         }
         let position = self.position();
-        let is_final = self.eat_keyword("final");
+        let is_final = self.variable_modifiers()?;
         let start = self.position();
         let is_var = matches!(self.peek(), TokenKind::Identifier(name) if name == "var")
             && matches!(self.kind_at(1), TokenKind::Identifier(_));
@@ -1807,7 +1938,7 @@ impl Parser {
         let mut catches = Vec::new();
         while self.eat_keyword("catch") {
             self.expect("(")?;
-            let is_final = self.eat_keyword("final");
+            let is_final = self.variable_modifiers()?;
             let mut types = vec![self.base_type()?];
             while self.eat("|") {
                 types.push(self.base_type()?);
@@ -2133,7 +2264,7 @@ impl Parser {
 
     /// Parses what follows `instanceof`.
     fn instance_of(&mut self, position: Position, value: Expression) -> Result<Expression> {
-        let is_final = self.eat_keyword("final");
+        let is_final = self.variable_modifiers()?;
         let ty = self.ty()?;
         if self.is_symbol("(") {
             return self.position().unsupported("record patterns");
@@ -2356,9 +2487,11 @@ impl Parser {
                 TokenKind::Symbol(")") => break,
                 TokenKind::Identifier(_)
                 | TokenKind::Keyword(_)
-                | TokenKind::Symbol("," | "." | "<" | ">" | ">>" | ">>>" | "?" | "&" | "[" | "]") => {
-                    offset += 1
+                | TokenKind::Symbol("," | "." | "<" | ">" | ">>" | ">>>" | "?" | "&" | "[" | "]") =>
+                {
+                    offset += 1;
                 }
+                TokenKind::Symbol("@") => offset = self.annotation_end(offset),
                 _ => return false,
             }
         }
@@ -2373,7 +2506,7 @@ impl Parser {
                 if !parameters.is_empty() {
                     self.expect(",")?;
                 }
-                let is_final = self.eat_keyword("final");
+                let is_final = self.variable_modifiers()?;
                 let is_var = matches!(self.peek(), TokenKind::Identifier(name) if name == "var")
                     && matches!(self.kind_at(1), TokenKind::Identifier(_));
                 let is_named = self.is_symbol_at(1, ",") || self.is_symbol_at(1, ")");

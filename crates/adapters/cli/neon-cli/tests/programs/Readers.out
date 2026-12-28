@@ -1,0 +1,39 @@
+bc
+java.lang.StringIndexOutOfBoundsException: Range [3, 3 + 2) out of bounds for length 4
+java.lang.StringIndexOutOfBoundsException: Range [-1, -1 + 2) out of bounds for length 4
+abcd
+
+xbcd
+java.lang.IndexOutOfBoundsException: Range [3, 5) out of bounds for length 4
+java.lang.IndexOutOfBoundsException: Range [1, 0) out of bounds for length 4
+abel
+java.lang.StringIndexOutOfBoundsException: Range [1, 6) out of bounds for length 5
+java.lang.StringIndexOutOfBoundsException: Range [1, 1 + 4) out of bounds for length 4
+java.lang.StringIndexOutOfBoundsException: Range [3, 1) out of bounds for length 5
+1.5 1.5
+2000.0 2000.0
+NaN NaN
+-Infinity -Infinity
+1.0000001 1.0000001
+Infinity Infinity
+0.0 0.0
+java.lang.NumberFormatException: empty String
+java.lang.NumberFormatException: For input string: "x"
+java.lang.NumberFormatException: For input string: "0x1"
+111 4 ne|ttrue2
+|three|null
+java.lang.IndexOutOfBoundsException: Range [0, 0 + 7) out of bounds for length 6
+-1
+java.io.IOException: Stream closed
+java.io.IOException: Stream closed
+java.io.IOException: Stream closed
+java.io.IOException: Stream closed
+60123454678945-1
+java.lang.IndexOutOfBoundsException: Range [5, 5 + 2) out of bounds for length 6
+0
+0
+abcdabellxyznullabel
+java.lang.IndexOutOfBoundsException: Range [3, 3 + 2) out of bounds for length 4
+HEY YOUSCD!
+java.lang.ClassNotFoundException: a.B
+true

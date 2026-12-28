@@ -27,6 +27,9 @@ pub struct JavaError {
     pub line: u32,
     /// The column in characters, starting at 1.
     pub column: u32,
+    /// The file and line in the program that need this place, if it is in a library that the
+    /// program uses.
+    pub needed_by: Option<(u32, u32)>,
 }
 
 impl fmt::Display for JavaError {
@@ -79,6 +82,7 @@ impl Position {
             file: self.file,
             line: self.line,
             column: self.column,
+            needed_by: None,
         }
     }
 }

@@ -4,6 +4,10 @@
 //! in the file `a/b/C.java`, below the folder that the package of the first file implies. Only
 //! files are read whose class is mentioned: imported, or named by code. That is decided before
 //! any name has its meaning, so a file can turn out not to be needed, but none is missing.
+//!
+//! Libraries that the program uses, its dependencies, are folders in `libs`, next to those of
+//! the packages. Each contains the packages of one library. The program comes first, then the
+//! libraries in the order of their names.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,10 +17,13 @@ use neon_compiler::ports::{FrontendError, Source};
 use crate::ast::{self, Import};
 use crate::error::{JavaError, LIBRARY_FILE, Position};
 use crate::lexer::{self, Token, TokenKind};
-use crate::parser;
+use crate::parser::{self, Origin};
 
 /// Shown as the source file of library code.
 pub(crate) const LIBRARY_PATH: &str = "<neon>/java/lang.java";
+
+/// The folder with the libraries that a program uses.
+const DEPENDENCIES: &str = "libs";
 
 /// The files of a program, starting with the one that it is run with.
 #[derive(Debug, Default)]
@@ -60,21 +67,29 @@ impl Files {
             LIBRARY_FILE => Some(LIBRARY_PATH.into()),
             number => self.paths.get(number as usize).cloned(),
         };
+        let mut message = error.description();
+        if let Some((file, line)) = error.needed_by
+            && let Some(path) = self.paths.get(file as usize)
+        {
+            message += &format!(" (needed by {}:{line})", path.display());
+        }
         FrontendError::At {
             file,
             line: error.line as usize,
             column: error.column as usize,
-            message: error.description(),
+            message,
         }
     }
 
     /// Reads and parses the program that begins with a file.
     pub(crate) fn load(&mut self, source: &Source<'_>) -> Result<(), LoadError> {
-        let mentioned = self.parse(source.path, source.text)?;
-        let package = &self.parsed[0].package;
+        let (file, mentioned) = self.parse(source.path, source.text, Origin::Program)?;
+        let absolute = source.files.absolute(source.path);
+        let root = root(source.path, &absolute, &file.package);
+        self.parsed.push(file);
         let mut loader = Loader {
             source,
-            root: root(source.path, &source.files.absolute(source.path), package),
+            roots: roots(source, root),
             folders: HashMap::new(),
             known: HashSet::new(),
         };
@@ -89,29 +104,76 @@ impl Files {
                 if loader.known.contains(&key) {
                     continue;
                 }
-                let path = loader.path(&key.0, &key.1);
-                let text = source
-                    .files
-                    .read(&path)
-                    .map_err(|error| LoadError::Unreadable(error.to_string()))?;
-                pending.push(self.parse(&path, &text)?);
-                let number = self.parsed.len() - 1;
-                check_contents(&self.parsed[number], &key, file_start(number))?;
-                loader.note_classes(&self.parsed[number]);
+                let (path, origin) = loader.path(&key.0, &key.1);
+                let start = file_start(self.parsed.len());
+                let result = match source.files.read(&path) {
+                    Ok(text) => {
+                        let result = self.parse(&path, &text, origin);
+                        result.and_then(|(file, mentioned)| {
+                            check_contents(&file, &key, start)?;
+                            Ok((file, mentioned))
+                        })
+                    }
+                    // Some old libraries are not in UTF-8.
+                    Err(error) if origin == Origin::Dependency => {
+                        self.paths.push(path);
+                        start.unsupported(error.to_string())
+                    }
+                    Err(error) => return Err(LoadError::Unreadable(error.to_string())),
+                };
+                let (file, mentioned) = match result {
+                    Err(error) if origin == Origin::Dependency => {
+                        loader.known.insert(key.clone());
+                        (unusable(key, error), Mentioned::default())
+                    }
+                    result => result?,
+                };
+                loader.note_classes(&file);
+                self.parsed.push(file);
+                pending.push(mentioned);
             }
         }
         Ok(())
     }
 
-    /// Parses a file and returns the names that it mentions.
-    fn parse(&mut self, path: &Path, text: &str) -> Result<Mentioned, JavaError> {
+    /// Parses a file and also returns the names that it mentions.
+    fn parse(
+        &mut self,
+        path: &Path,
+        text: &str,
+        origin: Origin,
+    ) -> Result<(ast::File, Mentioned), JavaError> {
         let number = u32::try_from(self.paths.len()).unwrap_or(LIBRARY_FILE - 1);
         self.paths.push(path.to_owned());
         let tokens = lexer::tokenize(text, number)?;
         let mentioned = Mentioned::in_tokens(&tokens);
-        self.parsed.push(parser::parse(tokens)?);
-        Ok(mentioned)
+        Ok((parser::parse(tokens, origin)?, mentioned))
     }
+}
+
+/// Stands for a file of a dependency that cannot be used.
+fn unusable((package, class): ClassName, error: JavaError) -> ast::File {
+    ast::File {
+        package,
+        imports: Vec::new(),
+        classes: Vec::new(),
+        annotations: Vec::new(),
+        is_dependency: true,
+        failure: Some((class, error)),
+    }
+}
+
+/// The folders that contain those of all packages: that of the program, and those of its
+/// dependencies.
+fn roots(source: &Source<'_>, root: Option<PathBuf>) -> Vec<PathBuf> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let folder = root.join(DEPENDENCIES);
+    let mut names = source.files.list(&folder);
+    names.sort_unstable();
+    let folders = names.into_iter().map(|name| folder.join(name));
+    [root].into_iter().chain(folders).collect()
 }
 
 fn file_start(number: usize) -> Position {
@@ -270,9 +332,10 @@ type ClassName = (Vec<String>, String);
 
 struct Loader<'a> {
     source: &'a Source<'a>,
-    root: Option<PathBuf>,
-    /// The names in each folder that was listed.
-    folders: HashMap<Vec<String>, HashSet<String>>,
+    /// The program's folder and those of its dependencies, or nothing if it is not known.
+    roots: Vec<PathBuf>,
+    /// The names in each package that was listed, and the first root that has them.
+    folders: HashMap<Vec<String>, HashMap<String, usize>>,
     /// The classes of all files so far.
     known: HashSet<ClassName>,
 }
@@ -284,31 +347,36 @@ impl Loader<'_> {
             .extend(names.map(|name| (file.package.clone(), name)));
     }
 
-    fn folder(&self, package: &[String]) -> Option<PathBuf> {
-        let root = self.root.as_ref()?;
-        Some(
-            package
-                .iter()
-                .fold(root.clone(), |path, name| path.join(name)),
-        )
+    fn path(&mut self, package: &[String], class: &str) -> (PathBuf, Origin) {
+        let name = format!("{class}.java");
+        let root = self.names(package).get(&name).copied().unwrap_or(0);
+        let folder = self.roots.get(root).cloned().unwrap_or_default();
+        let folder = package.iter().fold(folder, |path, name| path.join(name));
+        let origin = if root == 0 {
+            Origin::Program
+        } else {
+            Origin::Dependency
+        };
+        (folder.join(name), origin)
     }
 
-    fn path(&self, package: &[String], class: &str) -> PathBuf {
-        let folder = self.folder(package).unwrap_or_default();
-        folder.join(format!("{class}.java"))
-    }
-
-    /// The names in the folder of a package. Not all systems tell upper case from lower case
+    /// The names in the folders of a package. Not all systems tell upper case from lower case
     /// when they open files, so this decides what exists.
-    fn names(&mut self, package: &[String]) -> &HashSet<String> {
+    fn names(&mut self, package: &[String]) -> &HashMap<String, usize> {
         if !self.folders.contains_key(package) {
             let exists = match package.split_last() {
-                Some((name, outer)) => self.names(outer).contains(name),
+                Some((name, outer)) => self.names(outer).contains_key(name),
                 None => true,
             };
-            let folder = self.folder(package).filter(|_| exists);
-            let names = folder.map(|folder| self.source.files.list(&folder));
-            let names = names.unwrap_or_default().into_iter().collect();
+            let mut names = HashMap::new();
+            for (number, root) in self.roots.iter().enumerate().filter(|_| exists) {
+                let folder = package
+                    .iter()
+                    .fold(root.clone(), |path, name| path.join(name));
+                for name in self.source.files.list(&folder) {
+                    names.entry(name).or_insert(number);
+                }
+            }
             self.folders.insert(package.to_vec(), names);
         }
         &self.folders[package]
@@ -317,12 +385,12 @@ impl Loader<'_> {
     /// Whether a package has a class, in a file of its own unless it is known already.
     fn has_class(&mut self, package: &[String], class: &str) -> bool {
         self.known.contains(&(package.to_vec(), class.to_owned()))
-            || self.names(package).contains(&format!("{class}.java"))
+            || self.names(package).contains_key(&format!("{class}.java"))
     }
 
     fn has_package(&mut self, package: &[String]) -> bool {
         self.known.iter().any(|(known, _)| known == package)
-            || self.names(package).iter().any(|name| {
+            || self.names(package).keys().any(|name| {
                 let extension = Path::new(name).extension();
                 extension.is_some_and(|extension| extension == "java")
             })
@@ -361,6 +429,8 @@ impl Loader<'_> {
                 {
                     packages.push(&import.path);
                 }
+                // It only matters if the program uses it.
+                None if file.is_dependency => {}
                 None => return self.missing(import),
             }
         }
@@ -398,10 +468,17 @@ impl Loader<'_> {
         } else {
             "class"
         };
-        let reason = if self.root.is_some() {
-            "no file of the program has it"
-        } else {
+        let has_archive = self.roots.iter().any(|root| {
+            let extension = root.extension();
+            extension.is_some_and(|extension| extension == "jar")
+        });
+        let reason = if self.roots.is_empty() {
             "the first file is not in the folder of its package, so others cannot be found"
+        } else if has_archive {
+            "archives in `libs` cannot be used yet; extract the one that ends with \
+             `-sources.jar` to a folder there"
+        } else {
+            "no file of the program or in `libs` has it"
         };
         import
             .position

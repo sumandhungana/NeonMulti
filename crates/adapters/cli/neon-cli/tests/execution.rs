@@ -110,6 +110,28 @@ fn programs_can_have_several_packages() {
     }
 }
 
+/// The program uses minimal-json, whose source code is in `libs` as it was published on Maven
+/// Central. `java` printed the output, which ends with an exception from the library.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_can_use_libraries() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/json");
+    let expected = |name: &str| fs::read(folder.join(name)).expect("output exists");
+    for (setting, value) in [
+        ("NEON_GC_CHECK", "97"),
+        ("NEON_GC_INTERVAL", "1"),
+        ("NEON_TURNS", "1"),
+    ] {
+        let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
+            .args(["run", "Main.java"])
+            .current_dir(&folder)
+            .env(setting, value));
+        assert_eq!(text(&output.stderr), text(&expected("expected.err")));
+        assert_eq!(text(&output.stdout), text(&expected("expected.out")));
+        assert_eq!(output.status.code(), Some(1));
+    }
+}
+
 /// Overwrites every object that the garbage collector could free, and runs all programs again.
 /// If the compiler forgot to mention a reference, they do something else or end with an error.
 #[test]

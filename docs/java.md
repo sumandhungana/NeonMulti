@@ -11,6 +11,10 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 ## What works
 
+- Libraries in source form, in the folder `libs` next to the program; see
+  [below](#using-libraries).
+- Annotations, which have no effect besides `@Override`, and `@interface`.
+- `Reader`, `Writer`, `StringReader`, `StringWriter` and classes of one's own that extend them.
 - Programs of several files and packages. A class `a.b.C` is in `a/b/C.java`, below the folder
   that the package of the first file implies, as with `java Main.java` since Java 22. Only files
   whose classes are mentioned are read. Imports of single classes, of packages and of nested
@@ -103,6 +107,31 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 Everything else is reported as "not supported yet" with its position.
 
+### Using libraries
+
+Each library is a folder in `libs`, next to the folders of the program's packages. It contains
+the source files of the library in the folders of their packages. Many libraries on Maven
+Central have them in the archive whose name ends with `-sources.jar`, which is a zip file:
+
+```text
+Main.java
+libs/minimal-json/com/eclipsesource/json/Json.java
+libs/minimal-json/com/eclipsesource/json/JsonArray.java
+...
+```
+
+`Main.java` can then `import com.eclipsesource.json.Json`. Only what the program uses has to be
+supported. Where that is not the case, the message names the place in the library and the line
+of the program that needs it:
+
+```text
+error: libs/x/x/L.java:9:19: not supported yet: the class `Phaser` (needed by M.java:2)
+```
+
+[minimal-json](https://github.com/ralfstx/minimal-json) 0.9.5 works in all the ways that
+`tests/projects/json` uses it. Libraries that need reflection do not work. The license of
+a library applies to executables that contain it.
+
 ### Finding mistakes with threads
 
 With the environment variable `NEON_TURNS` set to a number, that number decides when threads
@@ -175,7 +204,10 @@ The program also ends with a message if all threads wait for each other.
   classes can be used without an import.
 - A method with the same name and parameters as one that is only visible in another package,
   in a subclass, is not supported. In Java, both exist side by side.
-- Libraries of others cannot be used yet; see [ADR 20](adr/0020-libraries-from-source.md).
+- `javac` rejects some mistakes in libraries and annotations that are not reported here, such as
+  a missing value of an annotation.
+- Archives in `libs` have to be extracted; see [ADR 20](adr/0020-libraries-from-source.md).
+- `Writer.append` only takes strings and characters, since `CharSequence` is missing.
 
 ## Plan
 
@@ -197,8 +229,8 @@ The program also ends with a message if all threads wait for each other.
 | J7c (done) | Streams, `import static` | J6 |
 
 Programs of several files and libraries have their steps in
-[ADR 20](adr/0020-libraries-from-source.md), of which L1 is done. The garbage collector has its
-own steps in [ADR 17](adr/0017-garbage-collection.md), and
+[ADR 20](adr/0020-libraries-from-source.md), of which L1 and L2 are done. The garbage
+collector has its own steps in [ADR 17](adr/0017-garbage-collection.md), and
 threads have theirs in [ADR 18](adr/0018-threads.md).
 
 ## Testing

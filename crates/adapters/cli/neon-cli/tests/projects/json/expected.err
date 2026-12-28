@@ -1,0 +1,4 @@
+Exception in thread "main" java.lang.NullPointerException: name is null
+	at com.eclipsesource.json.JsonObject.add(JsonObject.java:329)
+	at com.eclipsesource.json.JsonObject.add(JsonObject.java:190)
+	at Main.main(Main.java:122)

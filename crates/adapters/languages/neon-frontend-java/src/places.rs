@@ -195,7 +195,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             classes.can_access_through(source.access, declaring, class, from)
         };
         if is_accessible {
-            return Ok((declaring, field));
+            return match &info.fields[field].problem {
+                Some(problem) => Err(problem.clone()),
+                None => Ok((declaring, field)),
+            };
         }
         let access = match source.access {
             Access::Private => "is private",

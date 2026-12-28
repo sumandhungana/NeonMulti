@@ -3,7 +3,7 @@
 Status: Accepted
 Date: 2026-12-28
 
-Step L1 is implemented.
+Steps L1 and L2 are implemented.
 
 ## Context
 
@@ -103,7 +103,7 @@ Imports from outside of `java` were removed first.
 | Step | Adds | Finished when |
 |---|---|---|
 | L1 (done) | The port for files, errors with file names, Java packages, full class names, access between packages | A Java program of several packages prints the same as with `java`, and invalid access is rejected |
-| L2 | `libs` with folders of sources, annotations, unsupported code that is not used, the missing parts of our library | A program uses an unchanged minimal-json, with the output of `java` |
+| L2 (done) | `libs` with folders of sources, annotations, unsupported code that is not used, the missing parts of our library | A program uses an unchanged minimal-json, with the output of `java` |
 | L3 | `-sources.jar` files; org.json as the second library | The same for org.json |
 | L4 | `neon fetch` with `pom.xml`, checksums and licenses | A new folder with only a `pom.xml` and a program runs after `neon fetch` |
 | GO8 | Go packages and `vendor` | As planned in go.md, after GO7 |
@@ -120,6 +120,21 @@ Imports from outside of `java` were removed first.
   that are reported as not supported, and a file outside of its folder, where the rules of
   `java Main.java` differ from those of `javac`.
 - Compiling the largest test programs takes about 3% longer.
+
+### Notes on L2
+
+- What is not supported in a library is tolerated on three levels. A method or constructor whose
+  body cannot be parsed or compiled matters once something calls it. A member whose declaration
+  has an unknown type matters once it is used. A class with an unknown supertype, or in a file
+  that cannot be parsed at all, matters once code names it.
+- The rules of the language are only checked in library code that is used, since its authors
+  compiled it already.
+- Every request to compile a function remembers the call that led to it. That is how messages
+  find the line in the program.
+- minimal-json needed nothing new in the language, but `Reader` and `Writer` with all their
+  methods, `ClassNotFoundException`, `Serializable`, `Float.parseFloat`, `String.getChars` and
+  three methods for parts of a `char[]`.
+- org.json stops at `Reader.markSupported`, which is the first of the gaps for L3.
 
 ## Answers of the project owner
 
