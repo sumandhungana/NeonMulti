@@ -24,6 +24,7 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [16](0016-generics-by-erasure.md) | Generic code is compiled once, for erased types | Accepted |
 | [17](0017-garbage-collection.md) | Free memory with a precise collector that does not move objects | Accepted |
 | [18](0018-threads.md) | Threads take turns at first, and only programs with threads pay for them | Accepted |
+| [19](0019-go.md) | Go values are taken apart, and goroutines get stacks of their own | Accepted |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 
