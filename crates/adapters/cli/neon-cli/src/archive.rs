@@ -53,6 +53,11 @@ impl Archive {
         Ok(Self { bytes, entries })
     }
 
+    /// Whether there is a file whose name ends like this.
+    pub(crate) fn has_file_with(&self, end: &str) -> bool {
+        self.entries.keys().any(|path| path.ends_with(end))
+    }
+
     /// Lists the names of the files and folders in a folder, which is empty for the outermost.
     pub(crate) fn list(&self, folder: &str) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();

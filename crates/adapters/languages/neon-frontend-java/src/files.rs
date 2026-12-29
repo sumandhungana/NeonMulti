@@ -25,6 +25,9 @@ pub(crate) const LIBRARY_PATH: &str = "<neon>/java/lang.java";
 /// The folder with the libraries that a program uses.
 const DEPENDENCIES: &str = "libs";
 
+/// Where projects for Maven and Gradle have the folders of their packages.
+const SOURCES: &str = "src/main/java";
+
 /// The files of a program, starting with the one that it is run with.
 #[derive(Debug, Default)]
 pub(crate) struct Files {
@@ -86,10 +89,11 @@ impl Files {
         let (file, mentioned) = self.parse(source.path, source.text, Origin::Program)?;
         let absolute = source.files.absolute(source.path);
         let root = root(source.path, &absolute, &file.package);
+        let file_depth = file.package.len() + 1;
         self.parsed.push(file);
         let mut loader = Loader {
             source,
-            roots: roots(source, root),
+            roots: roots(source, root, &absolute, file_depth),
             folders: HashMap::new(),
             known: HashSet::new(),
         };
@@ -164,12 +168,29 @@ fn unusable((package, class): ClassName, error: JavaError) -> ast::File {
 }
 
 /// The folders that contain those of all packages: that of the program, and those of its
-/// dependencies.
-fn roots(source: &Source<'_>, root: Option<PathBuf>) -> Vec<PathBuf> {
+/// dependencies. The absolute path of the first file is `depth` names below the former.
+fn roots(
+    source: &Source<'_>,
+    root: Option<PathBuf>,
+    absolute: &Path,
+    depth: usize,
+) -> Vec<PathBuf> {
     let Some(root) = root else {
         return Vec::new();
     };
-    let folder = root.join(DEPENDENCIES);
+    // In projects for Maven and Gradle, the libraries are next to `src`.
+    let is_nested = absolute
+        .ancestors()
+        .nth(depth)
+        .is_some_and(|root| root.ends_with(SOURCES));
+    let project = if !is_nested {
+        root.clone()
+    } else if root.ends_with(SOURCES) {
+        root.ancestors().nth(3).unwrap_or(&root).to_owned()
+    } else {
+        root.join("../../..")
+    };
+    let folder = project.join(DEPENDENCIES);
     let mut names = source.files.list(&folder);
     names.sort_unstable();
     let folders = names.into_iter().map(|name| folder.join(name));

@@ -125,6 +125,46 @@ fn programs_can_use_archives() {
     run_with_library("orgjson");
 }
 
+/// A new folder needs only a program and a `pom.xml`. The repository is a folder as well, so this
+/// does not use the network.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_can_use_fetched_libraries() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/orgjson");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fetched");
+    if folder.exists() {
+        fs::remove_dir_all(&folder).expect("folder can be removed");
+    }
+    let library = folder.join("repository/org/json/json/20240303");
+    fs::create_dir_all(&library).expect("folder can be created");
+    let archive = "json-20240303-sources.jar";
+    fs::copy(project.join("libs").join(archive), library.join(archive)).expect("archive exists");
+    let names =
+        "<groupId>org.json</groupId><artifactId>json</artifactId><version>20240303</version>";
+    let write = |path: PathBuf, text: String| fs::write(path, text).expect("file can be written");
+    let pom = format!("<project>{names}</project>");
+    write(library.join("json-20240303.pom"), pom);
+    let pom = format!("<dependencies><dependency>{names}</dependency></dependencies>");
+    write(folder.join("pom.xml"), format!("<project>{pom}</project>"));
+    fs::copy(project.join("Main.java"), folder.join("Main.java")).expect("program exists");
+
+    let neon = |arguments: &[&str]| {
+        run(Command::new(env!("CARGO_BIN_EXE_neon"))
+            .args(arguments)
+            .current_dir(&folder)
+            .env("NEON_REPOSITORY", folder.join("repository")))
+    };
+    let output = neon(&["fetch"]);
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(
+        text(&output.stdout),
+        "org.json:json:20240303 (unknown license)\n\
+         1 library in `libs`: 1 downloaded, 0 already there, 0 removed\n"
+    );
+    let expected = fs::read(project.join("expected.out")).expect("output exists");
+    assert_eq!(text(&neon(&["run", "Main.java"]).stdout), text(&expected));
+}
+
 /// Runs a program for which `java` printed the output. It ends with an exception from the library.
 fn run_with_library(project: &str) {
     let projects = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects");

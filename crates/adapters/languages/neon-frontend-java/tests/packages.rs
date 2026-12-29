@@ -529,6 +529,21 @@ fn libraries_are_found_in_their_folders() {
 }
 
 #[test]
+fn libraries_can_be_next_to_the_sources() {
+    let library = "package x; public class L { public static int f() { return 1; } }";
+    for folder in ["src/main/java", "project/src/main/java"] {
+        let project = folder.trim_end_matches("src/main/java");
+        let source = format!(
+            "== {folder}/p/M.java\npackage p; class M {{ int i = x.L.f(); }}
+== {project}libs/x/x/L.java\n{library}"
+        );
+        let text = compile(&source).unwrap().to_string().replace("\\\\", "/");
+        let expected = format!("source 1 \"{project}libs/x/x/L.java\"");
+        assert!(text.contains(&expected), "{text}");
+    }
+}
+
+#[test]
 fn annotations_have_no_effect() {
     let source = "== M.java
 import java.lang.annotation.*; import a.Note;

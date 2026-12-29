@@ -37,7 +37,7 @@ crates/
       neon-codegen-llvm    NIR to LLVM IR
       neon-linker          LLVM IR to an executable, using clang
     cli/
-      neon-cli             The command line; plugs everything together
+      neon-cli             The command line; plugs everything together. Also fetches libraries
   runtime/                 Linked into compiled programs, not part of the compiler
     neon-runtime           Printing, math, errors
     neon-scheduler         Threads, and whose turn it is

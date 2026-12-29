@@ -3,7 +3,7 @@
 Status: Accepted
 Date: 2026-12-28
 
-Steps L1 to L3 are implemented.
+All steps for Java, L1 to L4, are implemented.
 
 ## Context
 
@@ -105,7 +105,7 @@ Imports from outside of `java` were removed first.
 | L1 (done) | The port for files, errors with file names, Java packages, full class names, access between packages | A Java program of several packages prints the same as with `java`, and invalid access is rejected |
 | L2 (done) | `libs` with folders of sources, annotations, unsupported code that is not used, the missing parts of our library | A program uses an unchanged minimal-json, with the output of `java` |
 | L3 (done) | `-sources.jar` files; org.json as the second library | The same for org.json |
-| L4 | `neon fetch` with `pom.xml`, checksums and licenses | A new folder with only a `pom.xml` and a program runs after `neon fetch` |
+| L4 (done) | `neon fetch` with `pom.xml`, checksums and licenses | A new folder with only a `pom.xml` and a program runs after `neon fetch` |
 | GO8 | Go packages and `vendor` | As planned in go.md, after GO7 |
 
 ### Notes on L1
@@ -152,6 +152,26 @@ Imports from outside of `java` were removed first.
   `URLDecoder`, `Locale`, `java.lang.reflect.Array` and a few methods. In the language, only
   the type that a call of `super.method()` is expected to have was missing.
 - Java 21 agrees with all of about 61,000 results of random calculations with large numbers.
+
+### Notes on L4
+
+- `neon fetch` is a part of `neon-cli`, in the folder `fetch`. The compiler does not know it. It
+  starts `curl`, and only accepts `https`. XML and SHA-256 are about 300 lines of our own, so
+  there is still no dependency.
+- Like Maven, it follows parents, properties, `dependencyManagement` with imports, scopes,
+  optional libraries and exclusions, and the shortest way decides on a version. Profiles, ranges
+  of versions, snapshots, classifiers and other repositories are not supported. All but profiles
+  and repositories are reported.
+- Libraries of the scope `provided` count if the project itself names them.
+- `neon.lock` has the checksums and belongs into version control. A download with another one is
+  an error. The first download of a library is trusted, since only the connection is checked.
+- Files that `neon fetch` did not write, or that somebody changed, are never overwritten or
+  removed.
+- A library without sources is an error if the project names it, and a note if another library
+  does. Many of those are empty or contain only annotations.
+- In projects with the folder `src/main/java`, `libs` is next to `src`.
+- Fetching commons-text with commons-csv, gson with slf4j, guava, and jackson-databind works, but
+  the lists of libraries were not compared with those of Maven, which was not at hand.
 
 ## Answers of the project owner
 

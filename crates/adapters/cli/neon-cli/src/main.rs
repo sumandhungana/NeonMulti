@@ -2,6 +2,7 @@
 //! compiler.
 
 mod archive;
+mod fetch;
 mod files;
 mod languages;
 mod trace;
@@ -25,6 +26,8 @@ Usage:
   neon emit nir <FILE>             Print the NIR of a program
   neon emit llvm <FILE>            Print the LLVM IR of a program
   neon languages                   List the source languages
+  neon fetch [POM]                 Download the libraries that a pom.xml names to
+                                   the folder libs next to it, as source code
 
 The language is chosen by the extension of FILE.
 
@@ -37,7 +40,9 @@ Options:
 Environment:
   NEON_CLANG       The clang executable to use, if not the one installed with neon
                    or `clang` on the path
-  NEON_RUNTIME     The runtime library to link, if not the one next to neon";
+  NEON_RUNTIME     The runtime library to link, if not the one next to neon
+  NEON_REPOSITORY  Where to fetch libraries from, if not Maven Central; an https
+                   address or a folder";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -55,6 +60,7 @@ enum Command {
     },
     EmitNir(PathBuf),
     EmitLlvm(PathBuf),
+    Fetch(PathBuf),
 }
 
 /// Parses the arguments that follow the program name.
@@ -86,9 +92,12 @@ fn parse_arguments(arguments: &[OsString]) -> Result<Command, String> {
         }),
         ["emit", "nir", _] => Ok(Command::EmitNir(path(2))),
         ["emit", "llvm", _] => Ok(Command::EmitLlvm(path(2))),
-        [command @ ("run" | "build" | "emit" | "languages"), ..] => {
-            Err(format!("wrong arguments for `{command}`"))
-        }
+        ["fetch"] => Ok(Command::Fetch("pom.xml".into())),
+        ["fetch", _] => Ok(Command::Fetch(path(1))),
+        [
+            command @ ("run" | "build" | "emit" | "languages" | "fetch"),
+            ..,
+        ] => Err(format!("wrong arguments for `{command}`")),
         [other, ..] => Err(format!("unknown command `{other}`")),
     }
 }
@@ -154,6 +163,7 @@ fn execute(command: Command, observer: &dyn Observer) -> Result<i32, AdapterErro
             NirVersion::CURRENT
         ),
         Command::Languages => print!("{}", languages::overview()),
+        Command::Fetch(pom) => print!("{}", fetch::fetch(&pom)?),
         Command::Run { source, arguments } => return run(&source, &arguments, observer),
         Command::Build { source, output } => {
             let output = output.unwrap_or_else(|| default_output(&source));
@@ -241,11 +251,22 @@ mod tests {
         assert_eq!(parse(&["build", "-o", "b", "a.nir"]), build(Some("b")));
         let emit = Command::EmitLlvm("a.nir".into());
         assert_eq!(parse(&["emit", "llvm", "a.nir"]), Ok(emit));
+        assert_eq!(parse(&["fetch"]), Ok(Command::Fetch("pom.xml".into())));
+        assert_eq!(
+            parse(&["fetch", "a/b.xml"]),
+            Ok(Command::Fetch("a/b.xml".into()))
+        );
     }
 
     #[test]
     fn rejects_unknown_and_incomplete_commands() {
-        for arguments in [&["frob"][..], &["build"], &["run"], &["emit", "x", "a"]] {
+        for arguments in [
+            &["frob"][..],
+            &["build"],
+            &["run"],
+            &["emit", "x", "a"],
+            &["fetch", "a", "b"],
+        ] {
             assert!(parse(arguments).is_err(), "{arguments:?}");
         }
     }

@@ -109,8 +109,36 @@ Everything else is reported as "not supported yet" with its position.
 
 ### Using libraries
 
-Each library is an archive or a folder in `libs`, next to the folders of the program's packages.
-It contains the source files of the library in the folders of their packages. Many libraries on
+`neon fetch` downloads the libraries that a `pom.xml` names, and those that they need, from Maven
+Central. It needs no Maven or JDK, only `curl`, which Windows and macOS come with:
+
+```xml
+<project>
+  <dependencies>
+    <dependency>
+      <groupId>org.json</groupId>
+      <artifactId>json</artifactId>
+      <version>20240303</version>
+    </dependency>
+  </dependencies>
+</project>
+```
+
+```text
+> neon fetch
+org.json:json:20240303 (Public Domain)
+1 library in `libs`: 1 downloaded, 0 already there, 0 removed
+> neon run Main.java
+```
+
+It also writes `neon.lock` with the checksums of the libraries. Keep that file in version control,
+so that everybody gets the same ones. Projects for Gradle can list their libraries in such a
+`pom.xml` as well. `NEON_REPOSITORY` names another repository, by its address or as a folder.
+
+Libraries can also be added by hand.
+
+Each library is an archive or a folder in `libs`, next to the folders of the program's packages,
+or next to `src` if those are in `src/main/java`. It contains the source files of the library in the folders of their packages. Many libraries on
 Maven Central have them in the archive whose name ends with `-sources.jar`, which can be used as
 it is:
 
@@ -243,7 +271,7 @@ The program also ends with a message if all threads wait for each other.
 | J7c (done) | Streams, `import static` | J6 |
 
 Programs of several files and libraries have their steps in
-[ADR 20](adr/0020-libraries-from-source.md), of which L1 to L3 are done. The garbage
+[ADR 20](adr/0020-libraries-from-source.md), all of which are done for Java. The garbage
 collector has its own steps in [ADR 17](adr/0017-garbage-collection.md), and
 threads have theirs in [ADR 18](adr/0018-threads.md).
 

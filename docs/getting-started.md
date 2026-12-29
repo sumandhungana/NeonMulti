@@ -22,6 +22,7 @@ There is no package yet; [build it yourself](#build-neonmulti-yourself).
 neon run Main.java                        # compile and run
 neon run Echo.java one two                # with arguments for the program
 neon build Main.java -o main.exe          # create an executable
+neon fetch                                # download the libraries in a pom.xml
 neon languages                            # list the languages
 ```
 
