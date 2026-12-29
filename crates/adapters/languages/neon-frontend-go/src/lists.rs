@@ -904,7 +904,7 @@ impl Checker<'_> {
                 Ok(self.new_pointer(position, value))
             }
             (Builtin::Recover, []) => self.recover(position),
-            (Builtin::Delete | Builtin::Clear, _) => {
+            (Builtin::Delete | Builtin::Clear | Builtin::Close, _) => {
                 position.semantic("a call without a value is used as value")
             }
             (Builtin::Panic, _) => position.semantic("a call without a value is used as value"),
@@ -926,11 +926,16 @@ impl Checker<'_> {
         if self.types.entry(ty).is_some() && builtin == Builtin::Length {
             return self.map_length(position, list);
         }
+        if let Some((element, _)) = self.types.channel(ty) {
+            let is_length = builtin == Builtin::Length;
+            return self.channel_size(position, list, element, is_length);
+        }
         if matches!(ty, GoType::Parameter(_)) && self.types.element(ty).is_none() {
             let has_length = |ty: GoType| {
                 let is_text = ty.basic() == GoType::String;
                 self.types.element(ty).is_some() && !(is_text && builtin == Builtin::Capacity)
                     || self.types.entry(ty).is_some() && builtin == Builtin::Length
+                    || self.types.channel(ty).is_some()
             };
             if self.types.all(ty, has_length) {
                 return Ok(self.open_result(position, GoType::Int));
@@ -975,6 +980,7 @@ impl Checker<'_> {
         };
         match &source.kind {
             Name(_) | Literal(_) | Type(_) | Function(_) => false,
+            ast::ExpressionKind::Receive(_) => true,
             Group(inner)
             | Unary(_, inner)
             | Select(inner, _)
@@ -1043,6 +1049,14 @@ impl Checker<'_> {
             };
             let parts = self.new_map(position, ty, size)?;
             return Ok(self.operand_at(position, ty, parts));
+        }
+        if self.types.channel(ty).is_some() {
+            let size = match sizes {
+                [] => int(0),
+                [size] => self.bound(size)?.value,
+                _ => return position.semantic("make of a channel needs at most a size"),
+            };
+            return self.new_channel(position, ty, size);
         }
         let (GoType::Slice(_), Some(element)) = (self.types.underlying(ty), self.types.element(ty))
         else {
@@ -1347,11 +1361,11 @@ impl Checker<'_> {
                 let helper = self.helper(Helper::SameInterface);
                 self.compare_with(Position::LIBRARY, op, helper, arguments)
             }
-            GoType::Pointer(_) => {
+            GoType::Pointer(_) | GoType::Channel(_) => {
                 let target = self.types.target(ty).unwrap_or(ty);
                 let mut arguments = self.parts_of(lhs);
                 arguments.extend(self.parts_of(rhs));
-                if self.types.is_compound(target) {
+                if target == ty || self.types.is_compound(target) {
                     // Both are references to the object itself.
                     let predicate = if op == BinaryOp::Equal {
                         IntPredicate::Eq

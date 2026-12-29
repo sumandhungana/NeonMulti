@@ -264,29 +264,28 @@ fn threads_can_run_in_any_order() {
 #[ignore = "needs clang and the runtime library"]
 fn goroutines_can_run_in_any_order() {
     let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
-    let program = programs.join("GoGoroutines.go");
-    let expected = fs::read(program.with_extension("out")).expect("output exists");
-    let executable = build(&program);
-    // Each of them keeps a processor busy.
-    for seeds in (1..=20).collect::<Vec<_>>().chunks(5) {
+    for name in ["GoGoroutines", "GoChannels", "GoSelect"] {
+        let program = programs.join(name).with_extension("go");
+        let expected = fs::read(program.with_extension("out")).expect("output exists");
+        let executable = build(&program);
         thread::scope(|scope| {
-            for seed in seeds {
+            for seed in 1..=20 {
                 let (executable, expected) = (&executable, &expected);
                 scope.spawn(move || {
                     let interval = if seed % 4 == 0 { "101" } else { "0" };
                     let output = run(Command::new(executable)
                         .env("NEON_TURNS", seed.to_string())
                         .env("NEON_GC_INTERVAL", interval));
-                    assert_eq!(text(&output.stdout), text(expected), "seed {seed}");
-                    assert_eq!(output.status.code(), Some(0), "seed {seed}");
+                    assert_eq!(text(&output.stdout), text(expected), "{name}, seed {seed}");
+                    assert_eq!(output.status.code(), Some(0), "{name}, seed {seed}");
                 });
             }
         });
     }
 }
 
-/// Runs all Go programs next to a goroutine that creates objects all the time. The one that starts
-/// goroutines itself relies on time, of which the other goroutine can take any amount.
+/// Runs all Go programs next to a goroutine that creates objects all the time. Two that rely
+/// on time are left out, since the other goroutine can take any amount of it.
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn go_programs_do_the_same_next_to_another_goroutine() {
@@ -337,7 +336,10 @@ func main() {
         .expect("programs exist")
         .map(|entry| entry.expect("entry is readable").path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "go"))
-        .filter(|path| path.file_stem().is_some_and(|name| name != "GoGoroutines"))
+        .filter(|path| {
+            path.file_stem()
+                .is_some_and(|name| name != "GoGoroutines" && name != "GoChannels")
+        })
         .collect();
     thread::scope(|scope| {
         for program in &programs {
@@ -369,6 +371,29 @@ fn goroutines_can_end_programs() {
             "panic: one [recovered]\n\tpanic: again one\n",
         ),
         ("select {}", "", DEADLOCK),
+        ("var c chan int; <-c", "", DEADLOCK),
+        ("var c chan int; for range c { }", "", DEADLOCK),
+        ("c := make(chan int, 1); c <- 1; c <- 1", "", DEADLOCK),
+        (
+            "c := make(chan int); go func() { <-c }(); select { case v := <-c: fmt.Println(v) }",
+            "",
+            DEADLOCK,
+        ),
+        (
+            "c := make(chan int); go func() { c <- 1 }(); fmt.Println(<-c); close(c); close(c)",
+            "1\n",
+            "panic: close of closed channel\n",
+        ),
+        (
+            "c := make(chan int); go func() { close(c) }(); select { case c <- 1: }",
+            "",
+            "panic: send on closed channel\n",
+        ),
+        (
+            "n := -1; c := make(chan int, n); close(c)",
+            "",
+            "panic: makechan: size out of range\n",
+        ),
         ("go func() { select {} }(); select {}", "", DEADLOCK),
         (
             "go func() { time.Sleep(1000); fmt.Println(\"late\") }(); select {}",

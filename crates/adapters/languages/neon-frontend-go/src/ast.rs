@@ -64,8 +64,18 @@ pub(crate) enum TypeKind {
     Interface(Rc<Vec<InterfaceElement>>),
     /// `map[key]value`
     Map(Rc<Type>, Rc<Type>),
+    /// `chan element`, `<-chan element` or `chan<- element`
+    Channel(Direction, Rc<Type>),
     /// `name[types]`
     Generic(String, Rc<Vec<Type>>),
+}
+
+/// What can be done with a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Both,
+    Send,
+    Receive,
 }
 
 #[derive(Debug)]
@@ -181,8 +191,10 @@ pub(crate) enum StatementKind {
     TypeSwitch(Box<TypeSwitch>),
     Defer(Expression),
     Go(Expression),
-    /// `select {}`, which waits forever.
-    Wait,
+    /// `channel <- value`
+    Send(Expression, Expression),
+    /// Without clauses, it waits forever.
+    Select(Vec<SelectClause>),
     Labeled(Name, Box<Statement>),
     Break(Option<Name>),
     Continue(Option<Name>),
@@ -242,6 +254,22 @@ pub(crate) struct Clause {
 }
 
 #[derive(Debug)]
+pub(crate) struct SelectClause {
+    pub(crate) position: Position,
+    /// `None` for `default`.
+    pub(crate) action: Option<Communication>,
+    pub(crate) body: Vec<Statement>,
+}
+
+/// What a case of a `select` waits for.
+#[derive(Debug)]
+pub(crate) enum Communication {
+    Send(Expression, Expression),
+    /// The value is the channel. The targets get what is received, and whether it was sent.
+    Receive(Range),
+}
+
+#[derive(Debug)]
 pub(crate) struct Expression {
     pub(crate) position: Position,
     pub(crate) kind: ExpressionKind,
@@ -275,6 +303,8 @@ pub(crate) enum ExpressionKind {
     Address(Box<Expression>),
     /// `*pointer`, which can also be a type
     Dereference(Box<Expression>),
+    /// `<-channel`
+    Receive(Box<Expression>),
     Function(Box<Function>),
     /// `value.(type)`, without a type in the head of a type switch
     Assert(Box<Expression>, Option<Type>),

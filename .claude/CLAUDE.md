@@ -44,7 +44,7 @@ The first objective is to implement:
    `docs/adr/0018-threads.md`, T1 to T3 done;
    several files and libraries follow `docs/adr/0020-libraries-from-source.md`,
    L1 to L4 done)
-9. Go, in the steps planned in `docs/go.md`. (GO1 to GO6a done, goroutines follow
+9. Go, in the steps planned in `docs/go.md`. (GO1 to GO6b done, goroutines follow
    `docs/adr/0021-goroutines.md`)
 
 Update this list when an item is finished.

@@ -13,9 +13,8 @@ func pauseGoroutine()
 // Lets others continue.
 func runtimeGosched()
 
-// Lets others continue for some nanoseconds, or forever.
+// Lets others continue for some nanoseconds.
 func sleepFor(nanoseconds int64)
-func waitForever()
 
 func goroutineMain() { goroutineFunction()() }
 func goStatement(call func()) {

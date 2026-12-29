@@ -459,7 +459,10 @@ fn reports_what_is_not_supported() {
             "types this large",
         ),
         ("var z struct{ a [1<<40]int }", "arrays this large"),
-        ("select { default: }", "`select` with cases"),
+        (
+            "<-chan int(nil)",
+            "conversions after `<-` without parentheses around the type",
+        ),
         ("go copy(l, l)", "`copy`, `delete` and `clear` with `go`"),
         ("goto L", "`goto`"),
         ("x = min(1, 2)", "`min`"),
@@ -1805,4 +1808,162 @@ fn loops_let_goroutines_continue() {
     };
     assert_eq!(pauses("f()"), Vec::<String>::new());
     assert_eq!(pauses("go f()"), ["main.main"]);
+}
+
+#[test]
+fn accepts_channels() {
+    for declarations in [
+        "func f(c chan int) { c <- 1; <-c; v := <-c; _ = v; w, ok := <-c; _, _ = w, ok; (<-c) }",
+        "func f(c <-chan int) { for v := range c { _ = v }; for range c { } }",
+        "func f(c chan any, d chan float64) { c <- 1; c <- \"a\"; c <- nil; d <- 1 }",
+        "func f(c chan int) { if v, ok := <-c; ok { _ = v }; var r <-chan int = c; var s chan<- int = c; _, _ = r, s }",
+        "func f(c chan bool) { if <-c { }; for <-c { }; switch <-c { case true: } }",
+        "type C chan int; type D <-chan int; func f(c C, d chan int) { var r <-chan int = c; var e D = d; _, _ = r, e; _ = chan int(c); _ = (<-chan int)(c) }",
+        "func f(n uint8) { c := make(chan int, n); _ = len(c) + cap(c); _ = make(<-chan int); _ = make(chan<- string, 2.0) }",
+        "func f(c chan int, d <-chan int) { _ = c == d; _ = d != c; _ = c == nil; m := map[chan int]int{c: 1}; _ = m }",
+        "func f(c chan int) { select { case <-c: case v := <-c: _ = v; case v, ok := <-c: _, _ = v, ok; case c <- 1: default: } }",
+        "func f(c chan int) { var s []int; var m map[int]bool; select { case s[0], m[1] = <-c: case _ = <-c: case (<-c): } }",
+        "func f(c chan int) { L: for { select { case <-c: break L; default: continue L } } }",
+        "func f(c chan int) int { select { case <-c: return 1; case c <- 1: panic(1) } }",
+        "func f(c chan int) int { for { select { case <-c: break } } }",
+        "func f(c chan (<-chan int), d chan<- chan int, e <-chan <-chan int) { <-<-c; d <- make(chan int); <-<-e }",
+        "type T struct { c chan T; r, s <-chan *T }; func f(t T) { t.c <- t; t = <-t.c; <-t.r }",
+        "type T chan T; func f(t T) { t <- t; t = <-t }",
+        "func F[T any](c chan T, v T) T { c <- v; return <-c }; func f() { F(make(chan int), 1); F(make(chan string), \"a\") }",
+        "func F[T any](c <-chan T) (v T) { return }; func f(c chan int) { var i int = F(c); _ = i }",
+        "func F[C ~chan E, E any](c C) (e E) { for v := range c { e = v }; return }; type C chan int; func f(c C) { _ = F(c) + 1 }",
+        "func F[C chan int | chan string](c C) { _ = len(c); close(c) }",
+        "func f(x any) { switch x.(type) { case chan int: case <-chan int: case chan<- int: } }",
+        "func f(c chan func(), d chan struct{ a int }) { (<-c)(); _ = (<-d).a }",
+        "func f(c chan int) { close(c); defer close(c); go close(c) }",
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        if let Err(error) = compile_file(&source) {
+            panic!("{declarations}: {}", error.message);
+        }
+    }
+}
+
+#[test]
+fn rejects_wrong_uses_of_channels() {
+    for (declarations, message) in [
+        (
+            "func f(c <-chan int) { c <- 1 }",
+            "cannot send to a receive-only channel",
+        ),
+        (
+            "func f(c chan<- int) { <-c }",
+            "cannot receive from a send-only channel",
+        ),
+        (
+            "func f(c chan<- int) { for range c { } }",
+            "cannot receive from a send-only channel",
+        ),
+        (
+            "func f() { <-1 }",
+            "cannot receive from a value of type untyped int",
+        ),
+        (
+            "func f(c int) { c <- 1 }",
+            "cannot send to a value of type int",
+        ),
+        (
+            "func f(c chan int) { for i, v := range c { } }",
+            "range over a channel permits only one iteration variable",
+        ),
+        (
+            "func f(c <-chan int) { close(c) }",
+            "cannot close a receive-only channel",
+        ),
+        (
+            "func f() { close(1) }",
+            "cannot close a value of type untyped int",
+        ),
+        (
+            "func f(c chan int) { x := close(c) }",
+            "a call without a value is used as value",
+        ),
+        (
+            "func f(c chan int) { c <- \"a\" }",
+            "cannot use a value of type untyped string as int in send",
+        ),
+        (
+            "func f(c chan int) { a, b, d := <-c }",
+            "assignment mismatch: 3 on the left but 1 on the right",
+        ),
+        (
+            "func f(c <-chan int) { var r chan int = c; _ = r }",
+            "cannot use a value of type <-chan int as chan int in variable declaration",
+        ),
+        (
+            "type C chan int; type D <-chan int; func f(c C) { _ = D(c) }",
+            "cannot convert a value of type C to D",
+        ),
+        (
+            "func f() { _ = make(chan int, 1, 2) }",
+            "make of a channel needs at most a size",
+        ),
+        (
+            "func f(c chan<- int, d <-chan int) { _ = c == d }",
+            "mismatched types chan<- int and <-chan int for ==",
+        ),
+        (
+            "func f(c chan int) { _ = c < c }",
+            "operator < not defined on values of type chan int",
+        ),
+        (
+            "func f(c chan int) { select { case v := <-c: } }",
+            "declared and not used: v",
+        ),
+        (
+            "func f(c chan int) { select { case _ := <-c: } }",
+            "no new variables on left side of :=",
+        ),
+        (
+            "func f(c chan int) { select { case v := <-c: _ = v; case <-c: _ = v } }",
+            "undefined: v",
+        ),
+        (
+            "func f(c chan int) { select { default: ; default: } }",
+            "multiple defaults in select",
+        ),
+        (
+            "func f(c chan int) { select { case c: } }",
+            "select case must be receive, send or assign recv",
+        ),
+        (
+            "func f(c chan int) { var s string; select { case s = <-c: } }",
+            "cannot use a value of type int as string in assignment",
+        ),
+        (
+            "func f(c chan int) { L: select { case <-c: continue L } }",
+            "invalid continue label L",
+        ),
+        (
+            "func f(c chan int) int { select { case <-c: return 1; default: } }",
+            "missing return",
+        ),
+        (
+            "func f(c chan int) int { select { case <-c: if true { break }; return 1 } }",
+            "missing return",
+        ),
+        (
+            "func F[T any](c chan T) {}; func f(c <-chan int) { F(c) }",
+            "type <-chan int does not match chan T",
+        ),
+        (
+            "func f(c chan (<-chan int)) { c <- 1 }",
+            "cannot use a value of type untyped int as <-chan int in send",
+        ),
+        (
+            "func f(c chan int) { go <-c }",
+            "expression in go must be function call",
+        ),
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        match compile_file(&source) {
+            Ok(_) => panic!("accepted {declarations}"),
+            Err(error) => assert_eq!(error.message, message, "{declarations}"),
+        }
+    }
 }

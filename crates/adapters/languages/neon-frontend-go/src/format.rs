@@ -129,7 +129,7 @@ impl Checker<'_> {
             }
             GoType::String => self.write_call("formatText", &context, parts.clone())?,
             GoType::Bool => self.write_call("formatBool", &context, parts.clone())?,
-            GoType::Pointer(_) | GoType::Function(_) => {
+            GoType::Pointer(_) | GoType::Function(_) | GoType::Channel(_) => {
                 self.write_target(ty, is_visible, &context, &parts, &mut output)?;
                 let mut arguments = vec![self.address_number(parts[0].clone())];
                 arguments.extend(self.text(&name));

@@ -301,7 +301,7 @@ impl Checker<'_> {
             then_body: Vec::new(),
             else_body: vec![hir::Statement::Break(id)],
         });
-        self.bind_range(range, values, &mut statements)?;
+        self.bind_range(range, values, "range clause", &mut statements)?;
         statements.push(hir::Statement::Block(self.block(body)?));
         self.frame.scopes.pop();
         self.frame.targets.pop();
@@ -357,9 +357,9 @@ impl Checker<'_> {
                 let hash = self.helper(Helper::HashAny(is_empty));
                 make(Type::I64, ExpressionKind::Call(hash, parts))
             }
-            GoType::Pointer(_) => {
+            GoType::Pointer(_) | GoType::Channel(_) => {
                 let target = self.types.target(ty).unwrap_or(ty);
-                if self.types.is_compound(target) {
+                if target == ty || self.types.is_compound(target) {
                     let address = self.address_number(parts.remove(0));
                     self.mix(int(2), address)?
                 } else {
@@ -564,7 +564,7 @@ impl Checker<'_> {
                 lhs.append(&mut rhs);
                 make(Type::I64, ExpressionKind::Call(order, lhs))
             }
-            GoType::Pointer(_) => {
+            GoType::Pointer(_) | GoType::Channel(_) => {
                 let lhs = self.address_number(lhs.remove(0));
                 let rhs = self.address_number(rhs.remove(0));
                 numbers(lhs, rhs, false)

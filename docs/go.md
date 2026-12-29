@@ -1,7 +1,7 @@
 # Go
 
 `neon run main.go` compiles Go source to a native executable and runs it. The first five
-steps of the plan work, and the first part of the sixth. [ADR 19](adr/0019-go.md) and
+steps of the plan work, and the sixth except for `sync`. [ADR 19](adr/0019-go.md) and
 [ADR 21](adr/0021-goroutines.md) have the decisions and measurements.
 
 The reference is Go 1.27 with its specification. Programs compile without `go`, which is only
@@ -38,8 +38,10 @@ used to test.
   goroutines.
 - `Print`, `Println`, `Printf`, `Sprint`, `Sprintln`, `Sprintf` and `Errorf` of `fmt`, with all
   verbs, flags and widths, and `errors.New`. Methods `String` and `Error` are used like in Go.
-- Goroutines, on Windows: `go`, `runtime.Gosched`, `time.Sleep` and `select {}`. Thousands of them
-  take turns on one processor. If all wait, the program ends with Go's message.
+- Goroutines, on Windows, with `go`, `runtime.Gosched` and `time.Sleep`. Thousands of them take
+  turns on one processor. If all wait, the program ends with Go's message.
+- Channels with and without a buffer, also for one direction only, with `close`, `len`, `cap`,
+  `range` and `select`.
 - `time.Duration` with its constants and methods.
 - Go's rules on unused variables, imports and labels, on missing `return`, and on duplicate
   cases.
@@ -78,6 +80,8 @@ is reported, and the messages are not always those of Go.
   the last.
 - Goroutines only change where they wait and in loops of the program, not in functions that call
   themselves.
+- `<-chan int(x)`, which receives from the result of a conversion, needs parentheses:
+  `<-(chan int(x))`.
 - Constants whose numerator or denominator has more than 4096 bits are not supported. Go
   rounds them.
 - A shift count that is a constant of a floating-point type, as in `x << float64(2)`, is an
@@ -98,7 +102,7 @@ programs that both reject. Everything else is reported as "not supported yet".
 | GO4 (done) | Interfaces, `any`, type switches, `error`, `defer`, `panic`, `recover`, `fmt.Printf` | GO3 |
 | GO5 (done) | Maps, generic functions and types | GO4 |
 | GO6a (done) | Goroutines, recognizing deadlocks, `time.Sleep` | GO4, [ADR 21](adr/0021-goroutines.md) |
-| GO6b | Channels, `select` | GO6a |
+| GO6b (done) | Channels, `select` | GO6a |
 | GO6c | `sync` | GO6b |
 | GO7 | The library: `strings`, `strconv`, `sort`, `slices`, `maps`, `errors`, `math`, `os`, `bufio`, `time` | GO5 |
 | GO8 | Programs of several files and packages | The port for files, which exists since step L1 of [ADR 20](adr/0020-libraries-from-source.md) |

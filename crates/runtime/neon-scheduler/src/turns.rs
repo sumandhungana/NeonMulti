@@ -188,8 +188,9 @@ pub(crate) fn turn_length(state: &mut u64) -> u32 {
     u32::try_from(next_random(state, longest)).unwrap_or(0)
 }
 
-/// The seed that decides about turns, if there is one.
-pub(crate) fn seed() -> Option<u64> {
+/// The state that decides about turns, if there is one. It is the seed until there are threads.
+#[must_use]
+pub fn seed() -> Option<u64> {
     threads(&mut lock()).random
 }
 

@@ -111,8 +111,9 @@ pub extern "C" fn neon_go_hash_float(value: f64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_go_random() -> i64 {
     static STATE: AtomicU64 = AtomicU64::new(0);
-    // Rust gives each of these other keys.
-    let seed = || RandomState::new().build_hasher().finish() | 1;
+    // Rust gives each of these other keys. Tests need the same numbers each time.
+    let other = || RandomState::new().build_hasher().finish();
+    let seed = || neon_scheduler::seed().unwrap_or_else(other) | 1;
     let old = STATE.load(Ordering::Relaxed);
     let next = mix(if old == 0 { seed() } else { old }, 0x5555);
     STATE.store(next | 1 << 63, Ordering::Relaxed);

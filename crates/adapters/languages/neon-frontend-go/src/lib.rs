@@ -6,6 +6,7 @@
 //! error, never compiled to something approximate.
 
 mod ast;
+mod channels;
 mod check;
 mod error;
 mod format;

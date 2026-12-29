@@ -62,6 +62,20 @@ pub extern "C" fn neon_go_sleep(nanoseconds: i64) {
     }
 }
 
+/// Implements `neon_abi::runtime::GO_CURRENT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_go_current() -> i64 {
+    goroutines::current() as i64
+}
+
+/// Implements `neon_abi::runtime::GO_WAKE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_go_wake(goroutine: i64) {
+    if let Ok(goroutine) = usize::try_from(goroutine) {
+        goroutines::wake(goroutine);
+    }
+}
+
 /// Implements `neon_abi::runtime::GO_WAIT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_go_wait() {

@@ -97,7 +97,7 @@ macOS was not tested. It has no such functions that are not deprecated.
 | Step | Adds | Finished when |
 |---|---|---|
 | GO6a (done) | Stacks in `neon-platform`, the scheduler, `go`, `runtime.Gosched`, `time.Sleep`, deadlocks | Programs with 10,000 goroutines work, also with a collection at every allocation and many orders |
-| GO6b | Channels with and without a buffer, `close`, `range`, `select` | They print the same as with Go, and end in the same way when they are misused |
+| GO6b (done) | Channels with and without a buffer, `close`, `range`, `select` | They print the same as with Go, and end in the same way when they are misused |
 | GO6c | `sync`: `Mutex`, `RWMutex`, `WaitGroup`, `Once` | The same |
 
 `runtime.Gosched` and `time.Sleep` are part of GO6 because goroutines are hard to use without them.
@@ -119,3 +119,16 @@ The rest of these packages stays in GO7.
   start a goroutine.
 - On systems other than Windows, the first `go` ends the program with a message. The assembly for
   macOS needs a machine to test it on.
+
+### Notes on GO6b
+
+- Channels are a generic type of the library, in `library/channel.go`, like maps. Each has a queue
+  of those that wait to send and one of those that wait to receive. A value goes directly to
+  whoever waits.
+- A `select` counts the cases that can run and picks one at random. If there is none, the goroutine
+  waits in the queues of all channels at once, and leaves the others when it continues.
+- Compared to Go on one processor: a million values there and back between two goroutines take 0.42 s
+  instead of 0.5 s, twenty million through a buffer of 128 0.5 s instead of 1.0 s, and three million
+  through a `select` 0.7 s instead of 1.2 s.
+- With a seed, the numbers that decide about `select` and about the start of `range` over maps are
+  the same each time as well.

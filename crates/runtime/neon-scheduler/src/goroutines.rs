@@ -37,6 +37,7 @@ pub enum Error {
     NoStack,
 }
 
+#[derive(Default)]
 struct Goroutine {
     /// `None` if its stack was freed after its end.
     fiber: Option<Fiber>,
@@ -44,6 +45,10 @@ struct Goroutine {
     function: Option<usize>,
     /// What the garbage collector must know while others run. Empty while it runs.
     references: Vec<usize>,
+    /// Whether it waits for [`wake`].
+    is_waiting: bool,
+    /// Whether that was called before it waits.
+    is_woken: bool,
 }
 
 /// The position of a goroutine in [`Goroutines::all`]. The first one is 0.
@@ -91,8 +96,7 @@ fn lock() -> Guard {
         neon_gc::add_others(visit_references);
         let main = Goroutine {
             fiber: fiber::enter(),
-            function: None,
-            references: Vec::new(),
+            ..Goroutine::default()
         };
         Goroutines {
             all: vec![main],
@@ -264,11 +268,7 @@ pub unsafe fn start(function: Object, entry: extern "C" fn()) -> Result<(), Erro
             }
             let fiber = fiber::create(STACK_SIZE, run).ok_or(Error::NoStack)?;
             let id = state.free.pop().unwrap_or_else(|| {
-                state.all.push(Goroutine {
-                    fiber: None,
-                    function: None,
-                    references: Vec::new(),
-                });
+                state.all.push(Goroutine::default());
                 state.all.len() - 1
             });
             state.all[id].fiber = Some(fiber);
@@ -395,11 +395,40 @@ pub fn sleep(nanoseconds: u64) {
     }
 }
 
-/// Waits forever.
+/// Returns the number of the current goroutine. Another one can have it later.
+#[must_use]
+pub fn current() -> usize {
+    goroutines(&mut lock()).running
+}
+
+/// Waits until another goroutine calls [`wake`] for this one, unless one already did.
 ///
 /// # Errors
 ///
 /// Fails if no other goroutine can ever continue.
 pub fn wait() -> Result<(), Error> {
-    change(lock())
+    let mut guard = lock();
+    let state = goroutines(&mut guard);
+    let me = &mut state.all[state.running];
+    if std::mem::take(&mut me.is_woken) {
+        return Ok(());
+    }
+    me.is_waiting = true;
+    change(guard)
+}
+
+/// Lets a goroutine continue that waits, or makes sure that it does not wait next time. It must not
+/// have ended.
+pub fn wake(goroutine: usize) {
+    let mut guard = lock();
+    let state = goroutines(&mut guard);
+    let Some(other) = state.all.get_mut(goroutine) else {
+        return;
+    };
+    if std::mem::take(&mut other.is_waiting) {
+        state.ready.push_back(goroutine);
+        watch_others(state);
+    } else {
+        other.is_woken = true;
+    }
 }

@@ -260,6 +260,8 @@ mod tests {
             goroutine::neon_go_wait,
         ];
         let _: extern "C" fn(i64) = goroutine::neon_go_sleep;
+        let _: extern "C" fn() -> i64 = goroutine::neon_go_current;
+        let _: extern "C" fn(i64) = goroutine::neon_go_wake;
         let _: extern "C" fn(i64, i64, i64) = go::neon_go_check_make;
         let _: unsafe extern "C" fn(Reference, i64, i64) -> i64 = go::neon_go_decode;
         let _: unsafe extern "C" fn(Reference, i64, i64) = neon_print_bytes;
@@ -390,6 +392,8 @@ mod tests {
                 ("neon_go_pause", &[], None),
                 ("neon_go_yield", &[], None),
                 ("neon_go_sleep", &[I64], None),
+                ("neon_go_current", &[], Some(I64)),
+                ("neon_go_wake", &[I64], None),
                 ("neon_go_wait", &[], None),
                 ("neon_go_is_printable", &[I32], Some(I32)),
                 ("neon_go_bounds", &[I32, I64, I64, I32], None),

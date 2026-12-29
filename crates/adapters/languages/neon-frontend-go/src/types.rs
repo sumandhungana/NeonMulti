@@ -5,6 +5,7 @@ use std::fmt;
 
 use neon_nir::{Constant, ConvertOp, FieldIndex, HeapType, HeapTypeId, HeapTypeKind, Type};
 
+use crate::ast::Direction;
 use crate::number::Number;
 
 /// A type of Go. `byte` and `rune` are other names for `uint8` and `int32`.
@@ -28,6 +29,8 @@ pub(crate) enum GoType {
     Interface(usize),
     /// A map, by its position in [`Types`].
     Map(usize),
+    /// A channel, by its position in [`Types`].
+    Channel(usize),
     /// A type that generic code leaves open, by its position in [`Types`].
     Parameter(usize),
     /// A type that a program defines, by its position in [`Types`].
@@ -140,6 +143,7 @@ impl GoType {
                 | Self::Function(_)
                 | Self::Interface(_)
                 | Self::Map(_)
+                | Self::Channel(_)
         )
     }
 
@@ -175,6 +179,7 @@ impl GoType {
                 | Self::Function(_)
                 | Self::Interface(_)
                 | Self::Map(_)
+                | Self::Channel(_)
                 | Self::Parameter(_)
                 | Self::Named(_)
         )
@@ -333,6 +338,7 @@ impl fmt::Display for GoType {
             Self::Function(_) => "func",
             Self::Interface(_) => "interface",
             Self::Map(_) => "map",
+            Self::Channel(_) => "chan",
             Self::Parameter(_) => "type parameter",
             Self::Named(_) => "type",
             Self::Basic(_, basic) => return basic.fmt(f),
@@ -424,6 +430,12 @@ struct Map {
     value: GoType,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Channel {
+    element: GoType,
+    direction: Direction,
+}
+
 /// A type that generic code leaves open.
 #[derive(Debug)]
 struct Parameter {
@@ -500,6 +512,9 @@ pub(crate) struct Types {
     maps: Vec<Map>,
     /// The pointers of the library that maps are, by the positions of these.
     map_pointers: HashMap<usize, GoType>,
+    channels: Vec<Channel>,
+    /// The same for channels.
+    channel_pointers: HashMap<usize, GoType>,
     parameters: Vec<Parameter>,
     /// The supertype of the objects for values in interfaces.
     any: Option<HeapTypeId>,
@@ -588,6 +603,46 @@ impl Types {
     pub(crate) fn set_map_pointer(&mut self, ty: GoType, pointer: GoType) {
         if let GoType::Map(index) = ty {
             self.map_pointers.insert(index, pointer);
+        }
+    }
+
+    pub(crate) fn channel_of(&mut self, element: GoType, direction: Direction) -> GoType {
+        let channel = Channel { element, direction };
+        GoType::Channel(position_of(&mut self.channels, channel))
+    }
+
+    /// The type of the elements of a channel, and what can be done with it.
+    pub(crate) fn channel(&self, ty: GoType) -> Option<(GoType, Direction)> {
+        match self.underlying(ty) {
+            GoType::Channel(index) => {
+                let channel = self.channels[index];
+                Some((channel.element, channel.direction))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a channel can take the place of one that permits less.
+    pub(crate) fn is_restricted(&self, from: GoType, to: GoType) -> bool {
+        match (self.channel(from), self.channel(to)) {
+            (Some((from_element, Direction::Both)), Some((to_element, _))) => {
+                from_element == to_element && !(from.has_name() && to.has_name())
+            }
+            _ => false,
+        }
+    }
+
+    /// The pointer of the library that a channel is.
+    pub(crate) fn channel_pointer(&self, ty: GoType) -> Option<GoType> {
+        match self.underlying(ty) {
+            GoType::Channel(index) => self.channel_pointers.get(&index).copied(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_channel_pointer(&mut self, ty: GoType, pointer: GoType) {
+        if let GoType::Channel(index) = ty {
+            self.channel_pointers.insert(index, pointer);
         }
     }
 
@@ -706,6 +761,11 @@ impl Types {
                 self.unify(self.maps[a].key, self.maps[b].key, known)
                     && self.unify(self.maps[a].value, self.maps[b].value, known)
             }
+            (GoType::Channel(a), GoType::Channel(b)) => {
+                let (a, b) = (self.channels[a], self.channels[b]);
+                (a.direction == b.direction || b.direction == Direction::Both)
+                    && self.unify(a.element, b.element, known)
+            }
             (GoType::Function(a), GoType::Function(b)) => {
                 let (a, b) = (&self.signatures[a], &self.signatures[b]);
                 let mut all = |a: &[GoType], b: &[GoType]| {
@@ -744,6 +804,7 @@ impl Types {
             GoType::Slice(index) | GoType::Array(index) => any(&[self.lists[index].element]),
             GoType::Pointer(index) => any(&[self.pointers[index]]),
             GoType::Map(index) => any(&[self.maps[index].key, self.maps[index].value]),
+            GoType::Channel(index) => any(&[self.channels[index].element]),
             GoType::Function(index) => signature(&self.signatures[index]),
             GoType::Structure(index) => {
                 let fields = self.structures[index].iter();
@@ -921,6 +982,7 @@ impl Types {
                 | GoType::Function(_)
                 | GoType::Interface(_)
                 | GoType::Map(_)
+                | GoType::Channel(_)
         )
     }
 
@@ -1029,6 +1091,20 @@ impl Types {
         self.definitions[defined].is_library
     }
 
+    fn channel_name(&self, channel: Channel, element: String) -> String {
+        let inner = match channel.element {
+            GoType::Channel(index) => Some(self.channels[index].direction),
+            _ => None,
+        };
+        match (channel.direction, inner) {
+            // Otherwise, the arrow would belong to the outer one.
+            (Direction::Both, Some(Direction::Receive)) => format!("chan ({element})"),
+            (Direction::Both, _) => format!("chan {element}"),
+            (Direction::Send, _) => format!("chan<- {element}"),
+            (Direction::Receive, _) => format!("<-chan {element}"),
+        }
+    }
+
     pub(crate) fn name(&self, ty: GoType) -> String {
         let index = match ty {
             GoType::Slice(index) | GoType::Array(index) => index,
@@ -1051,6 +1127,10 @@ impl Types {
             GoType::Map(index) => {
                 let map = self.maps[index];
                 return format!("map[{}]{}", self.name(map.key), self.name(map.value));
+            }
+            GoType::Channel(index) => {
+                let channel = self.channels[index];
+                return self.channel_name(channel, self.name(channel.element));
             }
             GoType::Parameter(index) => return self.parameters[index].name.clone(),
             GoType::Structure(index) => {
@@ -1098,6 +1178,10 @@ impl Types {
                 format!("[{}]{element}", length.unwrap_or_default())
             }
             GoType::Pointer(index) => format!("*{}", self.full_name(self.pointers[index])),
+            GoType::Channel(index) => {
+                let channel = self.channels[index];
+                self.channel_name(channel, self.full_name(channel.element))
+            }
             GoType::Map(index) => {
                 let map = self.maps[index];
                 format!(
@@ -1437,6 +1521,10 @@ impl Types {
                     // Only generic code that is not compiled has others.
                     None => vec![Type::Ref(self.any_object())],
                 },
+                GoType::Channel(index) => match self.channel_pointers.get(&index) {
+                    Some(&pointer) => self.parts(pointer),
+                    None => vec![Type::Ref(self.any_object())],
+                },
                 GoType::Structure(_) => {
                     let leaves = self.leaves(ty).into_iter();
                     leaves.flat_map(|leaf| self.parts(leaf)).collect()
@@ -1467,6 +1555,7 @@ impl Types {
             | GoType::Function(_)
             | GoType::Named(_)
             | GoType::Map(_)
+            | GoType::Channel(_)
             | GoType::Parameter(_) => 8,
             GoType::Structure(index) => self.layout(index).0,
             GoType::String | GoType::Interface(_) => 16,
@@ -1525,6 +1614,7 @@ impl Types {
                 GoType::String
                 | GoType::Interface(_)
                 | GoType::Map(_)
+                | GoType::Channel(_)
                 | GoType::Slice(_)
                 | GoType::Pointer(_)
                 | GoType::Function(_) => true,

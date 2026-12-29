@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Clause, ConstantSource, ConstantSpec, Element, ElementValue, Expression,
-    ExpressionKind, Field, File, For, Function, If, Import, InterfaceElement, Literal, Name,
-    Parameter, Range, Signature, Statement, StatementKind, Switch, Type, TypeKind, TypeParameter,
-    TypeSpec, TypeSwitch, UnaryOp, VariableSpec,
+    BinaryOp, Clause, Communication, ConstantSource, ConstantSpec, Direction, Element,
+    ElementValue, Expression, ExpressionKind, Field, File, For, Function, If, Import,
+    InterfaceElement, Literal, Name, Parameter, Range, SelectClause, Signature, Statement,
+    StatementKind, Switch, Type, TypeKind, TypeParameter, TypeSpec, TypeSwitch, UnaryOp,
+    VariableSpec,
 };
 use crate::error::{GoError, Position};
 use crate::lexer::{Token, TokenKind};
@@ -718,7 +719,7 @@ impl Parser {
 
     fn type_kind(&mut self) -> Result<Type> {
         let position = self.position();
-        let what = match self.token().kind {
+        match self.token().kind {
             TokenKind::Identifier(_) => {
                 let mut name = self.name()?;
                 if self.eat(".") {
@@ -729,33 +730,50 @@ impl Parser {
                 } else {
                     TypeKind::Name(name.text)
                 };
-                return Ok(Type { position, kind });
+                Ok(Type { position, kind })
             }
             TokenKind::Symbol("[") => {
                 let kind = self.list_type()?;
-                return Ok(Type { position, kind });
+                Ok(Type { position, kind })
             }
             TokenKind::Symbol("*") => {
                 self.advance();
                 let kind = TypeKind::Pointer(Rc::new(self.ty()?));
-                return Ok(Type { position, kind });
+                Ok(Type { position, kind })
             }
             TokenKind::Symbol("(") => {
                 self.advance();
                 let ty = self.ty()?;
                 self.expect(")")?;
-                return Ok(ty);
+                Ok(ty)
             }
-            TokenKind::Symbol("<-") | TokenKind::Keyword("chan") => "channels",
+            TokenKind::Symbol("<-") => {
+                self.advance();
+                if !self.eat_keyword("chan") {
+                    return self.unexpected("`chan`");
+                }
+                let kind = TypeKind::Channel(Direction::Receive, Rc::new(self.ty()?));
+                Ok(Type { position, kind })
+            }
+            TokenKind::Keyword("chan") => {
+                self.advance();
+                let direction = if self.eat("<-") {
+                    Direction::Send
+                } else {
+                    Direction::Both
+                };
+                let kind = TypeKind::Channel(direction, Rc::new(self.ty()?));
+                Ok(Type { position, kind })
+            }
             TokenKind::Keyword("func") => {
                 self.advance();
                 let kind = TypeKind::Function(Rc::new(self.signature()?));
-                return Ok(Type { position, kind });
+                Ok(Type { position, kind })
             }
             TokenKind::Keyword("interface") => {
                 self.advance();
                 let kind = TypeKind::Interface(Rc::new(self.interface()?));
-                return Ok(Type { position, kind });
+                Ok(Type { position, kind })
             }
             TokenKind::Keyword("map") => {
                 self.advance();
@@ -763,16 +781,15 @@ impl Parser {
                 let key = Rc::new(self.ty()?);
                 self.expect("]")?;
                 let kind = TypeKind::Map(key, Rc::new(self.ty()?));
-                return Ok(Type { position, kind });
+                Ok(Type { position, kind })
             }
             TokenKind::Keyword("struct") => {
                 self.advance();
                 let kind = TypeKind::Structure(Rc::new(self.fields()?));
-                return Ok(Type { position, kind });
+                Ok(Type { position, kind })
             }
-            _ => return self.unexpected("a type"),
-        };
-        position.unsupported(what)
+            _ => self.unexpected("a type"),
+        }
     }
 
     // Statements
@@ -841,13 +858,7 @@ impl Parser {
             "return" => StatementKind::Return(self.expressions()?),
             "type" => StatementKind::Types(self.types()?),
             "go" => StatementKind::Go(self.expression()?),
-            "select" => {
-                self.expect("{")?;
-                if !self.eat("}") {
-                    return position.unsupported("`select` with cases");
-                }
-                StatementKind::Wait
-            }
+            "select" => StatementKind::Select(self.nested(Self::select_clauses)?),
             "defer" => {
                 self.has_defer = true;
                 StatementKind::Defer(self.expression()?)
@@ -942,8 +953,8 @@ impl Parser {
             StatementKind::Update(target, op, one)
         } else if let Some(op) = self.eat_operator(UPDATE_OPS) {
             StatementKind::Update(target, op, self.expression()?)
-        } else if self.at("<-") {
-            return operator.unsupported("channels");
+        } else if self.eat("<-") {
+            StatementKind::Send(target, self.expression()?)
         } else {
             StatementKind::Expression(target)
         };
@@ -1044,6 +1055,53 @@ impl Parser {
             post,
             body: Vec::new(),
         })
+    }
+
+    fn select_clauses(&mut self) -> Result<Vec<SelectClause>> {
+        self.expect("{")?;
+        let mut clauses: Vec<SelectClause> = Vec::new();
+        while !self.eat("}") {
+            let position = self.position();
+            let action = if self.eat_keyword("case") {
+                Some(self.communication()?)
+            } else if self.eat_keyword("default") {
+                if clauses.iter().any(|clause| clause.action.is_none()) {
+                    return position.semantic("multiple defaults in select");
+                }
+                None
+            } else {
+                return self.unexpected("`case`, `default` or `}`");
+            };
+            self.expect(":")?;
+            let body = self.with_header(false, Self::statements)?;
+            clauses.push(SelectClause {
+                position,
+                action,
+                body,
+            });
+        }
+        Ok(clauses)
+    }
+
+    fn communication(&mut self) -> Result<Communication> {
+        let statement = self.simple_statement(false)?;
+        let (targets, is_definition, mut values) = match statement.kind {
+            StatementKind::Send(channel, value) => return Ok(Communication::Send(channel, value)),
+            StatementKind::Expression(value) => (Vec::new(), false, vec![value]),
+            StatementKind::Define(targets, values) => (targets, true, values),
+            StatementKind::Assign(targets, values) => (targets, false, values),
+            _ => (Vec::new(), false, Vec::new()),
+        };
+        let value = values.pop().filter(|_| values.is_empty());
+        let (Some(value), true) = (value.and_then(received), targets.len() <= 2) else {
+            let message = "select case must be receive, send or assign recv";
+            return statement.position.semantic(message);
+        };
+        Ok(Communication::Receive(Range {
+            targets,
+            is_definition,
+            value,
+        }))
     }
 
     fn switch_statement(&mut self) -> Result<StatementKind> {
@@ -1193,7 +1251,13 @@ impl Parser {
                 };
                 return expression(position, kind, height);
             }
-            TokenKind::Symbol("<-") => return position.unsupported("channels"),
+            TokenKind::Symbol("<-") if !self.at_channel_type() => {
+                self.advance();
+                let channel = self.nested(Self::unary)?;
+                let height = channel.height;
+                let kind = ExpressionKind::Receive(Box::new(channel));
+                return expression(position, kind, height);
+            }
             _ => return self.postfix(),
         };
         self.advance();
@@ -1204,6 +1268,12 @@ impl Parser {
             ExpressionKind::Unary(op, Box::new(operand)),
             height,
         )
+    }
+
+    /// Whether a type like `<-chan int` follows.
+    fn at_channel_type(&self) -> bool {
+        let next = self.tokens.get(self.next + 1).map(|token| &token.kind);
+        self.at("<-") && next == Some(&TokenKind::Keyword("chan"))
     }
 
     fn postfix(&mut self) -> Result<Expression> {
@@ -1375,6 +1445,15 @@ impl Parser {
                 }
                 return expression(position, ExpressionKind::Type(ty), 0);
             }
+            _ if self.at_channel_type() => {
+                let ty = self.ty()?;
+                if self.at("(") {
+                    // Go receives from the result of a conversion to `chan` here.
+                    let what = "conversions after `<-` without parentheses around the type";
+                    return position.unsupported(what);
+                }
+                return expression(position, ExpressionKind::Type(ty), 0);
+            }
             _ => return self.unexpected("an expression"),
         };
         self.advance();
@@ -1478,6 +1557,15 @@ fn generic<E: std::borrow::Borrow<Expression>>(
 
 fn too_deep<T>(position: Position) -> Result<T> {
     position.unsupported("code nested this deeply")
+}
+
+/// Returns the channel that an expression receives from.
+fn received(value: Expression) -> Option<Expression> {
+    match value.kind {
+        ExpressionKind::Group(inner) => received(*inner),
+        ExpressionKind::Receive(channel) => Some(*channel),
+        _ => None,
+    }
 }
 
 /// Returns the expression that a statement consists of.

@@ -239,6 +239,10 @@ impl Checker<'_> {
             }
             // It is not called by a deferred function, so it does nothing.
             Some(Builtin::Recover) if arguments.is_empty() => return Ok(None),
+            Some(Builtin::Close) => {
+                let (function, parts) = self.close(position, arguments)?;
+                (function, None, parts)
+            }
             Some(Builtin::Copy | Builtin::Delete | Builtin::Clear) => {
                 let feature = format!("`copy`, `delete` and `clear` with `{keyword}`");
                 return position.unsupported(feature);

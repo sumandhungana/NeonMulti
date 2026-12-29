@@ -24,8 +24,8 @@ use std::sync::atomic::AtomicI32;
 
 pub use turns::{
     State, ThreadId, Waited, begin_class, current, decide_turns, end_class, enter, exit, finish,
-    holds, interrupt, is_interrupted, join, notify, outside, pause, sleep, start, state, time,
-    wait, wait_for_class,
+    holds, interrupt, is_interrupted, join, notify, outside, pause, seed, sleep, start, state,
+    time, wait, wait_for_class,
 };
 
 /// Whether another thread wants to have its turn. Compiled code reads this in its loops, and

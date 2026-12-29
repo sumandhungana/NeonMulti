@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use neon_gc::{HeapType, HeapTypeKind, allocate, collect_at_every, neon_roots, protect};
-use neon_scheduler::goroutines::{Error, function, give_turn, pause, sleep, start, wait};
+use neon_scheduler::goroutines::{
+    Error, current, function, give_turn, pause, sleep, start, wait, wake,
+};
 use neon_scheduler::neon_pause_flag;
 
 static EVENTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static ENDED: AtomicUsize = AtomicUsize::new(0);
 static JOB: AtomicUsize = AtomicUsize::new(0);
+static WAITING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Creates an object that holds a number.
 fn number(value: u64) -> NonNull<u8> {
@@ -67,6 +70,11 @@ extern "C" fn run() {
                 assert_eq!(my_number(), mine);
             }
             assert_eq!(use_stack(700), 700);
+        }
+        3 => {
+            WAITING.lock().unwrap().push(current());
+            assert_eq!(wait(), Ok(()));
+            note();
         }
         _ => {
             while ENDED.load(Ordering::Relaxed) < 10 {
@@ -137,8 +145,21 @@ fn goroutines_take_turns() {
         wait_for(400);
     }
 
-    // They do nothing but calculate, and get turns anyway.
+    // Each waits until it is woken, unless that happened before.
     begin(3, 0..3);
+    give_turn();
+    let waiting = std::mem::take(&mut *WAITING.lock().unwrap());
+    assert_eq!(events(), []);
+    for &goroutine in waiting.iter().rev() {
+        wake(goroutine);
+    }
+    wait_for(3);
+    assert_eq!(events(), [2, 1, 0]);
+    wake(current());
+    assert_eq!(wait(), Ok(()));
+
+    // They do nothing but calculate, and get turns anyway.
+    begin(4, 0..3);
     let before = Instant::now();
     sleep(1_000_000);
     ENDED.store(10, Ordering::Relaxed);

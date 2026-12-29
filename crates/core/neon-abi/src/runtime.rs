@@ -127,8 +127,14 @@ pub const GO_YIELD: RuntimeFunction = waiting("neon_go_yield", &[], None);
 /// Lets other goroutines continue for some nanoseconds.
 pub const GO_SLEEP: RuntimeFunction = waiting("neon_go_sleep", &[I64], None);
 
-/// Lets other goroutines continue forever. Ends the program with exit code 2 once none can. Does
-/// not return.
+/// Returns the number of the current goroutine, for [`GO_WAKE`].
+pub const GO_CURRENT: RuntimeFunction = java("neon_go_current", &[], I64);
+
+/// Lets a goroutine continue that called [`GO_WAIT`], or does soon, given its number.
+pub const GO_WAKE: RuntimeFunction = procedure("neon_go_wake", &[I64]);
+
+/// Lets other goroutines continue until [`GO_WAKE`] is called for the current one. Ends the program
+/// with exit code 2 once none can.
 pub const GO_WAIT: RuntimeFunction = waiting("neon_go_wait", &[], None);
 
 /// Whether Go shows a character as it is in quotes, as 0 or 1.
@@ -479,6 +485,8 @@ pub const ALL: &[RuntimeFunction] = &[
     GO_PAUSE,
     GO_YIELD,
     GO_SLEEP,
+    GO_CURRENT,
+    GO_WAKE,
     GO_WAIT,
     GO_IS_PRINTABLE,
     GO_BOUNDS,

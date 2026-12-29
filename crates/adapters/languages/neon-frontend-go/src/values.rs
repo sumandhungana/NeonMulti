@@ -191,6 +191,9 @@ impl Checker<'_> {
         if is_same {
             return Ok(Operand { ty, ..operand });
         }
+        if self.types.is_restricted(from, ty) {
+            return Ok(Operand { ty, ..operand });
+        }
         if self.types.methods(ty).is_some() {
             return self.interface_value(operand, ty, context);
         }
@@ -270,6 +273,9 @@ impl Checker<'_> {
                 let value = self.load(&place, &mut output);
                 let value = Operand { position, ..value };
                 Ok(self.with_effects(output, value))
+            }
+            ast::ExpressionKind::Receive(channel) => {
+                Ok(self.receive(position, channel)?.swap_remove(0))
             }
             ast::ExpressionKind::Function(function) => self.literal(function),
             ast::ExpressionKind::Assert(value, Some(ty)) => {
@@ -429,6 +435,9 @@ impl Checker<'_> {
             }
             if let ast::ExpressionKind::Assert(value, Some(ty)) = &value.kind {
                 return self.assertion(source.position, value, ty, true);
+            }
+            if let ast::ExpressionKind::Receive(channel) = &value.kind {
+                return self.receive(source.position, channel);
             }
             if let ast::ExpressionKind::Index(map, key) = &value.kind
                 && self.as_type(value)?.is_none()
@@ -718,7 +727,8 @@ impl Checker<'_> {
             }
             _ => false,
         };
-        from != GoType::Nil && (same(from, to) || has_same_target())
+        from != GoType::Nil
+            && (same(from, to) || has_same_target() || self.types.is_restricted(from, to))
     }
 
     // Operators
@@ -860,6 +870,12 @@ impl Checker<'_> {
             && lhs.ty != rhs.ty
             && !(lhs.ty.has_name() && rhs.ty.has_name())
             && self.types.underlying(lhs.ty) == self.types.underlying(rhs.ty)
+        {
+            rhs.ty = lhs.ty;
+        }
+        if op.is_comparison()
+            && (self.types.is_restricted(lhs.ty, rhs.ty)
+                || self.types.is_restricted(rhs.ty, lhs.ty))
         {
             rhs.ty = lhs.ty;
         }

@@ -82,6 +82,8 @@ pub(crate) enum Intrinsic {
     Yield,
     Sleep,
     Wait,
+    Wake,
+    CurrentGoroutine,
 }
 
 impl Intrinsic {
@@ -107,7 +109,9 @@ impl Intrinsic {
             "pauseGoroutine" => Self::PauseGoroutine,
             "runtimeGosched" => Self::Yield,
             "sleepFor" => Self::Sleep,
-            "waitForever" => Self::Wait,
+            "waitGoroutine" => Self::Wait,
+            "wakeGoroutine" => Self::Wake,
+            "currentGoroutine" => Self::CurrentGoroutine,
             _ => return None,
         })
     }
@@ -311,6 +315,8 @@ impl Checker<'_> {
                 let call = ExpressionKind::RuntimeCall(&runtime::GO_SLEEP, vec![time]);
                 (1, None, vec![statement(call)])
             }
+            Intrinsic::Wake => (1, None, self.wake_goroutine()),
+            Intrinsic::CurrentGoroutine => (0, Some(Type::I64), Self::current_goroutine()),
             Intrinsic::PauseGoroutine | Intrinsic::Yield | Intrinsic::Wait => {
                 let function = match intrinsic {
                     Intrinsic::PauseGoroutine => &runtime::GO_PAUSE,

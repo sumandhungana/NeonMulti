@@ -670,6 +670,12 @@ impl<'a> Checker<'a> {
             let value = self.replace_types(value, known)?;
             return self.map_type(Position::LIBRARY, key, value).ok();
         }
+        if let Some((element, direction)) = self.types.channel(ty) {
+            let element = self.replace_types(element, known)?;
+            return self
+                .channel_type(Position::LIBRARY, direction, element)
+                .ok();
+        }
         if let Some(target) = self.types.target(ty) {
             let target = self.replace_types(target, known)?;
             return Some(self.types.pointer(target));

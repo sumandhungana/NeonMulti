@@ -28,12 +28,12 @@ const LIBRARY: &str = concat!(
     include_str!("../library/text.go"),
     include_str!("../library/fmt.go"),
     include_str!("../library/map.go"),
-    include_str!("../library/goroutine.go")
+    include_str!("../library/goroutine.go"),
+    include_str!("../library/channel.go")
 );
 
 /// Names that Go declares but that mean something not supported yet.
 const UNSUPPORTED: &[&str] = &[
-    "close",
     "complex",
     "complex128",
     "complex64",
@@ -86,6 +86,7 @@ pub(crate) enum Builtin {
     Recover,
     Delete,
     Clear,
+    Close,
 }
 
 struct PackageType<'a> {
@@ -1172,6 +1173,7 @@ impl<'a> Checker<'a> {
             "recover" => Entity::Builtin(Builtin::Recover),
             "delete" => Entity::Builtin(Builtin::Delete),
             "clear" => Entity::Builtin(Builtin::Clear),
+            "close" => Entity::Builtin(Builtin::Close),
             "comparable" => Entity::Type(self.types.constraint_interface(Interface {
                 is_comparable: true,
                 ..Interface::default()
@@ -1247,6 +1249,10 @@ impl<'a> Checker<'a> {
                 let key = self.type_kind(key)?;
                 let value = self.type_kind(value)?;
                 self.map_type(position, key, value)
+            }
+            TypeKind::Channel(direction, element) => {
+                let element = self.type_kind(element)?;
+                self.channel_type(ty.position, *direction, element)
             }
             TypeKind::Generic(name, arguments) => {
                 let generic = match self.lookup(name) {

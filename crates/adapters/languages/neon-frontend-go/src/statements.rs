@@ -165,7 +165,13 @@ impl Checker<'_> {
             StatementKind::Return(values) => self.return_statement(position, values, output)?,
             StatementKind::Defer(call) => self.defer_statement(call, output)?,
             StatementKind::Go(call) => self.go_statement(call, output)?,
-            StatementKind::Wait => {
+            StatementKind::Send(channel, value) => {
+                self.send_statement(position, channel, value, output)?;
+            }
+            StatementKind::Select(clauses) if !clauses.is_empty() => {
+                self.select_statement(position, clauses, label, output)?;
+            }
+            StatementKind::Select(_) => {
                 let call = self.call_library(position, "waitForever", Vec::new())?;
                 output.extend([call, hir::Statement::Unreachable]);
             }
@@ -345,6 +351,12 @@ impl Checker<'_> {
                     Some(Entity::Builtin(Builtin::Clear)) => {
                         return self.clear(call.position, arguments, output);
                     }
+                    Some(Entity::Builtin(Builtin::Close)) => {
+                        let (function, parts) = self.close(call.position, arguments)?;
+                        let call = self.invoke(call.position, function, parts);
+                        output.push(hir::Statement::Expression(call));
+                        return Ok(());
+                    }
                     Some(Entity::Builtin(Builtin::Recover)) if arguments.is_empty() => {
                         let value = self.recover(call.position)?;
                         let parts = self.parts_of(value).into_iter();
@@ -360,6 +372,10 @@ impl Checker<'_> {
                 output.push(hir::Statement::Expression(call));
                 return Ok(());
             }
+        }
+        if let ast::ExpressionKind::Receive(channel) = &call.kind {
+            output.push(self.receive_statement(call.position, channel)?);
+            return Ok(());
         }
         let operand = self.expression(value)?;
         if let ast::ExpressionKind::Call(callee, ..) = &call.kind
@@ -644,6 +660,9 @@ impl Checker<'_> {
         if range.targets.len() <= 2 && self.types.entry(value.ty).is_some() {
             return self.range_map(range, value, body, label, output);
         }
+        if self.types.channel(value.ty).is_some() {
+            return self.range_channel(range, value, body, label, output);
+        }
         if self.types.signature(value.ty).is_some() {
             return position.unsupported("`range` over functions");
         }
@@ -748,7 +767,7 @@ impl Checker<'_> {
                 ..self.operand(element, parts)
             });
         }
-        self.bind_range(range, current, &mut statements)?;
+        self.bind_range(range, current, "range clause", &mut statements)?;
         statements.push(hir::Statement::Block(self.block(body)?));
         self.frame.scopes.pop();
         self.frame.targets.pop();
@@ -783,10 +802,12 @@ impl Checker<'_> {
     }
 
     /// Gives the current values to the variables of a `range` clause.
+    /// Gives the variables of a `range`, or of a case in a `select`, their values.
     pub(crate) fn bind_range(
         &mut self,
         range: &ast::Range,
         values: Vec<Operand>,
+        context: &str,
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
         let position = range.value.position;
@@ -798,7 +819,9 @@ impl Checker<'_> {
             if !range.is_definition {
                 let place = self.place(target, false, output)?;
                 let ty = self.place_type(&place).unwrap_or(value.ty.default());
-                let value = self.assignable(value, ty, "range clause")?;
+                let position = target.position;
+                let value = Operand { position, ..value };
+                let value = self.assignable(value, ty, context)?;
                 let parts = self.by_value(value);
                 self.store(place, parts, output);
                 continue;
@@ -823,6 +846,14 @@ impl Checker<'_> {
             return position.semantic("no new variables on left side of :=");
         }
         Ok(())
+    }
+
+    pub(crate) fn push_switch(&mut self, id: LoopId, label: Option<&str>) {
+        self.frame.targets.push(Target {
+            id,
+            label: label.map(str::to_owned),
+            is_loop: false,
+        });
     }
 
     pub(crate) fn push_loop(&mut self, id: LoopId, label: Option<&str>) {
@@ -1124,7 +1155,10 @@ pub(crate) fn list_terminates(statements: &[ast::Statement]) -> bool {
 
 fn terminates(statement: &ast::Statement, label: Option<&str>) -> bool {
     match &statement.kind {
-        StatementKind::Return(_) | StatementKind::Wait => true,
+        StatementKind::Return(_) => true,
+        StatementKind::Select(clauses) => clauses
+            .iter()
+            .all(|clause| list_terminates(&clause.body) && !has_break(&clause.body, label, true)),
         // No program that gives this name another meaning is accepted.
         StatementKind::Expression(value) => {
             let mut value = value;
@@ -1196,6 +1230,10 @@ fn breaks(statement: &ast::Statement, label: Option<&str>, is_direct: bool) -> b
         }
         StatementKind::TypeSwitch(statement) => {
             let mut clauses = statement.clauses.iter();
+            clauses.any(|clause| has_break(&clause.body, label, false))
+        }
+        StatementKind::Select(clauses) => {
+            let mut clauses = clauses.iter();
             clauses.any(|clause| has_break(&clause.body, label, false))
         }
         StatementKind::Labeled(_, statement) => breaks(statement, label, is_direct),
