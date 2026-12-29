@@ -26,6 +26,7 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [18](0018-threads.md) | Threads take turns at first, and only programs with threads pay for them | Accepted |
 | [19](0019-go.md) | Go values are taken apart, and goroutines get stacks of their own | Accepted |
 | [20](0020-libraries-from-source.md) | Programs have several files, and libraries are compiled from source | Accepted |
+| [21](0021-goroutines.md) | Goroutines are fibers with stacks of a fixed size | Accepted |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 
