@@ -80,7 +80,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             declared.any(|&ty| thrown.ty.is_subtype(ty))
         };
         match self.thrown.iter().find(|thrown| !is_declared(thrown)) {
-            Some(thrown) if !self.classes.list[self.class.0].is_library => {
+            // The authors of libraries have compiled them.
+            Some(thrown)
+                if !self.classes.list[self.class.0].is_library
+                    && !self.classes.is_dependency(self.class) =>
+            {
                 thrown.position.semantic(format!(
                     "the exception `{}` must be caught or declared with `throws`",
                     thrown.ty
@@ -426,7 +430,8 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let is_specific = self.classes.is_checked_exception(class)
                 && Some(class) != self.classes.in_library("Exception")
                 && Some(class) != self.classes.in_library("Throwable");
-            if is_specific && !thrown.iter().any(|other| is_related(class, other.class)) {
+            let is_checked = is_specific && !self.classes.is_dependency(self.class);
+            if is_checked && !thrown.iter().any(|other| is_related(class, other.class)) {
                 return position
                     .semantic(format!("`{ty}` is never thrown in the body of this `try`"));
             }

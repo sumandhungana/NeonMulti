@@ -43,7 +43,7 @@ The first objective is to implement:
 8. Java, in the steps planned in `docs/java.md`. (J1 to J7c done; threads follow
    `docs/adr/0018-threads.md`, T1 to T3 done;
    several files and libraries follow `docs/adr/0020-libraries-from-source.md`,
-   L1 and L2 done)
+   L1 to L3 done)
 9. Go, in the steps planned in `docs/go.md`. (GO1 and GO2 done)
 
 Update this list when an item is finished.

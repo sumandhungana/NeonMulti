@@ -42,17 +42,23 @@ const LIBRARY: &str = concat!(
     include_str!("../library/thread.java"),
     include_str!("../library/util.java"),
     include_str!("../library/text.java"),
+    include_str!("../library/math.java"),
     include_str!("../library/stream.java"),
     include_str!("../library/concurrent.java")
 );
 
-/// Checks the files of a program, given their paths. It starts in the first one.
-pub(crate) fn check(paths: &[String], program: &[ast::File]) -> Result<hir::Program> {
+/// Checks the files of a program, given their paths. It starts in the first one. Also returns
+/// descriptions of what is not supported in the libraries that it uses.
+pub(crate) fn check(
+    paths: &[String],
+    program: &[ast::File],
+) -> Result<(hir::Program, Vec<String>)> {
     // Parsed once, however many programs are compiled.
     static PARSED: LazyLock<Result<ast::File>> =
         LazyLock::new(|| parser::parse(lexer::tokenize(LIBRARY, LIBRARY_FILE)?, Origin::Library));
     let library = PARSED.as_ref().map_err(Clone::clone)?;
-    let classes = Classes::new(program, library)?;
+    let mut classes = Classes::new(program, library)?;
+    classes.paths = paths.to_vec();
 
     // Some rules concern fields that no code may use.
     for index in (0..classes.list.len()).map(ClassIndex) {
@@ -65,7 +71,9 @@ pub(crate) fn check(paths: &[String], program: &[ast::File]) -> Result<hir::Prog
         }
     }
     let first = program.first().and_then(|file| file.classes.first());
-    assemble(&classes, first.map_or("empty", |class| &class.name), paths)
+    let name = first.map_or("empty", |class| &class.name);
+    let program = assemble(&classes, name, paths)?;
+    Ok((program, classes.unsupported.take()))
 }
 
 /// Compiles all functions that are requested, and describes the program.
@@ -120,6 +128,7 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
     // The code of these depends on all other functions and classes.
     let mut last = Vec::new();
     let mut has_library_code = false;
+    let mut hopeless = Vec::new();
     loop {
         // Compiling a function can request others.
         let index = functions.len();
@@ -130,6 +139,16 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
             let info = &classes.list[class.0];
             has_library_code |= info.is_library;
             let mut checker = MethodChecker::new(classes, class);
+            classes.is_hopeless.set(false);
+            classes.failure.take();
+            // In libraries that the program uses, not everything has to be supported.
+            let or_failing = |result: Result<hir::Function>| match result {
+                Err(error) if classes.is_dependency(class) => {
+                    let checker = MethodChecker::new(classes, class);
+                    checker.failing(code, index, &error).ok_or(error)
+                }
+                result => result,
+            };
             let function = match code {
                 // The code around these compiles them.
                 Code::Lambda(_) => None,
@@ -144,15 +163,15 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
                         main = Some((class, FunctionIndex(index)));
                     }
                     checker.method_name = &method.name;
-                    Some(checker.method(method)?)
+                    Some(or_failing(checker.method(method))?)
                 }
                 Code::Constructor(constructor) => {
                     checker.method_name = "new";
-                    Some(checker.constructor(constructor)?)
+                    Some(or_failing(checker.constructor(constructor))?)
                 }
                 Code::Initializer => {
                     checker.method_name = "static";
-                    Some(checker.initializer()?)
+                    Some(or_failing(checker.initializer())?)
                 }
                 Code::Dispatch(..) | Code::TypeName | Code::CheckStore | Code::Describe => {
                     last.push((index, class, code));
@@ -160,6 +179,11 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
                 }
             };
             functions.push(function);
+            if classes.is_hopeless.get()
+                && let Some(error) = classes.failure.take()
+            {
+                hopeless.push((index, error));
+            }
             continue;
         }
         if let (Some((class, main)), None) = (main, &start_function) {
@@ -180,6 +204,12 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
         }
     }
     classes.check_created()?;
+    // Code of the program that calls them could not do anything but fail.
+    for (index, error) in hopeless {
+        if let Some(error) = classes.directly_needed(index, error) {
+            return Err(error);
+        }
+    }
 
     let mut compiled = Vec::new();
     for (index, function) in functions.into_iter().enumerate() {
@@ -188,7 +218,19 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
             (Some(function), _) => Some(function),
             // Nothing creates objects of this class.
             (None, Code::Method(method)) => {
-                Some(MethodChecker::new(classes, class).method(method)?)
+                match MethodChecker::new(classes, class).method(method) {
+                    Err(error) if classes.is_dependency(class) => {
+                        MethodChecker::new(classes, class).failing(code, index, &error)
+                    }
+                    result => Some(result?),
+                }
+            }
+            (None, _) if classes.is_dependency(class) => {
+                let error = classes.list[class.0].source.position;
+                let error = error.unsupported::<()>("a class in unsupported code").err();
+                error.and_then(|error| {
+                    MethodChecker::new(classes, class).failing(code, index, &error)
+                })
             }
             (None, _) => None,
         };
@@ -546,6 +588,10 @@ pub(crate) struct MethodChecker<'c, 'a> {
     pub(crate) open_results: Option<Vec<JavaType>>,
     /// The name of the method, for stack traces.
     pub(crate) method_name: &'a str,
+    /// Whether something in a library was left out because it is not supported.
+    pub(crate) has_failed: bool,
+    /// Whether there is a `return` that can be reached.
+    pub(crate) has_returned: bool,
 }
 
 impl<'c, 'a> MethodChecker<'c, 'a> {
@@ -579,7 +625,53 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             returned: None,
             open_results: None,
             method_name: "",
+            has_failed: false,
+            has_returned: false,
         }
+    }
+
+    /// Notes whether this function can do anything but report what is not supported.
+    fn finish(&self) {
+        let is_hopeless = self.has_failed && self.state.is_none() && !self.has_returned;
+        self.classes.is_hopeless.set(is_hopeless);
+    }
+
+    /// Creates a function of a library that only reports why it cannot be compiled.
+    fn failing(mut self, code: Code<'a>, index: usize, error: &JavaError) -> Option<hir::Function> {
+        let info = &self.classes.list[self.class.0];
+        let method = match code {
+            Code::Method(source) => {
+                let mut sources = info.source.methods.iter();
+                let position = sources.position(|other| std::ptr::eq(other, source))?;
+                Some(&info.methods[position])
+            }
+            Code::Constructor(Some(source)) => {
+                let mut sources = info.source.constructors.iter();
+                let position = sources.position(|other| std::ptr::eq(other, source))?;
+                Some(&info.constructors[position])
+            }
+            Code::Initializer | Code::Constructor(None) => None,
+            _ => return None,
+        };
+        let is_static = method.map_or(matches!(code, Code::Initializer), |method| method.is_static);
+        if !is_static {
+            self.declare_this();
+        }
+        for &ty in method.iter().flat_map(|method| &method.parameters) {
+            self.new_local("parameter", ty, true);
+        }
+        let parameter_count = self.hir_locals.len();
+        let body = self.unsupported(error);
+        self.finish();
+        let name = method.map_or("<clinit>", |method| method.name);
+        Some(hir::Function {
+            name: format!("{}.{name} (unsupported {index})", info.name),
+            parameter_count,
+            locals: self.hir_locals,
+            result: method.and_then(|method| method.result).map(JavaType::nir),
+            is_traced: false,
+            body,
+        })
     }
 
     pub(crate) fn location(&self, position: Position) -> Option<SourceLocation> {
@@ -643,7 +735,15 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 is_static: true,
             });
             let value = self.assigned_expression(value, field.ty);
-            let value = value.map_err(|error| field.problem.clone().unwrap_or(error))?;
+            let value = value.map_err(|error| field.problem.clone().unwrap_or(error));
+            let value = match value {
+                Err(error) if classes.is_dependency(self.class) => {
+                    self.pending = None;
+                    body.extend(self.unsupported(&error));
+                    return Ok(body);
+                }
+                value => value?,
+            };
             if let Some(global) = field.global {
                 let kind = hir::ExpressionKind::AssignGlobal(global, Box::new(value));
                 body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
@@ -672,7 +772,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         self.is_block = true;
         let body = self.block(&block.body)?;
         self.is_block = false;
-        if self.state.is_none() {
+        if self.state.is_none() && !self.has_failed {
             return block
                 .position
                 .semantic("an initializer block must be able to reach its end");
@@ -683,6 +783,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Creates the function that initializes the class when it is first used.
     pub(crate) fn initializer(mut self) -> Result<hir::Function> {
         let mut body = self.static_values()?;
+        self.finish();
         let class = &self.classes.list[self.class.0];
         let superclass = class
             .superclass
@@ -890,17 +991,25 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             };
             let value = convert(this.clone(), from, to);
             let given = (Given::Sources(arguments), true);
-            let (_, call) = self.construct(position, to, value, given, None)?;
+            let call = self.construct(position, to, value, given, None);
             self.this = object;
-            body.extend(call.into_iter().map(hir::Statement::Expression));
+            match call {
+                Err(error) if self.classes.is_dependency(self.class) => {
+                    self.pattern_variables.clear();
+                    body.extend(self.unsupported(&error));
+                }
+                call => body.extend(call?.1.into_iter().map(hir::Statement::Expression)),
+            }
             self.declare_pattern_variables(&mut body);
         }
-        if !is_delegated {
+        if !is_delegated && self.state.is_some() {
             self.declare_blank_fields();
             body.extend(self.field_values(&this)?);
         }
         self.is_constructor = true;
-        body.extend(self.block(statements)?);
+        if self.state.is_some() {
+            body.extend(self.block(statements)?);
+        }
         if self.state.is_some() {
             let position = source.map_or(class.source.position, |source| source.position);
             self.check_blank_fields(position)?;
@@ -913,6 +1022,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         )?)?;
         let captured = self.load_captured();
         body.splice(0..0, captured);
+        self.finish();
         Ok(hir::Function {
             name: format!("{}.<init>({types})", class.name),
             parameter_count,
@@ -945,8 +1055,16 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 is_static: false,
             });
             let value = self.assigned_expression(value, field.ty);
-            let value = value.map_err(|error| field.problem.clone().unwrap_or(error))?;
-            let value = Box::new(value);
+            let value = value.map_err(|error| field.problem.clone().unwrap_or(error));
+            let value = match value {
+                Err(error) if classes.is_dependency(self.class) => {
+                    self.pending = None;
+                    self.scope = scope;
+                    body.extend(self.unsupported(&error));
+                    return Ok(body);
+                }
+                value => Box::new(value?),
+            };
             let kind = hir::ExpressionKind::SetField(Box::new(this.clone()), member, value);
             body.push(hir::Statement::Expression(expression(field.ty.nir(), kind)));
         }
@@ -989,6 +1107,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         self.check_thrown(&throws)?;
         let captured = self.load_captured();
         body.splice(0..0, captured);
+        self.finish();
         Ok(hir::Function {
             name: format!(
                 "{}.{}({types})",
@@ -1469,6 +1588,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             source.kind,
             ExpressionKind::Call { .. }
                 | ExpressionKind::MethodCall { .. }
+                | ExpressionKind::SuperCall { .. }
                 | ExpressionKind::New(..)
         ) {
             self.expected = expected;

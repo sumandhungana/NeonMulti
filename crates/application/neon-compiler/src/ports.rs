@@ -167,6 +167,11 @@ pub enum Event<'a> {
         /// How long it took.
         duration: Duration,
     },
+    /// Something that the program could do is not supported. The program ends if it gets there.
+    Unsupported {
+        /// What it is, and where.
+        description: &'a str,
+    },
 }
 
 /// Learns what happens during compilation.

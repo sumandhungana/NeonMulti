@@ -1,6 +1,8 @@
 //! Checks statements, including the rules on reachability and on variables being
 //! assigned before use, and the conditions that decide them.
 
+use std::collections::HashMap;
+
 use neon_hir::{self as hir, LocalId, LoopId};
 use neon_nir::{Constant, Type};
 
@@ -9,9 +11,9 @@ use crate::ast::{
     TypeName, UnaryOp,
 };
 use crate::calls::Given;
-use crate::check::{MethodChecker, Name, Receiver, Result, Variable};
+use crate::check::{MethodChecker, Name, Pending, Receiver, Result, Variable};
 use crate::classes::ClassIndex;
-use crate::error::Position;
+use crate::error::{JavaError, Position};
 use crate::exceptions::Exit;
 use crate::fold::{constant_value, fold, integer_value};
 use crate::generics::Context;
@@ -33,6 +35,7 @@ pub(crate) fn merge(left: State, right: State) -> State {
 }
 
 /// What a surrounding statement lets `break`, `continue` and `yield` do.
+#[derive(Clone)]
 pub(crate) enum TargetKind {
     /// With the state at each `continue`.
     Loop(State),
@@ -68,6 +71,7 @@ impl Expected {
 }
 
 /// The results of a switch expression.
+#[derive(Clone)]
 pub(crate) struct Results {
     /// The variable that holds the result.
     local: LocalId,
@@ -78,11 +82,27 @@ pub(crate) struct Results {
 }
 
 /// A loop or switch around the current statement.
+#[derive(Clone)]
 pub(crate) struct JumpTarget<'a> {
     pub(crate) id: LoopId,
     labels: &'a [String],
     pub(crate) at_break: State,
     pub(crate) kind: TargetKind,
+}
+
+/// What a statement can change even if it has an error.
+struct Before<'a> {
+    this: Option<LocalId>,
+    flags: (bool, bool, bool),
+    pending: Option<Pending>,
+    expected: Context,
+    scope: Vec<(&'a str, Name)>,
+    state: State,
+    targets: Vec<JumpTarget<'a>>,
+    thrown: usize,
+    caught: HashMap<LocalId, Vec<JavaType>>,
+    return_value: Option<LocalId>,
+    open_results: Option<Vec<JavaType>>,
 }
 
 impl<'c, 'a> MethodChecker<'c, 'a> {
@@ -93,12 +113,73 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let mut checked = Vec::new();
         for statement in statements {
             checked.extend(self.statement(statement)?);
+            if self.has_failed && self.state.is_none() {
+                // The others cannot be reached anymore.
+                break;
+            }
         }
         self.scope.truncate(outer);
         Ok(checked)
     }
 
     fn statement(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
+        if !self.classes.is_dependency(self.class) || self.is_probing || self.state.is_none() {
+            return self.checked_statement(statement);
+        }
+        // Not everything in a library has to be supported. What is not ends the program if it
+        // gets there.
+        let before = Before {
+            this: self.this,
+            flags: (self.is_constructor, self.is_creating, self.is_block),
+            pending: self.pending,
+            expected: self.expected,
+            scope: self.scope.clone(),
+            state: self.state.clone(),
+            targets: self.targets.clone(),
+            thrown: self.thrown.len(),
+            caught: self.caught.clone(),
+            return_value: self.return_value,
+            open_results: self.open_results.clone(),
+        };
+        let pattern_variables = std::mem::take(&mut self.pattern_variables);
+        let result = self.checked_statement(statement);
+        self.pattern_variables = pattern_variables;
+        result.or_else(|error| {
+            self.this = before.this;
+            (self.is_constructor, self.is_creating, self.is_block) = before.flags;
+            self.pending = before.pending;
+            self.expected = before.expected;
+            self.scope = before.scope;
+            self.state = before.state;
+            self.targets = before.targets;
+            self.thrown.truncate(before.thrown);
+            self.caught = before.caught;
+            self.return_value = before.return_value;
+            self.open_results = before.open_results;
+            Ok(self.unsupported(&error))
+        })
+    }
+
+    /// Creates statements that end the program because of an error in a library that it uses.
+    pub(crate) fn unsupported(&mut self, error: &JavaError) -> Vec<hir::Statement> {
+        self.has_failed = true;
+        self.state = None;
+        let message = self.classes.note_unsupported(error);
+        let message = string(&message.encode_utf16().collect::<Vec<_>>());
+        let mut call =
+            self.library_call("$Throw", "unsupported", &[JavaType::String], vec![message]);
+        call.location = self.location(Position {
+            file: error.file,
+            line: error.line,
+            column: error.column,
+        });
+        vec![
+            hir::Statement::Expression(call),
+            hir::Statement::Unreachable,
+        ]
+    }
+
+    fn checked_statement(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
         let outer = std::mem::take(&mut self.pattern_variables);
         let mut checked = self.statement_kind(statement)?;
         self.declare_pattern_variables(&mut checked);
@@ -249,6 +330,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 if self.is_constructor {
                     self.check_blank_fields(position)?;
                 }
+                self.has_returned = true;
                 if !self.is_in_finally(0) {
                     self.state = None;
                     return Ok(vec![hir::Statement::Return(value)]);
@@ -488,6 +570,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let mut body = Vec::new();
             for statement in &case.body {
                 body.extend(self.statement(statement)?);
+                if self.has_failed && self.state.is_none() {
+                    break;
+                }
             }
             if switch.has_arrows {
                 self.scope.truncate(outer);

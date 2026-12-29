@@ -18,6 +18,8 @@ class Object {
     }
     public final void notify() { Thread.$notify(this, 0); }
     public final void notifyAll() { Thread.$notify(this, 1); }
+    // Only for classes that override it. The compiler rejects calls of this one.
+    protected Object clone() throws CloneNotSupportedException { return null; }
 }
 
 // The classes from here to `Boolean` must stay in this order. The compiler creates their
@@ -123,6 +125,17 @@ final class Character implements Comparable<Character> {
     static boolean isAlphabetic(int c) { return ($Clock.letter(c) & 1) != 0; }
     static boolean isUpperCase(char c) { return ($Clock.letter(c) & 2) != 0; }
     static boolean isLowerCase(char c) { return ($Clock.letter(c) & 4) != 0; }
+    static int digit(char c, int radix) {
+        int value = getNumericValue(c);
+        return radix >= 2 && radix <= 36 && value < radix ? value : -1;
+    }
+    static char forDigit(int digit, int radix) {
+        if (radix < 2 || radix > 36 || digit < 0 || digit >= radix) return 0;
+        return (char) (digit < 10 ? '0' + digit : 'a' + digit - 10);
+    }
+    static int charCount(int character) { return character >= 0x10000 ? 2 : 1; }
+    static boolean isISOControl(char c) { return isISOControl((int) c); }
+    static boolean isISOControl(int c) { return c >= 0 && c < 32 || c >= 127 && c < 160; }
     static int getNumericValue(char c) {
         int digit = $Text.digit(c), letter = c | 32;
         return digit >= 0 ? digit : c < 128 && letter >= 'a' && letter <= 'z' ? letter - 'a' + 10 : -1;
@@ -464,6 +477,35 @@ final class Class<T> {
     public String toString() { return (isInterface ? "interface " : isPrimitive() ? "" : "class ") + name; }
 }
 
+// The part of java.lang.reflect that needs no names at run time.
+final class Array {
+    static int getLength(Object array) {
+        if (array instanceof Object[] a) return a.length;
+        if (array instanceof int[] a) return a.length;
+        if (array instanceof long[] a) return a.length;
+        if (array instanceof double[] a) return a.length;
+        if (array instanceof float[] a) return a.length;
+        if (array instanceof byte[] a) return a.length;
+        if (array instanceof char[] a) return a.length;
+        if (array instanceof short[] a) return a.length;
+        if (array instanceof boolean[] a) return a.length;
+        Objects.requireNonNull(array);
+        throw new IllegalArgumentException("Argument is not an array");
+    }
+    static Object get(Object array, int index) {
+        if (index < 0 || index >= getLength(array)) throw new ArrayIndexOutOfBoundsException();
+        if (array instanceof Object[] a) return a[index];
+        if (array instanceof int[] a) return a[index];
+        if (array instanceof long[] a) return a[index];
+        if (array instanceof double[] a) return a[index];
+        if (array instanceof float[] a) return a[index];
+        if (array instanceof byte[] a) return a[index];
+        if (array instanceof char[] a) return a[index];
+        if (array instanceof short[] a) return a[index];
+        return ((boolean[]) array)[index];
+    }
+}
+
 class $Type {
     static native int identity(Object object);
     static native String type_name(Object object);
@@ -682,6 +724,8 @@ class $Throw {
         throw new StringIndexOutOfBoundsException("Range [" + begin + ", " + end
                 + ") out of bounds for length " + length);
     }
+    // For code in other libraries that is not supported.
+    static void unsupported(String message) { throw new Error(message); }
     static void part(int start, int count, int length) {
         throw new StringIndexOutOfBoundsException("Range [" + start + ", " + start + " + " + count
                 + ") out of bounds for length " + length);
@@ -1064,6 +1108,10 @@ class FileNotFoundException extends IOException {
     public FileNotFoundException(String message) { super(message); }
 }
 
+class UnsupportedEncodingException extends IOException {
+    public UnsupportedEncodingException() { }
+    public UnsupportedEncodingException(String message) { super(message); }
+}
 class UncheckedIOException extends RuntimeException {
     public UncheckedIOException(String message, IOException cause) { super(message, cause); }
     public UncheckedIOException(IOException cause) { super(cause); }
@@ -1169,6 +1217,25 @@ class $String {
         if (index < 0 || index >= units(text)) $Throw.stringIndex(index, units(text));
         return unit(text, index);
     }
+    static int codePointAt(String text, int index) {
+        char high = charAt(text, index);
+        if (high < 0xd800 || high > 0xdbff || index + 1 == units(text)) return high;
+        char low = unit(text, index + 1);
+        return low < 0xdc00 || low > 0xdfff ? high : (high - 0xd800 << 10) + (low - 0xdc00) + 0x10000;
+    }
+    // What `new String(...)` does with the numbers of characters.
+    static String $characters(int[] characters, int start, int count) {
+        if (start < 0 || count < 0 || start > characters.length - count) {
+            $Throw.part(start, count, characters.length);
+        }
+        StringBuilder text = new StringBuilder();
+        for (int i = start; i < start + count; i++) {
+            int c = characters[i];
+            if (c < 0 || c > 0x10ffff) throw new IllegalArgumentException("" + c);
+            text.appendCodePoint(c);
+        }
+        return text.toString();
+    }
     static char[] toCharArray(String text) { return $Text.to_chars(text); }
     static void getChars(String text, int start, int end, char[] target, int at) {
         int length = units(text);
@@ -1207,6 +1274,14 @@ class $String {
     }
     static String toUpperCase(String text) { return upper(text); }
     static String toLowerCase(String text) { return lower(text); }
+    static String toUpperCase(String text, Locale locale) {
+        Objects.requireNonNull(locale);
+        return upper(text);
+    }
+    static String toLowerCase(String text, Locale locale) {
+        Objects.requireNonNull(locale);
+        return lower(text);
+    }
 
     static boolean equals(String text, Object other) {
         return other instanceof String string && same(text, string);
@@ -1394,7 +1469,7 @@ class $String {
     }
 }
 
-final class StringBuilder {
+final class StringBuilder implements Appendable {
     private char[] units;
     private int count;
 
@@ -1440,6 +1515,12 @@ final class StringBuilder {
         reserve(1);
         units[count++] = a;
         return this;
+    }
+    StringBuilder appendCodePoint(int a) {
+        if (a < 0 || a > 0x10ffff) {
+            throw new IllegalArgumentException("Not a valid Unicode code point: 0x" + Integer.toHexString(a).toUpperCase());
+        }
+        return a < 0x10000 ? append((char) a) : append($String.pair(a));
     }
     StringBuilder append(char[] a) {
         reserve(a.length);

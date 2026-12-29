@@ -957,9 +957,23 @@ final class Matcher {
 interface AutoCloseable { void close() throws Exception; }
 interface Closeable extends AutoCloseable { void close() throws IOException; }
 interface Flushable { void flush() throws IOException; }
+interface Appendable {
+    Appendable append(char character) throws IOException;
+    Appendable append(String text) throws IOException;
+}
 interface Serializable { }
 
-class PrintStream {
+// Only those whose rules are the ones that all text follows here.
+final class Locale {
+    static final Locale ROOT = new Locale("");
+    static final Locale ENGLISH = new Locale("en");
+    static final Locale US = new Locale("en_US");
+    private final String name;
+    private Locale(String name) { this.name = name; }
+    public String toString() { return name; }
+}
+
+class PrintStream implements Appendable {
     private final boolean isError;
     PrintStream(boolean isError) { this.isError = isError; }
     private void write(String text) { if (isError) $Trace.print_error(text); else System.out.print(text); }
@@ -987,6 +1001,14 @@ class PrintStream {
         return this;
     }
     public PrintStream format(String format, Object... arguments) { return printf(format, arguments); }
+    public PrintStream append(char character) {
+        print(character);
+        return this;
+    }
+    public PrintStream append(String text) {
+        print(text);
+        return this;
+    }
     public void flush() { $Trace.print_error(""); }
 }
 
@@ -1027,6 +1049,9 @@ abstract class Reader implements Closeable {
     public abstract int read(char[] target, int start, int count) throws IOException;
     public abstract void close() throws IOException;
     public boolean ready() throws IOException { return false; }
+    public boolean markSupported() { return false; }
+    public void mark(int limit) throws IOException { throw new IOException("mark() not supported"); }
+    public void reset() throws IOException { throw new IOException("reset() not supported"); }
     public long skip(long count) throws IOException {
         if (count < 0) throw new IllegalArgumentException("skip value is negative");
         long skipped = 0;
@@ -1087,6 +1112,7 @@ class StringReader extends Reader {
     // Null after closing.
     private String text;
     private int position;
+    private int marked;
     public StringReader(String text) { this.text = Objects.requireNonNull(text); }
     private void open() throws IOException { if (text == null) throw new IOException("Stream closed"); }
     public int read() throws IOException {
@@ -1121,10 +1147,20 @@ class StringReader extends Reader {
         open();
         return true;
     }
+    public boolean markSupported() { return true; }
+    public void mark(int limit) throws IOException {
+        if (limit < 0) throw new IllegalArgumentException("Read-ahead limit < 0");
+        open();
+        marked = position;
+    }
+    public void reset() throws IOException {
+        open();
+        position = marked;
+    }
     public void close() { text = null; }
 }
 
-abstract class Writer implements Closeable, Flushable {
+abstract class Writer implements Appendable, Closeable, Flushable {
     protected Writer() { }
     public void write(int character) throws IOException {
         char[] one = {(char) character};
@@ -1176,6 +1212,8 @@ class BufferedReader extends Reader {
     private final Reader source;
     private String buffer = "";
     private int position;
+    // Where `reset` returns to in the buffer, which keeps what follows, or -1.
+    private int marked = -1;
     private boolean isClosed;
 
     public BufferedReader(Reader source) { this.source = Objects.requireNonNull(source); }
@@ -1183,15 +1221,28 @@ class BufferedReader extends Reader {
         if (isClosed) throw new IOException("Stream closed");
         if (position < buffer.length()) return true;
         String line = source.$line();
-        buffer = line == null ? "" : line;
-        position = 0;
+        String kept = marked < 0 ? "" : buffer.substring(marked);
+        if (marked > 0) marked = 0;
+        position = kept.length();
+        buffer = line == null ? kept : kept + line;
         return line != null;
     }
     String $line() throws IOException {
+        if (!fill()) return null;
         String rest = buffer.substring(position);
-        buffer = "";
-        position = 0;
-        return rest.isEmpty() ? source.$line() : rest;
+        position = buffer.length();
+        return rest;
+    }
+    public boolean markSupported() { return true; }
+    public void mark(int limit) throws IOException {
+        if (limit < 0) throw new IllegalArgumentException("Read-ahead limit < 0");
+        if (isClosed) throw new IOException("Stream closed");
+        marked = position;
+    }
+    public void reset() throws IOException {
+        if (isClosed) throw new IOException("Stream closed");
+        if (marked < 0) throw new IOException("Stream not marked");
+        position = marked;
     }
     public int read() throws IOException { return fill() ? buffer.charAt(position++) : -1; }
     public int read(char[] target, int start, int count) throws IOException {
@@ -1228,6 +1279,117 @@ class BufferedReader extends Reader {
     public void close() throws IOException {
         isClosed = true;
         source.close();
+    }
+}
+
+// The encoding of text in addresses.
+class URLEncoder {
+    static void $check(String encoding) throws UnsupportedEncodingException {
+        if (encoding.equalsIgnoreCase("UTF-8") || encoding.equalsIgnoreCase("UTF8")) return;
+        throw new UnsupportedOperationException("not supported yet: the encoding " + encoding);
+    }
+    static String encode(String text, String encoding) throws UnsupportedEncodingException {
+        $check(encoding);
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            int c = text.codePointAt(i);
+            if (c < 128 && Character.isLetterOrDigit((char) c) || c == '.' || c == '-' || c == '*' || c == '_') {
+                result.append((char) c);
+            } else if (c == ' ') {
+                result.append('+');
+            } else if (c < 0x80) {
+                add(result, c);
+            } else if (c < 0x800) {
+                add(result, 0xc0 | c >> 6);
+                add(result, 0x80 | c & 63);
+            } else if (c >= 0xd800 && c <= 0xdfff) {
+                // Half of a character.
+                add(result, '?');
+            } else if (c < 0x10000) {
+                add(result, 0xe0 | c >> 12);
+                add(result, 0x80 | c >> 6 & 63);
+                add(result, 0x80 | c & 63);
+            } else {
+                add(result, 0xf0 | c >> 18);
+                add(result, 0x80 | c >> 12 & 63);
+                add(result, 0x80 | c >> 6 & 63);
+                add(result, 0x80 | c & 63);
+                i++;
+            }
+        }
+        return result.toString();
+    }
+    private static void add(StringBuilder result, int unit) {
+        result.append('%').append("0123456789ABCDEF".charAt(unit >> 4)).append("0123456789ABCDEF".charAt(unit & 15));
+    }
+}
+class URLDecoder {
+    static String decode(String text, String encoding) throws UnsupportedEncodingException {
+        URLEncoder.$check(encoding);
+        StringBuilder result = new StringBuilder();
+        int length = text.length();
+        int position = 0;
+        while (position < length) {
+            char c = text.charAt(position);
+            if (c != '%') {
+                result.append(c == '+' ? ' ' : c);
+                position++;
+                continue;
+            }
+            int[] bytes = new int[(length - position) / 3];
+            int count = 0;
+            while (position + 2 < length && text.charAt(position) == '%') {
+                String digits = text.substring(position + 1, position + 3);
+                for (int i = 0; i < 2; i++) {
+                    char digit = digits.charAt(i);
+                    if (Character.digit(digit, 16) < 0 && (i > 0 || digit != '-' && digit != '+')) {
+                        throw new IllegalArgumentException("URLDecoder: Illegal hex characters in escape (%) pattern"
+                                + " - Error at index " + i + " in: \"" + digits + "\"");
+                    }
+                }
+                int value = Integer.parseInt(digits, 16);
+                if (value < 0) {
+                    throw new IllegalArgumentException(
+                            "URLDecoder: Illegal hex characters in escape (%) pattern - negative value");
+                }
+                bytes[count++] = value;
+                position += 3;
+            }
+            if (position < length && text.charAt(position) == '%') {
+                throw new IllegalArgumentException("URLDecoder: Incomplete trailing escape (%) pattern");
+            }
+            decode(bytes, count, result);
+        }
+        return result.toString();
+    }
+    // Decodes UTF-8. Each part that cannot begin or continue a character becomes a question mark
+    // in a diamond.
+    private static void decode(int[] bytes, int count, StringBuilder result) {
+        int i = 0;
+        while (i < count) {
+            int first = bytes[i++];
+            if (first < 0x80) {
+                result.append((char) first);
+                continue;
+            }
+            int more = first >= 0xc2 && first < 0xe0 ? 1 : first >= 0xe0 && first < 0xf0 ? 2 : first >= 0xf0 && first < 0xf5 ? 3 : 0;
+            int c = first & 0x3f >> more;
+            // Not all bytes can follow the first one, or characters would be longer than needed
+            // or too large.
+            int low = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80;
+            int high = first == 0xf4 ? 0x8f : 0xbf;
+            boolean isValid = more > 0;
+            while (more > 0 && isValid) {
+                isValid = i < count && bytes[i] >= low && bytes[i] <= high;
+                if (!isValid) break;
+                c = c << 6 | bytes[i++] & 0x3f;
+                low = 0x80;
+                high = 0xbf;
+                more--;
+            }
+            boolean isHalf = c >= 0xd800 && c <= 0xdfff;
+            result.appendCodePoint(isValid && !isHalf ? c : 0xfffd);
+        }
     }
 }
 

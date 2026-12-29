@@ -389,6 +389,7 @@ fn only_what_is_used_of_a_library_must_be_supported() {
     for main in [
         "class M { int x = L.good() + new L().plain; }",
         "class M { int x = L.unknown(\"text\"); }",
+        "class M { int x = L.calls(); }",
         "class M { int x = new L.Square().area(); L.Shape s; }",
         "class M { L.Start s; Object o = L.class; }",
     ] {
@@ -409,10 +410,6 @@ fn only_what_is_used_of_a_library_must_be_supported() {
         (
             "class M { Object x = L.result(); }",
             "9:19: not supported yet: the class `Phaser` (needed by M.java:2)",
-        ),
-        (
-            "class M { int x =\n L.calls(); }",
-            "12:13: not supported yet: the class `Phaser` (needed by M.java:3)",
         ),
         (
             "class M { Object x = new L().field; }",
@@ -445,6 +442,52 @@ fn only_what_is_used_of_a_library_must_be_supported() {
 }
 
 #[test]
+fn unsupported_statements_of_a_library_end_the_program() {
+    let library = "import java.util.concurrent.Phaser;
+public class L {
+    public static int f(int i) {
+        if (i > 0) { new Phaser(); }
+        return i;
+    }
+}";
+    let text = compile(&with_library("class M { int x = L.f(1); }", library)).unwrap();
+    let text = text.to_string();
+    let calls: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("call @\"$Throw.unsupported(String)\""))
+        .collect();
+    assert!(
+        matches!(calls[..], [call] if call.ends_with("loc(1:5:26)")),
+        "{text}"
+    );
+
+    // Code of the program itself has no such freedom.
+    let source =
+        "== M.java\nclass M { void f() { if (true) { new java.util.concurrent.Phaser(); } } }";
+    let error = compile(source).err();
+    assert_eq!(
+        error.as_deref(),
+        Some("1:38: not supported yet: the class `java.util.concurrent.Phaser`")
+    );
+}
+
+#[test]
+fn only_overriding_methods_can_clone() {
+    let source = "== M.java
+class M { protected M clone() { return this; } M f() { return new M().clone(); } }";
+    if let Err(error) = compile(source) {
+        panic!("{error}");
+    }
+    let source = "== M.java
+class M { protected Object clone() throws CloneNotSupportedException { return super.clone(); } }";
+    let error = compile(source).err();
+    assert_eq!(
+        error.as_deref(),
+        Some("1:79: not supported yet: the method `Object.clone`")
+    );
+}
+
+#[test]
 fn libraries_are_found_in_their_folders() {
     // The program comes first, then the libraries in the order of their names.
     let source = "== M.java\nclass M { int x = p.A.f() + p.B.f(); }
@@ -468,8 +511,12 @@ fn libraries_are_found_in_their_folders() {
             "libs/x/x/L.java:1:19: not supported yet: sealed classes (needed by M.java:1)",
         ),
         (
+            "== M.java\nimport x.L; class M { }\n== libs/x-1.0.jar\n-",
+            "1:1: cannot find the class `x.L`: no file of the program or in `libs` has it; libraries need the archive that ends with `-sources.jar`",
+        ),
+        (
             "== M.java\nimport x.L; class M { }\n== libs/x-1.0-sources.jar\n-",
-            "1:1: cannot find the class `x.L`: archives in `libs` cannot be used yet; extract the one that ends with `-sources.jar` to a folder there",
+            "1:1: cannot find the class `x.L`: no file of the program or in `libs` has it",
         ),
         (
             "== M.java\nimport x.*; class M { Hidden h; }\n== libs/x/x/L.java\npackage x; public class L { }\n== libs/x/x/Hidden.java\npackage x; class Hidden { }",

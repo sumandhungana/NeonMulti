@@ -109,15 +109,17 @@ Everything else is reported as "not supported yet" with its position.
 
 ### Using libraries
 
-Each library is a folder in `libs`, next to the folders of the program's packages. It contains
-the source files of the library in the folders of their packages. Many libraries on Maven
-Central have them in the archive whose name ends with `-sources.jar`, which is a zip file:
+Each library is an archive or a folder in `libs`, next to the folders of the program's packages.
+It contains the source files of the library in the folders of their packages. Many libraries on
+Maven Central have them in the archive whose name ends with `-sources.jar`, which can be used as
+it is:
 
 ```text
 Main.java
 libs/minimal-json/com/eclipsesource/json/Json.java
 libs/minimal-json/com/eclipsesource/json/JsonArray.java
 ...
+libs/json-20240303-sources.jar
 ```
 
 `Main.java` can then `import com.eclipsesource.json.Json`. Only what the program uses has to be
@@ -129,7 +131,16 @@ error: libs/x/x/L.java:9:19: not supported yet: the class `Phaser` (needed by M.
 ```
 
 [minimal-json](https://github.com/ralfstx/minimal-json) 0.9.5 works in all the ways that
-`tests/projects/json` uses it. Libraries that need reflection do not work. The license of
+`tests/projects/json` uses it, and [org.json](https://github.com/stleary/JSON-java) 20240303 in
+those of `tests/projects/orgjson`.
+
+A method of a library can contain something unsupported that the program never gets to. So it
+only matters when it runs: the program then throws an `Error` that names the place in the
+library. `neon run --trace` lists all such places. In org.json, these are the conversion of
+arbitrary objects, which needs reflection. A method that could do nothing else is still an error
+when the program calls it.
+
+Libraries that need reflection do not work. The license of
 a library applies to executables that contain it.
 
 ### Finding mistakes with threads
@@ -206,7 +217,10 @@ The program also ends with a message if all threads wait for each other.
   in a subclass, is not supported. In Java, both exist side by side.
 - `javac` rejects some mistakes in libraries and annotations that are not reported here, such as
   a missing value of an annotation.
-- Archives in `libs` have to be extracted; see [ADR 20](adr/0020-libraries-from-source.md).
+- `Object.clone` can be overridden, but not called with `super.clone()`.
+- `BigDecimal` has no `MathContext`, and `BigInteger` no operations on bits such as `and`.
+- `URLEncoder` and `URLDecoder` only know UTF-8, and `Locale` only `ROOT`, `ENGLISH` and `US`.
+- A mark in a `BufferedReader` stays valid, however much is read after it.
 - `Writer.append` only takes strings and characters, since `CharSequence` is missing.
 
 ## Plan
@@ -229,7 +243,7 @@ The program also ends with a message if all threads wait for each other.
 | J7c (done) | Streams, `import static` | J6 |
 
 Programs of several files and libraries have their steps in
-[ADR 20](adr/0020-libraries-from-source.md), of which L1 and L2 are done. The garbage
+[ADR 20](adr/0020-libraries-from-source.md), of which L1 to L3 are done. The garbage
 collector has its own steps in [ADR 17](adr/0017-garbage-collection.md), and
 threads have theirs in [ADR 18](adr/0018-threads.md).
 

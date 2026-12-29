@@ -20,6 +20,7 @@ impl Observer for Printer {
                 let milliseconds = duration.as_secs_f64() * 1000.0;
                 eprintln!("[neon] {name:<9}{milliseconds:.1} ms");
             }
+            Event::Unsupported { description } => eprintln!("[neon] {description}"),
             _ => {}
         }
     }

@@ -111,11 +111,24 @@ fn programs_can_have_several_packages() {
 }
 
 /// The program uses minimal-json, whose source code is in `libs` as it was published on Maven
-/// Central. `java` printed the output, which ends with an exception from the library.
+/// Central.
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn programs_can_use_libraries() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/json");
+    run_with_library("json");
+}
+
+/// The program uses org.json, with the archive in `libs` that was published on Maven Central.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_can_use_archives() {
+    run_with_library("orgjson");
+}
+
+/// Runs a program for which `java` printed the output. It ends with an exception from the library.
+fn run_with_library(project: &str) {
+    let projects = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects");
+    let folder = projects.join(project);
     let expected = |name: &str| fs::read(folder.join(name)).expect("output exists");
     for (setting, value) in [
         ("NEON_GC_CHECK", "97"),

@@ -5,8 +5,8 @@
 //! files are read whose class is mentioned: imported, or named by code. That is decided before
 //! any name has its meaning, so a file can turn out not to be needed, but none is missing.
 //!
-//! Libraries that the program uses, its dependencies, are folders in `libs`, next to those of
-//! the packages. Each contains the packages of one library. The program comes first, then the
+//! Libraries that the program uses, its dependencies, are folders or archives in `libs`, next to
+//! those of the packages. Each contains the packages of one library. The program comes first, then the
 //! libraries in the order of their names.
 
 use std::collections::{HashMap, HashSet};
@@ -468,15 +468,16 @@ impl Loader<'_> {
         } else {
             "class"
         };
-        let has_archive = self.roots.iter().any(|root| {
-            let extension = root.extension();
-            extension.is_some_and(|extension| extension == "jar")
+        // Archives without sources have the same names otherwise.
+        let has_compiled = self.roots.iter().any(|root| {
+            let name = root.to_string_lossy();
+            name.ends_with(".jar") && !name.ends_with("-sources.jar")
         });
         let reason = if self.roots.is_empty() {
             "the first file is not in the folder of its package, so others cannot be found"
-        } else if has_archive {
-            "archives in `libs` cannot be used yet; extract the one that ends with \
-             `-sources.jar` to a folder there"
+        } else if has_compiled {
+            "no file of the program or in `libs` has it; libraries need the archive that ends \
+             with `-sources.jar`"
         } else {
             "no file of the program or in `libs` has it"
         };

@@ -191,6 +191,16 @@ pub(crate) struct Classes<'a> {
     origins: RefCell<Vec<Option<(usize, Position)>>>,
     /// The function that is being compiled and the call in it.
     current: Cell<Option<(usize, Position)>>,
+    /// The functions that code of the program itself calls, and one of the places.
+    direct: RefCell<HashMap<usize, Position>>,
+    /// The paths of the program's files.
+    pub(crate) paths: Vec<String>,
+    /// What is not supported in the libraries that the program uses.
+    pub(crate) unsupported: RefCell<Vec<String>>,
+    /// Whether the function that was compiled last can only fail.
+    pub(crate) is_hopeless: Cell<bool>,
+    /// The first thing in it that is not supported.
+    pub(crate) failure: RefCell<Option<JavaError>>,
 }
 
 impl<'a> Classes<'a> {
@@ -217,6 +227,11 @@ impl<'a> Classes<'a> {
             functions: RefCell::new(Vec::new()),
             origins: RefCell::new(Vec::new()),
             current: Cell::new(None),
+            direct: RefCell::new(HashMap::new()),
+            paths: Vec::new(),
+            unsupported: RefCell::new(Vec::new()),
+            is_hopeless: Cell::new(false),
+            failure: RefCell::new(None),
         };
         generics::reset();
         // `Object`, the first class of the library, must be the first of all.
@@ -1562,6 +1577,10 @@ impl<'a> Classes<'a> {
                         result == inherited
                             || (result.is_reference() && result.widens_to(inherited))
                             || result.erased() == inherited.erased()
+                            // A method without type variables can override a generic one.
+                            || method.variables.is_empty()
+                                && result.is_reference()
+                                && result.erased().widens_to(inherited.erased())
                     }
                     (result, inherited) => result == inherited,
                 };
@@ -1745,6 +1764,8 @@ impl<'a> Classes<'a> {
             "IOException"
             | "FileNotFoundException"
             | "UncheckedIOException"
+            | "UnsupportedEncodingException"
+            | "Appendable"
             | "PrintStream"
             | "InputStream"
             | "InputStreamReader"
@@ -1757,6 +1778,10 @@ impl<'a> Classes<'a> {
             | "Flushable"
             | "Closeable" => "java.io.",
             "Pattern" | "Matcher" | "PatternSyntaxException" => "java.util.regex.",
+            "BigInteger" | "BigDecimal" | "RoundingMode" => "java.math.",
+            "Array" => "java.lang.reflect.",
+            "Locale" => "java.util.",
+            "URLEncoder" | "URLDecoder" => "java.net.",
             "BaseStream"
             | "Stream"
             | "Stream.Builder"
@@ -1992,11 +2017,50 @@ impl<'a> Classes<'a> {
     pub(crate) fn initializer(&self, class: ClassIndex) -> Option<FunctionIndex> {
         let info = &self.list[class.0];
         info.initializer?;
-        Some(info.initializer_function.get().unwrap_or_else(|| {
+        let function = info.initializer_function.get().unwrap_or_else(|| {
             let function = self.request(class, Code::Initializer);
             info.initializer_function.set(Some(function));
             function
-        }))
+        });
+        self.note_direct(function);
+        Some(function)
+    }
+
+    /// Remembers that the current code uses a function, if it belongs to the program itself.
+    fn note_direct(&self, function: FunctionIndex) {
+        let Some((current, position)) = self.current.get() else {
+            return;
+        };
+        let (class, _) = self.functions.borrow()[current];
+        if !self.list[class.0].is_library && !self.is_dependency(class) {
+            let mut direct = self.direct.borrow_mut();
+            direct.entry(function.0).or_insert(position);
+        }
+    }
+
+    /// Adds the place in the program that uses a function directly to an error, if there is one.
+    pub(crate) fn directly_needed(&self, function: usize, error: JavaError) -> Option<JavaError> {
+        let position = self.direct.borrow().get(&function).copied()?;
+        Some(JavaError {
+            needed_by: Some((position.file, position.line)),
+            ..error
+        })
+    }
+
+    /// Remembers that a library has something that is not supported, and describes it.
+    pub(crate) fn note_unsupported(&self, error: &JavaError) -> String {
+        let path = self.paths.get(error.file as usize);
+        let path = path.map_or("", |path| path);
+        let (line, column) = (error.line, error.column);
+        let message = format!("{} ({path}:{line}:{column})", error.description());
+        self.failure
+            .borrow_mut()
+            .get_or_insert_with(|| error.clone());
+        let mut known = self.unsupported.borrow_mut();
+        if !known.contains(&message) {
+            known.push(message.clone());
+        }
+        message
     }
 
     /// Remembers that the program creates arrays of a type.
@@ -2149,7 +2213,8 @@ impl<'a> Classes<'a> {
                 _,
                 ..,
             ] => 3,
-            ["java", "lang" | "util" | "io", _, ..] => 2,
+            ["java", "lang", "reflect", _, ..] => 3,
+            ["java", "lang" | "util" | "io" | "math" | "net", _, ..] => 2,
             _ => return None,
         };
         let class = self.in_library(names[count])?;
@@ -2195,11 +2260,15 @@ impl<'a> Classes<'a> {
         match &method.target {
             Target::Runtime(function) => Callee::Runtime(function),
             Target::Intrinsic(intrinsic) => Callee::Intrinsic(*intrinsic),
-            Target::Function(index) => Callee::Function(index.get().unwrap_or_else(|| {
-                let new = self.request(class, method.code);
-                index.set(Some(new));
-                new
-            })),
+            Target::Function(index) => {
+                let function = index.get().unwrap_or_else(|| {
+                    let new = self.request(class, method.code);
+                    index.set(Some(new));
+                    new
+                });
+                self.note_direct(function);
+                Callee::Function(function)
+            }
         }
     }
 }

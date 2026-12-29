@@ -54,9 +54,12 @@ impl Frontend for Java {
         tracer
             .stage("parse", || files.load(source))
             .map_err(|error| files.describe(error))?;
-        let program = tracer
+        let (program, unsupported) = tracer
             .stage("check", || check::check(&files.names(), &files.parsed))
             .map_err(|error| files.describe(LoadError::Java(error)))?;
+        for description in &unsupported {
+            tracer.unsupported(description);
+        }
         tracer
             .stage("lower", || neon_hir::lower(&program))
             .map_err(|error| FrontendError::Internal(error.to_string()))
@@ -83,7 +86,7 @@ pub fn compile(path: &str, source: &str) -> Result<neon_hir::Program, JavaError>
     };
     let mut files = Files::default();
     match files.load(&source) {
-        Ok(()) => check::check(&files.names(), &files.parsed),
+        Ok(()) => check::check(&files.names(), &files.parsed).map(|(program, _)| program),
         Err(LoadError::Java(error)) => Err(error),
         Err(LoadError::Unreadable(_)) => unreachable!("there are no other files"),
     }

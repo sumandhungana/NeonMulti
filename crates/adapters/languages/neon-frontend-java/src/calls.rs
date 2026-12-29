@@ -797,6 +797,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             let candidate = &candidates[chosen.index];
             (candidate.declaring, candidate.method)
         };
+        if declaring == OBJECT_CLASS && method.name == "clone" {
+            return position.unsupported("the method `Object.clone`");
+        }
         self.throws(&chosen.throws(&method.throws), position);
         if is_super && method.is_abstract {
             return position.semantic(format!("method `{name}` of the superclass is abstract"));
@@ -1586,6 +1589,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     && (rest.is_empty() || rest == [JavaType::Int, JavaType::Int]) =>
             {
                 self.library_call("String", "valueOf", &types, values)
+            }
+            (JavaType::String, [array, JavaType::Int, JavaType::Int])
+                if array.element() == Some(JavaType::Int) =>
+            {
+                self.library_call("$String", "$characters", &types, values)
             }
             _ => {
                 let types: Vec<String> = types.iter().map(ToString::to_string).collect();

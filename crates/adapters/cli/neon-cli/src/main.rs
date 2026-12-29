@@ -1,6 +1,7 @@
 //! The `neon` command-line interface, which also plugs the adapters into the
 //! compiler.
 
+mod archive;
 mod files;
 mod languages;
 mod trace;
@@ -119,7 +120,7 @@ fn compile<T, E: Into<AdapterError>>(
     let source = Source {
         path,
         text: &text,
-        files: &files::Disk,
+        files: &files::Disk::default(),
     };
     compile(&compiler, &source).map_err(Into::into)
 }

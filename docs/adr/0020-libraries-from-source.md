@@ -3,7 +3,7 @@
 Status: Accepted
 Date: 2026-12-28
 
-Steps L1 and L2 are implemented.
+Steps L1 to L3 are implemented.
 
 ## Context
 
@@ -104,7 +104,7 @@ Imports from outside of `java` were removed first.
 |---|---|---|
 | L1 (done) | The port for files, errors with file names, Java packages, full class names, access between packages | A Java program of several packages prints the same as with `java`, and invalid access is rejected |
 | L2 (done) | `libs` with folders of sources, annotations, unsupported code that is not used, the missing parts of our library | A program uses an unchanged minimal-json, with the output of `java` |
-| L3 | `-sources.jar` files; org.json as the second library | The same for org.json |
+| L3 (done) | `-sources.jar` files; org.json as the second library | The same for org.json |
 | L4 | `neon fetch` with `pom.xml`, checksums and licenses | A new folder with only a `pom.xml` and a program runs after `neon fetch` |
 | GO8 | Go packages and `vendor` | As planned in go.md, after GO7 |
 
@@ -135,6 +135,23 @@ Imports from outside of `java` were removed first.
   methods, `ClassNotFoundException`, `Serializable`, `Float.parseFloat`, `String.getChars` and
   three methods for parts of a `char[]`.
 - org.json stops at `Reader.markSupported`, which is the first of the gaps for L3.
+
+### Notes on L3
+
+- `neon-cli` reads archives with about 300 lines of its own, so there is no new dependency. The
+  frontend does not notice them: to the port `Files`, an archive is a folder.
+- Archives are not trusted. Damaged ones are errors, and files above 64 MB are not read.
+- L2 rejected a program if anything it could reach in a library was not supported. org.json's
+  `put` can reach reflection for objects of unknown classes, so no program could have used it.
+  Now an unsupported statement in a library becomes one that throws an `Error` with its place.
+  Nothing is approximated, but some problems only show when the program runs. `--trace` lists
+  them. If a method can do nothing else and the program itself calls it, that remains an error
+  during compilation.
+- A library that catches `Throwable` also catches this `Error`.
+- org.json needed `BigInteger` and `BigDecimal`, marks in readers, `Appendable`, `URLEncoder`,
+  `URLDecoder`, `Locale`, `java.lang.reflect.Array` and a few methods. In the language, only
+  the type that a call of `super.method()` is expected to have was missing.
+- Java 21 agrees with all of about 61,000 results of random calculations with large numbers.
 
 ## Answers of the project owner
 
