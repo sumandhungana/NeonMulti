@@ -19,6 +19,8 @@ pub(crate) struct File {
     pub(crate) types: Vec<TypeSpec>,
     /// Functions and methods.
     pub(crate) functions: Vec<Function>,
+    /// Whether anything uses `defer`.
+    pub(crate) has_defer: bool,
 }
 
 /// `name type` or `name = type` within `type`.
@@ -47,6 +49,14 @@ pub(crate) enum TypeKind {
     Pointer(Rc<Type>),
     Function(Rc<Signature>),
     Structure(Rc<Vec<Field>>),
+    Interface(Rc<Vec<InterfaceElement>>),
+}
+
+#[derive(Debug)]
+pub(crate) enum InterfaceElement {
+    Method(Name, Signature),
+    /// Another interface whose methods belong to this one.
+    Embedded(Type),
 }
 
 /// Fields that are declared together.
@@ -84,6 +94,10 @@ pub(crate) struct Function {
     pub(crate) receiver: Option<Parameter>,
     pub(crate) signature: Signature,
     pub(crate) body: Vec<Statement>,
+    /// Functions of the library without one are created by the compiler.
+    pub(crate) has_body: bool,
+    /// Whether it uses `defer` itself, not only in function literals.
+    pub(crate) has_defer: bool,
     /// Where the closing brace is.
     pub(crate) end: Position,
 }
@@ -144,6 +158,8 @@ pub(crate) enum StatementKind {
     /// The part of a `for` statement before its body.
     Range(Box<Range>),
     Switch(Box<Switch>),
+    TypeSwitch(Box<TypeSwitch>),
+    Defer(Expression),
     Labeled(Name, Box<Statement>),
     Break(Option<Name>),
     Continue(Option<Name>),
@@ -184,8 +200,19 @@ pub(crate) struct Switch {
     pub(crate) clauses: Vec<Clause>,
 }
 
+/// `switch init; name := value.(type) { }`
+#[derive(Debug)]
+pub(crate) struct TypeSwitch {
+    pub(crate) init: Option<Statement>,
+    pub(crate) name: Option<Name>,
+    pub(crate) value: Expression,
+    /// The values are types or `nil`.
+    pub(crate) clauses: Vec<Clause>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Clause {
+    pub(crate) position: Position,
     /// Empty for `default`.
     pub(crate) values: Vec<Expression>,
     pub(crate) body: Vec<Statement>,
@@ -224,6 +251,8 @@ pub(crate) enum ExpressionKind {
     /// `*pointer`, which can also be a type
     Dereference(Box<Expression>),
     Function(Box<Function>),
+    /// `value.(type)`, without a type in the head of a type switch
+    Assert(Box<Expression>, Option<Type>),
 }
 
 /// `key: value` in a composite literal

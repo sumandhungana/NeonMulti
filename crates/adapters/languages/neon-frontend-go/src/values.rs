@@ -3,7 +3,6 @@
 //! Constants are computed exactly. A shift like `1 << n` has no type until something around
 //! it decides on one, so it stays a tree of its own until then.
 
-use neon_abi::runtime::{self, RuntimeFunction};
 use neon_hir as hir;
 use neon_hir::{ExpressionKind, FunctionIndex};
 use neon_nir::{BinaryOp as Nir, Constant, FloatPredicate, IntPredicate, Type};
@@ -14,7 +13,6 @@ use crate::error::Position;
 use crate::lists::{compare, null, with_statements};
 use crate::number::{BitOp, Number};
 use crate::places::{Located, object_operand};
-use crate::statements::{runtime_call, text_arguments};
 use crate::types::{Field, GoType, Signature, Unrepresentable, Value};
 
 /// The most bits of an integer constant without a type, as in Go's own compiler.
@@ -193,6 +191,9 @@ impl Checker<'_> {
         if is_same {
             return Ok(Operand { ty, ..operand });
         }
+        if self.types.methods(ty).is_some() {
+            return self.interface_value(operand, ty, context);
+        }
         convert(self, operand, ty, context)
     }
 
@@ -241,7 +242,10 @@ impl Checker<'_> {
             ast::ExpressionKind::Composite(ty, elements) => self.composite(position, ty, elements),
             ast::ExpressionKind::Type(_) => position.semantic("a type is not an expression"),
             ast::ExpressionKind::Select(base, name) => match self.format_function(source)? {
-                Some(_) => position.unsupported("functions of `fmt` as values"),
+                Some(name) => {
+                    let function = self.package_function(position, &name)?;
+                    Ok(self.function_value(position, function))
+                }
                 None => self.select_expression(position, base, name),
             },
             ast::ExpressionKind::Address(target) => self.address_expression(position, target),
@@ -254,6 +258,15 @@ impl Checker<'_> {
                 Ok(self.with_effects(output, value))
             }
             ast::ExpressionKind::Function(function) => self.literal(function),
+            ast::ExpressionKind::Assert(value, Some(ty)) => {
+                match self.assertion(position, value, ty, false)?.pop() {
+                    Some(value) => Ok(value),
+                    None => position.semantic("invalid type assertion"),
+                }
+            }
+            ast::ExpressionKind::Assert(_, None) => {
+                position.semantic("use of .(type) outside type switch")
+            }
         }
     }
 
@@ -306,7 +319,7 @@ impl Checker<'_> {
                 position.semantic(format!("{name} is not an expression"))
             }
             Some(Entity::Function(index)) => Ok(self.function_value(position, index)),
-            Some(Entity::Format(_)) => {
+            Some(Entity::Package(..)) => {
                 position.semantic(format!("use of package {name} without selector"))
             }
             Some(Entity::Builtin(_)) => {
@@ -385,18 +398,16 @@ impl Checker<'_> {
 
     // Calls
 
-    /// Returns the name of a function of the package `fmt`, if the expression is one.
-    pub(crate) fn format_function<'e>(
-        &mut self,
-        callee: &'e ast::Expression,
-    ) -> Result<Option<&'e str>> {
+    /// Returns the name in the library of a function of an imported package, if the expression
+    /// is one.
+    pub(crate) fn format_function(&mut self, callee: &ast::Expression) -> Result<Option<String>> {
         match &callee.kind {
             ast::ExpressionKind::Group(inner) => self.format_function(inner),
             ast::ExpressionKind::Select(package, name) => match &package.kind {
                 ast::ExpressionKind::Name(text) => match self.lookup(text) {
-                    Some(Entity::Format(index)) => {
+                    Some(Entity::Package(index, package)) => {
                         self.used_imports[index] = true;
-                        Ok(Some(name))
+                        Ok(Some(format!("{package}{name}")))
                     }
                     Some(_) => Ok(None),
                     None => self.unknown(text, package.position),
@@ -407,6 +418,39 @@ impl Checker<'_> {
         }
     }
 
+    /// Returns a function of an imported package, given its name in the library.
+    pub(crate) fn package_function(&mut self, position: Position, name: &str) -> Result<usize> {
+        if self.is_in_library(name) {
+            return self.library_function(name);
+        }
+        let start = if name.starts_with("fmt") {
+            3
+        } else {
+            "errors".len()
+        };
+        let (package, name) = name.split_at(start);
+        position.unsupported(format!("`{package}.{name}`"))
+    }
+
+    /// Checks the values for a number of variables. A type assertion also tells whether it
+    /// succeeded if there are two.
+    pub(crate) fn operands_for(
+        &mut self,
+        count: usize,
+        sources: &[ast::Expression],
+    ) -> Result<Vec<Operand>> {
+        if let ([source], 2) = (sources, count) {
+            let mut value = source;
+            while let ast::ExpressionKind::Group(inner) = &value.kind {
+                value = inner;
+            }
+            if let ast::ExpressionKind::Assert(value, Some(ty)) = &value.kind {
+                return self.assertion(source.position, value, ty, true);
+            }
+        }
+        self.operands(sources)
+    }
+
     /// Checks several values. A call that returns several can stand for all of them.
     pub(crate) fn operands(&mut self, sources: &[ast::Expression]) -> Result<Vec<Operand>> {
         if let [source] = sources {
@@ -414,9 +458,7 @@ impl Checker<'_> {
             while let ast::ExpressionKind::Group(inner) = &call.kind {
                 call = inner;
             }
-            if let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind
-                && self.format_function(callee)?.is_none()
-            {
+            if let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind {
                 let position = source.position;
                 let call = self.nested(position, |checker| {
                     checker.function_call(position, callee, arguments, *is_spread)
@@ -444,11 +486,22 @@ impl Checker<'_> {
         arguments: &[ast::Expression],
         is_spread: bool,
     ) -> Result<Vec<hir::Expression>> {
-        let mut arguments = if arguments.is_empty() {
+        let arguments = if arguments.is_empty() {
             Vec::new()
         } else {
             self.operands(arguments)?
         };
+        self.arguments_of(position, signature, arguments, is_spread)
+    }
+
+    /// The same for arguments that were checked already.
+    pub(crate) fn arguments_of(
+        &mut self,
+        position: Position,
+        signature: &Signature,
+        mut arguments: Vec<Operand>,
+        is_spread: bool,
+    ) -> Result<Vec<hir::Expression>> {
         let mut types = signature.parameters.clone();
         let count = types.len();
         if is_spread && !signature.is_variadic {
@@ -561,9 +614,6 @@ impl Checker<'_> {
         arguments: &[ast::Expression],
         is_spread: bool,
     ) -> Result<Operand> {
-        if self.format_function(callee)?.is_some() {
-            return position.unsupported("using the results of functions of `fmt`");
-        }
         if let Some((types, call)) = self.function_call(position, callee, arguments, is_spread)? {
             let mut results = self.results(position, &types, call);
             return match (results.pop(), results.is_empty()) {
@@ -605,6 +655,9 @@ impl Checker<'_> {
                 kind => kind,
             };
             return Ok(Operand::new(position, ty, kind));
+        }
+        if self.types.methods(ty).is_some() {
+            return self.interface_value(operand, ty, "conversion");
         }
         if self.have_same_values(from, ty) {
             // Only the type changes.
@@ -773,6 +826,21 @@ impl Checker<'_> {
             let value = compare(predicate, array, null);
             return Ok(Operand::value(position, GoType::UntypedBool, value));
         }
+        let have_methods = [lhs.ty, rhs.ty].map(|ty| self.types.methods(ty).is_some());
+        if op.is_comparison() && lhs.ty != rhs.ty && (have_methods[0] || have_methods[1]) {
+            for operand in [&lhs, &rhs] {
+                if !self.types.is_comparable(operand.ty) {
+                    let ty = self.types.name(operand.ty);
+                    let message = format!("operator {symbol} not defined on values of type {ty}");
+                    return position.semantic(message);
+                }
+            }
+            if have_methods[0] && self.missing_method(rhs.ty.default(), lhs.ty).is_none() {
+                rhs = self.interface_value(rhs, lhs.ty, "comparison")?;
+            } else if have_methods[1] && self.missing_method(lhs.ty.default(), rhs.ty).is_none() {
+                lhs = self.interface_value(lhs, rhs.ty, "comparison")?;
+            }
+        }
         // Values can be compared if one could be assigned to the other.
         if op.is_comparison()
             && lhs.ty != rhs.ty
@@ -834,7 +902,7 @@ impl Checker<'_> {
                 is_addressable: false,
             });
         }
-        let value = binary_value(position, op, ty, value_of(lhs), value_of(rhs));
+        let value = binary_value(self, position, op, ty, value_of(lhs), value_of(rhs));
         let ty = if op.is_comparison() {
             GoType::UntypedBool
         } else {
@@ -934,7 +1002,7 @@ impl Checker<'_> {
             Untyped::Binary(position, op, lhs, rhs) => {
                 let lhs = self.typed(*lhs, ty)?;
                 let rhs = self.typed(*rhs, ty)?;
-                Ok(binary_value(position, op, ty, lhs, rhs))
+                Ok(binary_value(self, position, op, ty, lhs, rhs))
             }
         }
     }
@@ -966,7 +1034,7 @@ impl Checker<'_> {
         if !count_type.is_unsigned() {
             statements.push(hir::Statement::If {
                 condition: compare(IntPredicate::Slt, number(count_type, 0)),
-                then_body: panic_with(position, "runtime error: negative shift amount"),
+                then_body: self.panic_with(position, "runtime error: negative shift amount"),
                 else_body: Vec::new(),
             });
         }
@@ -997,23 +1065,6 @@ impl Checker<'_> {
             ExpressionKind::Sequence(statements, Box::new(value)),
         )
     }
-}
-
-/// Ends the program by calling a function of the runtime that does not return.
-pub(crate) fn panic(
-    position: Position,
-    function: &'static RuntimeFunction,
-    arguments: Vec<hir::Expression>,
-) -> Vec<hir::Statement> {
-    vec![
-        runtime_call(position, function, arguments),
-        hir::Statement::Unreachable,
-    ]
-}
-
-pub(crate) fn panic_with(position: Position, message: &str) -> Vec<hir::Statement> {
-    let arguments = text_arguments(message.as_bytes());
-    panic(position, &runtime::GO_PANIC, arguments)
 }
 
 /// Converts between numeric types that are not untyped.
@@ -1058,6 +1109,7 @@ fn unary_value(
 
 /// Creates the code for an operation other than a shift on two values of a type.
 pub(crate) fn binary_value(
+    checker: &Checker<'_>,
     position: Position,
     op: BinaryOp,
     ty: GoType,
@@ -1118,7 +1170,7 @@ pub(crate) fn binary_value(
                 op,
                 lhs,
                 rhs,
-                on_zero: panic_with(position, "runtime error: integer divide by zero"),
+                on_zero: checker.panic_with(position, "runtime error: integer divide by zero"),
             };
             return expression(position, ty.nir(), kind);
         }

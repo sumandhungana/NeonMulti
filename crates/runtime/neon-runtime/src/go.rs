@@ -20,12 +20,141 @@ pub extern "C" fn neon_go_print_f64(value: f64) {
     print(&format_float(value, value));
 }
 
-/// Implements `neon_abi::runtime::GO_PRINT_POINTER`.
+/// Implements `neon_abi::runtime::GO_ADDRESS`.
 #[unsafe(no_mangle)]
-pub extern "C" fn neon_go_print_pointer(object: Reference) {
-    // Objects do not move. Go's addresses look like this as well.
-    let address = object.map_or(0, |object| object.addr().get()) as u64;
-    print(&format!("0xc{:09x}", address & 0xf_ffff_ffff));
+pub extern "C" fn neon_go_address(object: Reference) -> i64 {
+    // Objects do not move. Go's addresses begin with these digits as well.
+    let address = object.map_or(0, |object| object.addr().get() as i64);
+    if address == 0 {
+        0
+    } else {
+        address & 0xf_ffff_ffff | 0xc0_0000_0000
+    }
+}
+
+/// Implements `neon_abi::runtime::GO_FAIL`.
+///
+/// # Safety
+///
+/// `array` must be an array of bytes with these.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_go_fail(array: Reference, start: i64, length: i64) {
+    // SAFETY: guaranteed by the caller.
+    let text = unsafe { part(array, start, length) };
+    print_error(&String::from_utf8_lossy(text));
+    exit(2)
+}
+
+/// Implements `neon_abi::runtime::GO_FORMAT_FLOAT`.
+///
+/// # Safety
+///
+/// `target` must be an array of bytes that is long enough, which nothing else uses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_go_format_float(
+    value: f64,
+    verb: i32,
+    precision: i64,
+    bits: i64,
+    target: Reference,
+) -> i64 {
+    let verb = u32::try_from(verb).ok().and_then(char::from_u32);
+    let text = format_with(value, verb.unwrap_or('g'), precision, bits);
+    // SAFETY: guaranteed by the caller.
+    unsafe { crate::array::write(target, text.as_bytes()) };
+    text.len() as i64
+}
+
+/// Implements `neon_abi::runtime::GO_IS_PRINTABLE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_go_is_printable(character: i32) -> i32 {
+    let character = u32::try_from(character).ok().and_then(char::from_u32);
+    i32::from(character.is_some_and(is_printable))
+}
+
+fn is_printable(character: char) -> bool {
+    match character {
+        ' '..='~' => true,
+        '\u{ad}' => false,
+        // Rust escapes the same characters, except for some that combine with others.
+        _ => character.escape_debug().count() == 1 || !character.is_control() && is_mark(character),
+    }
+}
+
+/// Whether Rust only escapes a character because it combines with the one before it.
+fn is_mark(character: char) -> bool {
+    let after_another = ['a', character];
+    let text: String = after_another.iter().collect();
+    text.escape_debug().count() == 2
+}
+
+/// Formats a number like `strconv.FormatFloat` with the verbs `e`, `E`, `f`, `g` and `G`.
+fn format_with(value: f64, verb: char, precision: i64, bits: i64) -> String {
+    if value.is_nan() || value.is_infinite() {
+        return format_float(value, value);
+    }
+    #[allow(clippy::cast_possible_truncation, reason = "the value is an f32")]
+    let shortest = || {
+        if bits == 32 {
+            shortest(value as f32)
+        } else {
+            shortest(value)
+        }
+    };
+    let precision = usize::try_from(precision).ok();
+    let upper = |text: String, is_upper: bool| {
+        if is_upper { text.to_uppercase() } else { text }
+    };
+    match verb {
+        'e' | 'E' => {
+            let text = precision.map_or_else(shortest, |precision| format!("{value:.precision$e}"));
+            upper(with_exponent(&text), verb == 'E')
+        }
+        'f' => match precision {
+            Some(precision) => format!("{value:.precision$}"),
+            None => {
+                let text = shortest();
+                let (digits, exponent) = split_exponent(&text);
+                plain(digits, exponent)
+            }
+        },
+        _ => {
+            let digits = precision.map(|precision| precision.max(1));
+            let text = digits.map_or_else(shortest, |digits| format!("{value:.*e}", digits - 1));
+            let (digits_text, exponent) = split_exponent(&text);
+            // Zeros at the end do not matter.
+            let digits_text = if digits_text.contains('.') {
+                digits_text.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                digits_text
+            };
+            let count = digits_text.bytes().filter(u8::is_ascii_digit).count();
+            let mut limit = digits.unwrap_or(6);
+            if limit > count && count as i64 > i64::from(exponent) {
+                limit = count;
+            }
+            if digits.is_none() {
+                limit = 6;
+            }
+            if exponent < -4 || i64::from(exponent) >= limit as i64 {
+                let text = format!("{digits_text}e{exponent}");
+                return upper(with_exponent(&text), verb == 'G');
+            }
+            plain(digits_text, exponent)
+        }
+    }
+}
+
+fn split_exponent(text: &str) -> (&str, i32) {
+    let (digits, exponent) = text.split_once('e').unwrap_or((text, "0"));
+    (digits, exponent.parse().unwrap_or(0))
+}
+
+/// Writes the exponent with a sign and at least two digits.
+fn with_exponent(text: &str) -> String {
+    let (digits, exponent) = split_exponent(text);
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{digits}e{sign}{:02}", exponent.unsigned_abs())
 }
 
 /// Implements `neon_abi::runtime::GO_PANIC`.
@@ -194,22 +323,31 @@ where
     if value.is_infinite() {
         return if value > 0.0 { "+Inf" } else { "-Inf" }.to_owned();
     }
-    // Rust also produces the fewest digits, as in `-1.25e-7`. If two numbers with that many
-    // digits are equally close, Go takes the even one, as rounding to a number of digits does.
-    let mut text = format!("{number:e}");
+    let text = shortest(number);
+    let (digits, exponent) = split_exponent(&text);
+    if (-4..6).contains(&exponent) {
+        return plain(digits, exponent);
+    }
+    with_exponent(&text)
+}
+
+/// Returns the fewest digits that identify a number, as in `-1.25e-7`.
+fn shortest<T>(number: T) -> String
+where
+    T: LowerExp + FromStr + PartialEq + Copy,
+    T::Err: PartialEq,
+{
+    // If two numbers with that many digits are equally close, Go takes the even one, as rounding
+    // to a number of digits does.
+    let text = format!("{number:e}");
     let mantissa = text.split('e').next().unwrap_or_default();
     let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
     let rounded = format!("{number:.*e}", digits - 1);
     if rounded.parse() == Ok(number) {
-        text = rounded;
+        rounded
+    } else {
+        text
     }
-    let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    if (-4..6).contains(&exponent) {
-        return plain(digits, exponent);
-    }
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{digits}e{sign}{:02}", exponent.unsigned_abs())
 }
 
 /// Writes a number in scientific notation without its exponent.

@@ -29,6 +29,9 @@ pub(crate) enum Callable {
     Literal(usize),
     /// A method whose receiver is in the object.
     Bound(usize),
+    /// A deferred call whose arguments are in the object, by its position in
+    /// [`Checker::deferred`].
+    Deferred(usize),
 }
 
 /// A variable of the surrounding function that a function literal uses.
@@ -36,6 +39,13 @@ pub(crate) struct Capture {
     outer: LocalId,
     inner: LocalId,
     types: Vec<Type>,
+}
+
+/// A call whose function and arguments are known.
+pub(crate) struct Prepared {
+    pub(crate) function: usize,
+    pub(crate) results: Vec<GoType>,
+    pub(crate) parts: Vec<hir::Expression>,
 }
 
 /// What a call runs.
@@ -174,16 +184,19 @@ impl Checker<'_> {
                 None => return self.unknown(name, position),
                 _ => {}
             },
-            ast::ExpressionKind::Select(base, name)
-                if self.format_function(source)?.is_none() && self.as_type(base)?.is_none() =>
-            {
+            ast::ExpressionKind::Select(base, name) if self.as_type(base)?.is_none() => {
+                if let Some(name) = self.format_function(source)? {
+                    let function = self.package_function(position, &name)?;
+                    let signature = self.functions[function].clone();
+                    return Ok(Some((Callee::Known(function), signature, Vec::new())));
+                }
                 let mut output = Vec::new();
                 let base = self.located(base, &mut output)?;
                 let ty = self.located_type(&base);
                 let selection = self.selection(position, ty, name)?;
-                if let Found::Method(method) = selection.found {
-                    let receiver =
-                        self.receiver(position, base, &selection, method, &mut output)?;
+                if selection.found != Found::Field {
+                    let (method, receiver) =
+                        self.method_call(position, base, &selection, &mut output)?;
                     let receiver = Self::bundle(output, receiver);
                     self.refer_to(position, method);
                     let signature = self.functions[method].clone();
@@ -226,7 +239,7 @@ impl Checker<'_> {
     }
 
     /// Returns the parts of a receiver, given what is in front of the name of the method.
-    fn receiver(
+    pub(crate) fn receiver(
         &mut self,
         position: Position,
         base: Located,
@@ -267,10 +280,7 @@ impl Checker<'_> {
         output: &mut Vec<hir::Statement>,
     ) -> Result<Vec<hir::Expression>> {
         let position = Position::LIBRARY;
-        let Found::Method(method) = selection.found else {
-            return position.semantic("not a method");
-        };
-        let receiver = self.receiver(position, base, selection, method, output)?;
+        let (method, receiver) = self.method_call(position, base, selection, output)?;
         let call = self.invoke(position, method, receiver);
         let mut results = self.results(position, &[GoType::String], call);
         let text = results
@@ -289,6 +299,26 @@ impl Checker<'_> {
         arguments: &[ast::Expression],
         is_spread: bool,
     ) -> Result<Option<(Vec<GoType>, hir::Expression)>> {
+        let prepared = self.prepare_call(position, callee, arguments, is_spread)?;
+        Ok(prepared.map(|prepared| {
+            let result = prepared.results.first();
+            let call = hir::Expression {
+                ty: result.map(|&result| self.types.parts(result)[0]),
+                kind: ExpressionKind::Call(FunctionIndex(prepared.function), prepared.parts),
+                location: Some(location(position)),
+            };
+            (prepared.results, call)
+        }))
+    }
+
+    /// Checks a function and its arguments, like [`function_call`](Self::function_call).
+    pub(crate) fn prepare_call(
+        &mut self,
+        position: Position,
+        callee: &ast::Expression,
+        arguments: &[ast::Expression],
+        is_spread: bool,
+    ) -> Result<Option<Prepared>> {
         let Some((callee, signature, mut parts)) = self.callee(callee)? else {
             return Ok(None);
         };
@@ -297,19 +327,17 @@ impl Checker<'_> {
             Callee::Known(index) => index,
             Callee::Value(ty) => self.helper(Helper::Call(ty)).0,
         };
-        let result = signature.results.first();
-        let call = hir::Expression {
-            ty: result.map(|&result| self.types.parts(result)[0]),
-            kind: ExpressionKind::Call(FunctionIndex(index), parts),
-            location: Some(location(position)),
-        };
-        Ok(Some((signature.results, call)))
+        Ok(Some(Prepared {
+            function: index,
+            results: signature.results,
+            parts,
+        }))
     }
 
     // Functions as values
 
     /// Creates the object for a function with values in it, which must have no effects.
-    fn callable(
+    pub(crate) fn callable(
         &mut self,
         ty: GoType,
         callable: Callable,
@@ -382,18 +410,21 @@ impl Checker<'_> {
         let base = self.located(base, &mut output)?;
         let ty = self.located_type(&base);
         let selection = self.selection(position, ty, name)?;
-        let Found::Method(method) = selection.found else {
+        if selection.found == Found::Field {
             let field = self.follow(position, base, &selection.path, &mut output)?;
             let mut value = self.located_value(field, &mut output);
             value.position = position;
             return Ok(self.with_effects(output, value));
-        };
+        }
         // The receiver is evaluated now, not when the function is called.
-        let receiver = self.receiver(position, base, &selection, method, &mut output)?;
-        let receiver = receiver
+        let (method, receiver) = self.method_call(position, base, &selection, &mut output)?;
+        let receiver: Vec<_> = receiver
             .into_iter()
             .map(|part| self.keep(part, &mut output))
             .collect();
+        if let (Found::Dynamic(_), Some(value)) = (selection.found, receiver.first()) {
+            self.check_pointer(position, value, &mut output);
+        }
         self.refer_to(position, method);
         let ty = self.types.function(self.functions[method].clone());
         let value = self.callable(ty, Callable::Bound(method), receiver, &mut output);
@@ -404,8 +435,12 @@ impl Checker<'_> {
     fn method_of_type(&mut self, position: Position, ty: GoType, name: &str) -> Result<Operand> {
         let selection = self.selection(position, ty, name)?;
         let shown = self.types.name(ty);
-        let Found::Method(method) = selection.found else {
-            return position.semantic(format!("{shown}.{name} undefined (it is not a method)"));
+        let method = match selection.found {
+            Found::Method(method) => method,
+            Found::Dynamic(_) => return position.unsupported("methods of interfaces as functions"),
+            Found::Field => {
+                return position.semantic(format!("{shown}.{name} undefined (it is not a method)"));
+            }
         };
         let is_pointer = self.types.target(ty).is_some();
         if selection.path.is_empty() && self.needs_pointer(method) == is_pointer {
@@ -441,6 +476,7 @@ impl Checker<'_> {
         let object_type = Type::Ref(object);
         let frame = Frame {
             is_literal: true,
+            function: index,
             is_library: self.frame.is_library,
             ..Frame::default()
         };
@@ -518,7 +554,7 @@ impl Checker<'_> {
             .first()
             .map(|&result| self.types.parts(result)[0]);
         let mut output = Vec::new();
-        Self::check_pointer(Position::LIBRARY, &function, &mut output);
+        self.check_pointer(Position::LIBRARY, &function, &mut output);
         let callables = match ty {
             GoType::Function(index) => self.callables.get(&index).cloned().unwrap_or_default(),
             _ => std::collections::BTreeMap::new(),
@@ -535,7 +571,21 @@ impl Checker<'_> {
                 ExpressionKind::Cast(Box::new(function.clone())),
             );
             let known = self.keep(known, &mut body);
+            let mut result = result;
+            let mut arguments = &arguments[..];
             let (index, mut parts) = match callable {
+                Callable::Deferred(position) => {
+                    let (index, own_result) = self.deferred[position];
+                    result = own_result;
+                    arguments = &[];
+                    let fields = 0..self.types.field_count(object);
+                    let fields = fields.map(|field| {
+                        let ty = self.types.field_type(object, field);
+                        let object = Box::new(known.clone());
+                        make(ty, ExpressionKind::GetField(object, field_index(field)))
+                    });
+                    (index, fields.collect())
+                }
                 Callable::Known(index) => (index, Vec::new()),
                 Callable::Literal(index) => (index, vec![known]),
                 Callable::Bound(index) => {
@@ -554,7 +604,10 @@ impl Checker<'_> {
                 kind: ExpressionKind::Call(FunctionIndex(index), parts),
                 location: None,
             };
-            if result.is_some() {
+            if !self.recovering.contains(&index) {
+                body.extend(self.hide_panic());
+            }
+            if result.is_some() && !matches!(callable, Callable::Deferred(_)) {
                 body.push(hir::Statement::Return(Some(call)));
             } else {
                 body.push(hir::Statement::Expression(call));

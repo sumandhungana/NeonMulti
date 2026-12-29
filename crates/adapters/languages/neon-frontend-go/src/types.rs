@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use neon_nir::{Constant, ConvertOp, FieldIndex, HeapType, HeapTypeId, Type};
+use neon_nir::{Constant, ConvertOp, FieldIndex, HeapType, HeapTypeId, HeapTypeKind, Type};
 
 use crate::number::Number;
 
@@ -24,6 +24,8 @@ pub(crate) enum GoType {
     Structure(usize),
     /// A function, by its position in [`Types`].
     Function(usize),
+    /// An interface, by its position in [`Types`].
+    Interface(usize),
     /// A type that a program defines, by its position in [`Types`].
     Named(usize),
     /// The same for a type whose values are numbers, strings or `bool`, with their type.
@@ -132,6 +134,7 @@ impl GoType {
                 | Self::Pointer(_)
                 | Self::Structure(_)
                 | Self::Function(_)
+                | Self::Interface(_)
         )
     }
 
@@ -165,6 +168,7 @@ impl GoType {
                 | Self::Pointer(_)
                 | Self::Structure(_)
                 | Self::Function(_)
+                | Self::Interface(_)
                 | Self::Named(_)
         )
     }
@@ -320,6 +324,7 @@ impl fmt::Display for GoType {
             Self::Pointer(_) => "pointer",
             Self::Structure(_) => "struct",
             Self::Function(_) => "func",
+            Self::Interface(_) => "interface",
             Self::Named(_) => "type",
             Self::Basic(_, basic) => return basic.fmt(f),
             Self::Int => "int",
@@ -370,10 +375,19 @@ pub(crate) struct Signature {
     pub(crate) results: Vec<GoType>,
 }
 
+/// A method of an interface.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Method {
+    pub(crate) name: String,
+    pub(crate) signature: Signature,
+}
+
 /// A type that a program defines.
 #[derive(Debug)]
 struct Definition {
     name: String,
+    /// Whether it belongs to the library. Its name then begins with that of its package.
+    is_library: bool,
     /// What it is defined as, which can be another defined type, once that is known.
     ty: Option<GoType>,
 }
@@ -433,6 +447,7 @@ pub(crate) const BOX_FIELDS: [&str; 4] = ["array", "start", "length", "capacity"
 ///   belongs there. All arrays and structures in it exist from the start.
 /// - Pointers to structures and arrays are references to those objects. Others are objects that
 ///   know where the value is; see [`Target`]. Null is `nil`.
+/// - Interfaces are objects with the parts of a value, whose type says which type the value has.
 /// - Functions are objects with what they need from the functions around them, or null for `nil`.
 #[derive(Debug, Default)]
 pub(crate) struct Types {
@@ -441,6 +456,14 @@ pub(crate) struct Types {
     pointers: Vec<GoType>,
     structures: Vec<Vec<Field>>,
     signatures: Vec<Signature>,
+    /// The methods of each interface, sorted by their names.
+    interfaces: Vec<Vec<Method>>,
+    /// The supertype of the objects for values in interfaces.
+    any: Option<HeapTypeId>,
+    /// These objects by the type of the value.
+    dynamic: Vec<(GoType, HeapTypeId)>,
+    /// The type `error`.
+    error: Option<GoType>,
     definitions: Vec<Definition>,
     /// Types that were found to be usable.
     usable: HashSet<GoType>,
@@ -454,6 +477,8 @@ pub(crate) struct Types {
     /// The supertypes of all functions with the same signature.
     functions: HashMap<usize, HeapTypeId>,
     pub(crate) heap_types: Vec<HeapType>,
+    /// The supertype of everything that has an address in Go.
+    root: Option<HeapTypeId>,
     /// The supertype of all arrays, for functions of the runtime that take any of them.
     any_array: Option<HeapTypeId>,
     /// The arrays of NIR by the type of their elements.
@@ -497,9 +522,88 @@ impl Types {
         GoType::Function(position_of(&mut self.signatures, signature))
     }
 
+    /// Returns an interface, or `None` if it has different methods of the same name.
+    pub(crate) fn interface(&mut self, mut methods: Vec<Method>) -> Option<GoType> {
+        methods.sort_by(|a, b| a.name.cmp(&b.name));
+        methods.dedup();
+        if methods.windows(2).any(|pair| pair[0].name == pair[1].name) {
+            return None;
+        }
+        Some(GoType::Interface(position_of(
+            &mut self.interfaces,
+            methods,
+        )))
+    }
+
+    /// The type `any`.
+    pub(crate) fn any(&mut self) -> GoType {
+        GoType::Interface(position_of(&mut self.interfaces, Vec::new()))
+    }
+
+    /// The type `error`.
+    pub(crate) fn error(&mut self) -> GoType {
+        if let Some(known) = self.error {
+            return known;
+        }
+        let signature = Signature {
+            results: vec![GoType::String],
+            ..Signature::default()
+        };
+        let name = "Error".to_owned();
+        let interface = position_of(&mut self.interfaces, vec![Method { name, signature }]);
+        let index = self.define("error", true);
+        self.complete(index, GoType::Interface(interface));
+        *self.error.insert(GoType::Named(index))
+    }
+
+    pub(crate) fn methods(&self, ty: GoType) -> Option<&[Method]> {
+        match self.underlying(ty) {
+            GoType::Interface(index) => Some(&self.interfaces[index]),
+            _ => None,
+        }
+    }
+
+    /// The supertype of all objects for values in interfaces.
+    pub(crate) fn any_object(&mut self) -> HeapTypeId {
+        if let Some(known) = self.any {
+            return known;
+        }
+        let any = self.opaque("interface".to_owned());
+        *self.any.insert(any)
+    }
+
+    /// The object for a value of a type in an interface.
+    pub(crate) fn dynamic_object(&mut self, ty: GoType) -> HeapTypeId {
+        if let Some((_, known)) = self.dynamic.iter().find(|(known, _)| *known == ty) {
+            return *known;
+        }
+        let any = self.any_object();
+        let name = format!("value {}", self.dynamic.len());
+        let object = self.heap_type(HeapType::opaque(&name));
+        self.dynamic.push((ty, object));
+        let types = self.parts(ty);
+        self.set_fields(object, &name, &types, Some(any));
+        object
+    }
+
+    /// All types whose values are in interfaces somewhere, with their objects.
+    pub(crate) fn dynamic_types(&self) -> Vec<(GoType, HeapTypeId)> {
+        self.dynamic.clone()
+    }
+
+    /// Changes whenever the program uses another kind of pointer or type in interfaces.
+    pub(crate) fn variety(&self) -> usize {
+        let pointers = self.pointer_objects.values();
+        self.dynamic.len()
+            + pointers
+                .map(|pointers| pointers.targets.len())
+                .sum::<usize>()
+    }
+
     /// Adds a type that the program defines, whose meaning is not known yet.
-    pub(crate) fn define(&mut self, name: &str) -> usize {
+    pub(crate) fn define(&mut self, name: &str, is_library: bool) -> usize {
         self.definitions.push(Definition {
+            is_library,
             name: name.to_owned(),
             ty: None,
         });
@@ -558,7 +662,7 @@ impl Types {
     pub(crate) fn has_nil(&self, ty: GoType) -> bool {
         matches!(
             self.underlying(ty),
-            GoType::Slice(_) | GoType::Pointer(_) | GoType::Function(_)
+            GoType::Slice(_) | GoType::Pointer(_) | GoType::Function(_) | GoType::Interface(_)
         )
     }
 
@@ -681,6 +785,18 @@ impl Types {
                 return format!("struct{{{}}}", fields.collect::<Vec<_>>().join("; "));
             }
             GoType::Function(index) => return self.signature_name(&self.signatures[index]),
+            GoType::Interface(index) => {
+                let methods = self.interfaces[index].iter().map(|method| {
+                    let signature = self.signature_name(&method.signature);
+                    format!("{}{}", method.name, &signature["func".len()..])
+                });
+                let methods: Vec<_> = methods.collect();
+                return if methods.is_empty() {
+                    "any".to_owned()
+                } else {
+                    format!("interface{{{}}}", methods.join("; "))
+                };
+            }
             _ => return ty.to_string(),
         };
         let list = self.lists[index];
@@ -692,9 +808,72 @@ impl Types {
         )
     }
 
+    /// The name of a type when the program runs, as `%T` shows it.
+    pub(crate) fn full_name(&self, ty: GoType) -> String {
+        match ty {
+            GoType::Slice(index) | GoType::Array(index) => {
+                let list = self.lists[index];
+                let length = list.length.map(|length| length.to_string());
+                let element = self.full_name(list.element);
+                format!("[{}]{element}", length.unwrap_or_default())
+            }
+            GoType::Pointer(index) => format!("*{}", self.full_name(self.pointers[index])),
+            GoType::Named(index) | GoType::Basic(index, _) => {
+                let definition = &self.definitions[index];
+                if definition.is_library {
+                    definition.name.replacen('_', ".", 1)
+                } else {
+                    format!("main.{}", definition.name)
+                }
+            }
+            GoType::Structure(index) => {
+                let fields = self.structures[index].iter().map(|field| {
+                    let ty = self.full_name(field.ty);
+                    let tag = if field.tag.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {:?}", String::from_utf8_lossy(&field.tag))
+                    };
+                    if field.is_embedded {
+                        format!("{ty}{tag}")
+                    } else {
+                        format!("{} {ty}{tag}", field.name)
+                    }
+                });
+                let fields: Vec<_> = fields.collect();
+                if fields.is_empty() {
+                    "struct {}".to_owned()
+                } else {
+                    format!("struct {{ {} }}", fields.join("; "))
+                }
+            }
+            GoType::Function(index) => {
+                self.signature_with(&self.signatures[index], &|ty| self.full_name(ty))
+            }
+            GoType::Interface(index) => {
+                let methods = self.interfaces[index].iter().map(|method| {
+                    let signature =
+                        self.signature_with(&method.signature, &|ty| self.full_name(ty));
+                    format!("{}{}", method.name, &signature["func".len()..])
+                });
+                let methods: Vec<_> = methods.collect();
+                if methods.is_empty() {
+                    "interface {}".to_owned()
+                } else {
+                    format!("interface {{ {} }}", methods.join("; "))
+                }
+            }
+            _ => ty.to_string(),
+        }
+    }
+
     fn signature_name(&self, signature: &Signature) -> String {
+        self.signature_with(signature, &|ty| self.name(ty))
+    }
+
+    fn signature_with(&self, signature: &Signature, name: &dyn Fn(GoType) -> String) -> String {
         let names =
-            |types: &[GoType]| -> Vec<String> { types.iter().map(|&ty| self.name(ty)).collect() };
+            |types: &[GoType]| -> Vec<String> { types.iter().map(|&ty| name(ty)).collect() };
         let mut parameters = names(&signature.parameters);
         if let (true, Some(last)) = (signature.is_variadic, parameters.last_mut()) {
             *last = format!("...{}", &last[2..]);
@@ -743,7 +922,8 @@ impl Types {
             .map(|field| field.ty)
             .collect();
         let types: Vec<Type> = types.into_iter().flat_map(|ty| self.held(ty)).collect();
-        self.set_fields(object, &name, &types, None);
+        let root = self.root();
+        self.set_fields(object, &name, &types, Some(root));
         object
     }
 
@@ -789,7 +969,7 @@ impl Types {
             Some(known) => known.any,
             None => {
                 let name = format!("pointer {}", self.pointer_objects.len());
-                self.heap_type(HeapType::opaque(name))
+                self.opaque(name)
             }
         };
         let targets = BTreeMap::new();
@@ -832,6 +1012,13 @@ impl Types {
         object
     }
 
+    pub(crate) fn field_count(&self, object: HeapTypeId) -> usize {
+        match &self.heap_types[object.as_u32() as usize].kind {
+            HeapTypeKind::Object(fields) => fields.len(),
+            _ => 0,
+        }
+    }
+
     /// The type of a field of an object.
     pub(crate) fn field_type(&self, object: HeapTypeId, field: usize) -> Type {
         let object = &self.heap_types[object.as_u32() as usize];
@@ -853,7 +1040,7 @@ impl Types {
         if let Some(&known) = self.functions.get(&index) {
             return known;
         }
-        let object = self.heap_type(HeapType::opaque(format!("func {index}")));
+        let object = self.opaque(format!("func {index}"));
         self.functions.insert(index, object);
         object
     }
@@ -863,11 +1050,26 @@ impl Types {
         HeapTypeId::from_raw(u32::try_from(self.heap_types.len() - 1).unwrap_or(u32::MAX))
     }
 
+    /// The supertype of all pointers, functions, arrays and interfaces.
+    pub(crate) fn root(&mut self) -> HeapTypeId {
+        if let Some(known) = self.root {
+            return known;
+        }
+        let root = self.heap_type(HeapType::opaque("object"));
+        *self.root.insert(root)
+    }
+
+    /// Creates a type directly below the root.
+    fn opaque(&mut self, name: String) -> HeapTypeId {
+        let root = self.root();
+        self.heap_type(HeapType::opaque(name).extends([root]))
+    }
+
     pub(crate) fn any_array(&mut self) -> HeapTypeId {
         if let Some(known) = self.any_array {
             return known;
         }
-        let any = self.heap_type(HeapType::opaque("array"));
+        let any = self.opaque("array".to_owned());
         *self.any_array.insert(any)
     }
 
@@ -925,6 +1127,7 @@ impl Types {
                 GoType::Nil => Vec::new(),
                 GoType::Pointer(index) => vec![self.pointer_type(self.pointers[index])],
                 GoType::Function(index) => vec![Type::Ref(self.function_object(index))],
+                GoType::Interface(_) => vec![Type::Ref(self.any_object())],
                 GoType::Structure(_) => {
                     let leaves = self.leaves(ty).into_iter();
                     leaves.flat_map(|leaf| self.parts(leaf)).collect()
@@ -953,7 +1156,7 @@ impl Types {
         match self.underlying(ty) {
             GoType::Pointer(_) | GoType::Function(_) | GoType::Named(_) => 8,
             GoType::Structure(index) => self.layout(index).0,
-            GoType::String => 16,
+            GoType::String | GoType::Interface(_) => 16,
             GoType::Slice(_) => 24,
             GoType::Array(index) => {
                 let list = self.lists[index];
@@ -1006,9 +1209,11 @@ impl Types {
         self.leaves(ty)
             .into_iter()
             .any(|leaf| match self.underlying(leaf) {
-                GoType::String | GoType::Slice(_) | GoType::Pointer(_) | GoType::Function(_) => {
-                    true
-                }
+                GoType::String
+                | GoType::Interface(_)
+                | GoType::Slice(_)
+                | GoType::Pointer(_)
+                | GoType::Function(_) => true,
                 GoType::Array(index) => {
                     let list = self.lists[index];
                     list.length != Some(0) && self.has_pointers(list.element)

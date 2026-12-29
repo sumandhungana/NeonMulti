@@ -45,7 +45,7 @@ impl Checker<'_> {
     }
 
     /// Checks statements that have a scope of their own.
-    fn block(&mut self, statements: &[ast::Statement]) -> Result<Vec<hir::Statement>> {
+    pub(crate) fn block(&mut self, statements: &[ast::Statement]) -> Result<Vec<hir::Statement>> {
         self.frame.scopes.push(HashMap::new());
         let mut output = Vec::new();
         self.statements(statements, &mut output)?;
@@ -53,7 +53,7 @@ impl Checker<'_> {
         Ok(output)
     }
 
-    fn statement(
+    pub(crate) fn statement(
         &mut self,
         statement: &ast::Statement,
         label: Option<&str>,
@@ -92,7 +92,7 @@ impl Checker<'_> {
                     .iter()
                     .map(|target| self.place(target, false, output));
                 let places = places.collect::<Result<Vec<_>>>()?;
-                let values = self.operands(values)?;
+                let values = self.operands_for(places.len(), values)?;
                 check_values(position, places.len(), values.len())?;
                 let mut converted = Vec::new();
                 for (value, place) in values.into_iter().zip(&places) {
@@ -163,6 +163,8 @@ impl Checker<'_> {
                 return position.semantic("fallthrough statement out of place");
             }
             StatementKind::Return(values) => self.return_statement(position, values, output)?,
+            StatementKind::Defer(call) => self.defer_statement(call, output)?,
+            StatementKind::TypeSwitch(statement) => self.type_switch(statement, label, output)?,
         }
         Ok(())
     }
@@ -203,7 +205,7 @@ impl Checker<'_> {
         ty: Option<GoType>,
         values: &[ast::Expression],
     ) -> Result<Vec<Operand>> {
-        let values = self.operands(values)?;
+        let values = self.operands_for(count, values)?;
         check_values(position, count, values.len())?;
         let values = values.into_iter().map(|value| match ty {
             Some(ty) => self.assignable(value, ty, "variable declaration"),
@@ -229,7 +231,7 @@ impl Checker<'_> {
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
         let names = self.new_names(position, targets, output)?;
-        let values = self.operands(values)?;
+        let values = self.operands_for(targets.len(), values)?;
         check_values(position, targets.len(), values.len())?;
         let mut converted = Vec::new();
         for (value, target) in values.into_iter().zip(&names) {
@@ -302,15 +304,44 @@ impl Checker<'_> {
             call = inner;
         }
         if let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind {
-            if let Some(name) = self.format_function(callee)? {
-                if name != "Println" {
-                    let feature = format!("`fmt.{name}`");
-                    return callee.position.unsupported(feature);
+            if self.format_function(callee)?.as_deref() == Some("fmtPrintln") && !is_spread {
+                let position = call.position;
+                let arguments = if arguments.is_empty() {
+                    Vec::new()
+                } else {
+                    self.operands(arguments)?
+                };
+                if arguments
+                    .iter()
+                    .all(|value| value.ty == GoType::Nil || self.is_plain(value.ty))
+                {
+                    return self.print_line(position, arguments, output);
                 }
-                if *is_spread {
-                    return call.position.unsupported("`...` with `fmt.Println`");
+                let function = self.package_function(position, "fmtPrintln")?;
+                let signature = self.functions[function].clone();
+                let parts = self.arguments_of(position, &signature, arguments, false)?;
+                let mut call = self.invoke(position, function, parts);
+                call.location = Some(location(position));
+                output.push(hir::Statement::Expression(call));
+                return Ok(());
+            }
+            let mut name = &**callee;
+            while let ast::ExpressionKind::Group(inner) = &name.kind {
+                name = inner;
+            }
+            if let ast::ExpressionKind::Name(name) = &name.kind {
+                match self.lookup(name) {
+                    Some(Entity::Builtin(Builtin::Panic)) => {
+                        return self.panic_statement(call.position, arguments, output);
+                    }
+                    Some(Entity::Builtin(Builtin::Recover)) if arguments.is_empty() => {
+                        let value = self.recover(call.position)?;
+                        let parts = self.parts_of(value).into_iter();
+                        output.extend(parts.map(hir::Statement::Expression));
+                        return Ok(());
+                    }
+                    _ => {}
                 }
-                return self.print_line(call.position, arguments, output);
             }
             if let Some((_, call)) =
                 self.function_call(call.position, callee, arguments, *is_spread)?
@@ -334,31 +365,25 @@ impl Checker<'_> {
         value.position.semantic(message)
     }
 
+    /// Prints values that need no functions of the library.
     fn print_line(
         &mut self,
         position: Position,
-        arguments: &[ast::Expression],
+        arguments: Vec<Operand>,
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
         // All arguments are evaluated before anything is printed.
         let mut values = Vec::new();
-        for value in self.operands(arguments)? {
+        for value in arguments {
             let ty = value.ty.default();
             let mut value = self.assignable(value, ty, "argument to fmt.Println")?;
             if ty == GoType::Nil {
                 value.kind = OperandKind::Constant(Value::Text(b"<nil>".to_vec()));
-            } else if !value.is_constant() || self.calls_methods(ty, true) {
+            } else if !value.is_constant() {
                 let parts = self.detach(value, output);
                 value = self.operand(ty, parts);
             }
             values.push(value);
-        }
-        // Methods can print something themselves, which comes before this line.
-        let is_collected = values
-            .iter()
-            .any(|value| self.calls_methods(value.ty, true));
-        if is_collected {
-            output.push(runtime_call(position, &runtime::PRINT_COLLECT, Vec::new()));
         }
         // Text that is known now is printed together.
         let mut text = Vec::new();
@@ -373,21 +398,20 @@ impl Checker<'_> {
                 }
                 _ => {
                     print_text(position, &mut text, output);
-                    let ty = value.ty;
-                    let parts = self.parts_of(value);
-                    self.print_value(ty, parts, true, true, output);
+                    let ty = value.ty.basic();
+                    let mut parts = self.parts_of(value);
+                    output.push(match (ty, parts.pop()) {
+                        (ty, Some(part)) if ty.is_scalar() => print_scalar(ty, part),
+                        (_, last) => {
+                            parts.extend(last);
+                            runtime_call(position, &runtime::PRINT_BYTES, parts)
+                        }
+                    });
                 }
             }
         }
         text.push(b'\n');
         print_text(position, &mut text, output);
-        if is_collected {
-            output.push(runtime_call(
-                position,
-                &runtime::PRINT_COLLECTED,
-                Vec::new(),
-            ));
-        }
         Ok(())
     }
 
@@ -413,6 +437,9 @@ impl Checker<'_> {
                     let message = format!("result parameter {name} not in scope at return");
                     return position.semantic(message);
                 }
+                if self.frame.deferring.is_some() {
+                    continue;
+                }
                 let place = match entity {
                     Entity::Boxed(id, ty) => self.boxed_place(id, ty),
                     Entity::Variable(id, ty) => Place::Variable(id, ty),
@@ -435,9 +462,16 @@ impl Checker<'_> {
             for (value, ty) in values.into_iter().zip(types) {
                 converted.push(self.assignable(value, ty, "return statement")?);
             }
-            for value in self.all_parts(converted, output) {
-                parts.extend(value);
+            let values = self.all_parts(converted, output);
+            if let Some(deferring) = self.frame.deferring {
+                self.leave_deferring(deferring, Some(values), output);
+                return Ok(());
             }
+            parts.extend(values.into_iter().flatten());
+        }
+        if let Some(deferring) = self.frame.deferring {
+            self.leave_deferring(deferring, None, output);
+            return Ok(());
         }
         if parts.len() > 1 {
             // Nothing may happen between assigning the global variables and returning.
@@ -747,6 +781,14 @@ impl Checker<'_> {
         Ok(())
     }
 
+    pub(crate) fn push_target(&mut self, id: LoopId, label: Option<&str>) {
+        self.frame.targets.push(Target {
+            id,
+            label: label.map(str::to_owned),
+            is_loop: false,
+        });
+    }
+
     /// Finds the loop or switch that a `break` or `continue` refers to.
     fn target(
         &mut self,
@@ -999,7 +1041,7 @@ fn print_text(position: Position, text: &mut Vec<u8>, output: &mut Vec<hir::Stat
     }
 }
 
-pub(crate) fn print_scalar(ty: GoType, mut value: hir::Expression) -> hir::Statement {
+fn print_scalar(ty: GoType, mut value: hir::Expression) -> hir::Statement {
     let (function, op, target) = match ty {
         GoType::Bool => (
             &runtime::PRINT_BOOL,
@@ -1039,6 +1081,22 @@ pub(crate) fn list_terminates(statements: &[ast::Statement]) -> bool {
 fn terminates(statement: &ast::Statement, label: Option<&str>) -> bool {
     match &statement.kind {
         StatementKind::Return(_) => true,
+        // No program that gives this name another meaning is accepted.
+        StatementKind::Expression(value) => {
+            let mut value = value;
+            while let ast::ExpressionKind::Group(inner) = &value.kind {
+                value = inner;
+            }
+            matches!(&value.kind, ast::ExpressionKind::Call(callee, ..)
+                if matches!(&callee.kind, ast::ExpressionKind::Name(name) if name == "panic"))
+        }
+        StatementKind::TypeSwitch(statement) => {
+            let mut clauses = statement.clauses.iter();
+            clauses.clone().any(|clause| clause.values.is_empty())
+                && clauses.all(|clause| {
+                    list_terminates(&clause.body) && !has_break(&clause.body, label, true)
+                })
+        }
         StatementKind::Block(statements) => list_terminates(statements),
         StatementKind::If(statement) => {
             let otherwise = statement.otherwise.as_ref();
@@ -1089,6 +1147,10 @@ fn breaks(statement: &ast::Statement, label: Option<&str>, is_direct: bool) -> b
         }
         StatementKind::For(statement) => has_break(&statement.body, label, false),
         StatementKind::Switch(statement) => {
+            let mut clauses = statement.clauses.iter();
+            clauses.any(|clause| has_break(&clause.body, label, false))
+        }
+        StatementKind::TypeSwitch(statement) => {
             let mut clauses = statement.clauses.iter();
             clauses.any(|clause| has_break(&clause.body, label, false))
         }

@@ -14,7 +14,7 @@ use crate::lists::{
 };
 use crate::selection::{Found, Step};
 use crate::types::{GoType, Target};
-use crate::values::{Operand, OperandKind, panic_with};
+use crate::values::{Operand, OperandKind};
 
 /// Somewhere to store a value.
 #[derive(Clone)]
@@ -359,6 +359,7 @@ impl Checker<'_> {
     /// Compares the index of a place with the length, and returns the element.
     fn checked(&mut self, place: &ElementPlace, output: &mut Vec<hir::Statement>) -> Start {
         check_bound(
+            self,
             place.position,
             runtime::GO_INDEX,
             (&place.index, place.is_unsigned),
@@ -372,6 +373,7 @@ impl Checker<'_> {
 
     /// Ends the program if a reference without effects is null.
     pub(crate) fn check_pointer(
+        &self,
         position: Position,
         pointer: &hir::Expression,
         output: &mut Vec<hir::Statement>,
@@ -379,7 +381,7 @@ impl Checker<'_> {
         let nil = null(pointer.ty.unwrap_or(Type::Ptr));
         output.push(hir::Statement::If {
             condition: compare(IntPredicate::Eq, pointer.clone(), nil),
-            then_body: panic_with(
+            then_body: self.panic_with(
                 position,
                 "runtime error: invalid memory address or nil pointer dereference",
             ),
@@ -392,7 +394,7 @@ impl Checker<'_> {
         let mut object = match &place.base {
             Base::Known(object) => object.clone(),
             Base::Pointer(pointer) => {
-                Self::check_pointer(place.position, pointer, output);
+                self.check_pointer(place.position, pointer, output);
                 pointer.clone()
             }
             Base::Element(element) => {
@@ -434,7 +436,7 @@ impl Checker<'_> {
                 Inner::Field(object, _, _, start) => self.read_fields(&object, start, ty, output),
             },
             Place::Pointee(position, pointer, _) => {
-                Self::check_pointer(*position, pointer, output);
+                self.check_pointer(*position, pointer, output);
                 if self.types.is_compound(ty) {
                     vec![pointer.clone()]
                 } else {
@@ -530,7 +532,7 @@ impl Checker<'_> {
             }
             Place::Pointee(position, pointer, _) => {
                 let parts = self.settle(parts, output);
-                Self::check_pointer(position, &pointer, output);
+                self.check_pointer(position, &pointer, output);
                 if self.types.is_compound(ty) {
                     self.overwrite(ty, vec![pointer], parts, output);
                     return;
@@ -792,7 +794,7 @@ impl Checker<'_> {
                 }
             },
             Place::Pointee(position, pointer, _) => {
-                Self::check_pointer(*position, pointer, output);
+                self.check_pointer(*position, pointer, output);
                 return pointer.clone();
             }
             Place::Boxed(object, _) => object.clone(),

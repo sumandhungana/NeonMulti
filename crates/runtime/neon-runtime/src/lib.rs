@@ -17,8 +17,7 @@ pub mod java;
 pub mod math;
 pub mod thread;
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use array::Reference;
 use neon_gc::HeapType;
@@ -28,40 +27,6 @@ use neon_platform::{LINE_SEPARATOR, exit, flush_stdout, write_stderr, write_stdo
 /// can come in a later call.
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
-/// What is collected instead of printed, innermost last. `None` where it is printed after all.
-static COLLECTED: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(Vec::new());
-
-/// Whether [`COLLECTED`] has anything to add to, so that others need no lock.
-static IS_COLLECTING: AtomicBool = AtomicBool::new(false);
-
-fn lock_collected() -> MutexGuard<'static, Vec<Option<Vec<u8>>>> {
-    COLLECTED.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Implements `neon_abi::runtime::PRINT_COLLECT`.
-#[unsafe(no_mangle)]
-pub extern "C" fn neon_print_collect() {
-    lock_collected().push(Some(Vec::new()));
-    IS_COLLECTING.store(true, Ordering::Relaxed);
-}
-
-/// Implements `neon_abi::runtime::PRINT_DIRECT`.
-#[unsafe(no_mangle)]
-pub extern "C" fn neon_print_direct() {
-    lock_collected().push(None);
-}
-
-/// Implements `neon_abi::runtime::PRINT_COLLECTED`.
-#[unsafe(no_mangle)]
-pub extern "C" fn neon_print_collected() {
-    let mut collected = lock_collected();
-    if let Some(Some(bytes)) = collected.pop() {
-        // This is not a part of what is collected around it.
-        let _ = write_stdout(&bytes);
-    }
-    IS_COLLECTING.store(!collected.is_empty(), Ordering::Relaxed);
-}
-
 /// Prints text to standard output.
 pub(crate) fn print(text: &str) {
     print_bytes(text.as_bytes());
@@ -69,12 +34,6 @@ pub(crate) fn print(text: &str) {
 
 /// Writes bytes to standard output as they are.
 fn print_bytes(bytes: &[u8]) {
-    if IS_COLLECTING.load(Ordering::Relaxed)
-        && let Some(Some(last)) = lock_collected().last_mut()
-    {
-        last.extend_from_slice(bytes);
-        return;
-    }
     finish_character();
     let _ = write_stdout(bytes);
 }
@@ -284,8 +243,11 @@ mod tests {
         let _: unsafe extern "C" fn(*const u8, i64) = go::neon_go_panic;
         let _: extern "C" fn(i32, i64, i64, i32) = go::neon_go_bounds;
         let _: extern "C" fn(i64, i64, i64, i32) -> i64 = go::neon_go_grow;
-        let _: [extern "C" fn(); 3] = [neon_print_collect, neon_print_direct, neon_print_collected];
-        let _: extern "C" fn(Reference) = go::neon_go_print_pointer;
+        let _: extern "C" fn(Reference) -> i64 = go::neon_go_address;
+        let _: unsafe extern "C" fn(Reference, i64, i64) = go::neon_go_fail;
+        let _: unsafe extern "C" fn(f64, i32, i64, i64, Reference) -> i64 =
+            go::neon_go_format_float;
+        let _: extern "C" fn(i32) -> i32 = go::neon_go_is_printable;
         let _: extern "C" fn(i64, i64, i64) = go::neon_go_check_make;
         let _: unsafe extern "C" fn(Reference, i64, i64) -> i64 = go::neon_go_decode;
         let _: unsafe extern "C" fn(Reference, i64, i64) = neon_print_bytes;
@@ -401,10 +363,14 @@ mod tests {
                 ("neon_go_print_f32", &[F32], None),
                 ("neon_go_print_f64", &[F64], None),
                 ("neon_go_panic", &[Ptr, I64], None),
-                ("neon_go_print_pointer", &[Ref], None),
-                ("neon_print_collect", &[], None),
-                ("neon_print_direct", &[], None),
-                ("neon_print_collected", &[], None),
+                ("neon_go_address", &[Ref], Some(I64)),
+                ("neon_go_fail", &[Ref, I64, I64], None),
+                (
+                    "neon_go_format_float",
+                    &[F64, I32, I64, I64, Ref],
+                    Some(I64),
+                ),
+                ("neon_go_is_printable", &[I32], Some(I32)),
                 ("neon_go_bounds", &[I32, I64, I64, I32], None),
                 ("neon_go_grow", &[I64, I64, I64, I32], Some(I64)),
                 ("neon_go_check_make", &[I64, I64, I64], None),

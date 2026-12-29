@@ -19,6 +19,8 @@ pub(crate) enum Found {
     Field,
     /// A method of what the path ends with, by its position in [`Checker::functions`].
     Method(usize),
+    /// A method of the interface that the path ends with, by its position there.
+    Dynamic(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -26,11 +28,11 @@ pub(crate) struct Selection {
     pub(crate) path: Vec<Step>,
     pub(crate) found: Found,
     /// Whether the path leads through a pointer, including where it begins.
-    has_pointer: bool,
+    pub(crate) has_pointer: bool,
 }
 
 /// Why there is no selection.
-enum Missing {
+pub(crate) enum Missing {
     Unknown,
     Ambiguous,
 }
@@ -62,7 +64,7 @@ impl Checker<'_> {
         })
     }
 
-    fn find(&self, ty: GoType, name: &str) -> std::result::Result<Selection, Missing> {
+    pub(crate) fn find(&self, ty: GoType, name: &str) -> std::result::Result<Selection, Missing> {
         // Pointers that have a name of their own have no methods.
         let is_named_pointer = ty.has_name() && self.types.target(ty).is_some();
         let mut level = vec![Candidate {
@@ -100,6 +102,11 @@ impl Checker<'_> {
                 {
                     add(candidate.path.clone(), Found::Method(method));
                 }
+                let methods = self.types.methods(ty).filter(|_| target.is_none());
+                let methods = methods.unwrap_or_default();
+                if let Some(method) = methods.iter().position(|method| method.name == name) {
+                    add(candidate.path.clone(), Found::Dynamic(method));
+                }
                 let fields = self.types.fields(ty).unwrap_or_default();
                 for (index, field) in fields.iter().enumerate() {
                     let mut path = candidate.path.clone();
@@ -136,12 +143,19 @@ impl Checker<'_> {
     /// it, even without being a variable.
     pub(crate) fn text_method(&self, ty: GoType, name: &str) -> Option<Selection> {
         let selection = self.find(ty, name).ok()?;
-        let Found::Method(method) = selection.found else {
-            return None;
+        let signature = match selection.found {
+            Found::Method(method) => &self.functions[method],
+            Found::Dynamic(method) => {
+                &self.types.methods(self.holder(ty, &selection))?[method].signature
+            }
+            Found::Field => return None,
         };
-        let signature = &self.functions[method];
         let returns_text = signature.parameters.is_empty() && signature.results == [GoType::String];
-        let is_usable = selection.has_pointer || !self.needs_pointer(method);
+        let needs_pointer = match selection.found {
+            Found::Method(method) => self.needs_pointer(method),
+            _ => false,
+        };
+        let is_usable = selection.has_pointer || !needs_pointer;
         (returns_text && is_usable).then_some(selection)
     }
 

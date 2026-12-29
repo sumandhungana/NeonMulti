@@ -1,0 +1,44 @@
+0 square 4 {2}
+1 circle 12 &{2}
+2 num7 7 7
+3 square 9 {3}
+23
+circle 12 true true
+outer 12 outer
+4 100
+1 <nil> true false false
+0 base false true false
+0 "c" not found (404) false false true
+false true
+outer: base true
+nil
+int 5
+int 6
+string s
+ints 2 [1 2]
+error base
+shape num3
+func 1
+pointer 2
+array [100 2]
+point 7
+bool false
+float 2.5
+other uint
+other int32
+other main.map2
+other []interface {}
+2 [1 2] [1 2]
+true true false true false true true
+one
+int 3! other main.Visitor!
+&{[1 a 2 <nil>]} 4 ab
+{1 <nil> 1} {v:true e:<nil> n:<nil>} main.T{v:"q", e:error(nil), n:main.Namer(nil)}
+int 1
+"" false
+false
+base num9
+base num9
+<nil> 4
+%!s(main.Num=2)|2|2
+a1 2 <1-2>

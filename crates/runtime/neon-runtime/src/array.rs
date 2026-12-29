@@ -81,6 +81,23 @@ pub(crate) unsafe fn set_reference(array: NonNull<Array>, index: usize, element:
     }
 }
 
+/// Changes the first elements of an array of bytes, as many as it has.
+///
+/// # Safety
+///
+/// `array` must be null or an array of bytes that nothing else uses in the meantime.
+pub(crate) unsafe fn write(array: Reference, bytes: &[u8]) {
+    let Some(array) = array else {
+        return;
+    };
+    // SAFETY: guaranteed by the caller. The length limits what is written.
+    unsafe {
+        let room = elements::<u8>(Some(array)).len();
+        let target = array.byte_add(ELEMENTS).cast::<u8>().as_ptr();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len().min(room));
+    }
+}
+
 /// Creates an array with the given header and elements, which must not contain padding.
 pub(crate) fn from_slice<T: Copy>(header: i64, elements: &[T]) -> Reference {
     from_parts(header, [elements])

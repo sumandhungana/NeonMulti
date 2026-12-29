@@ -1,0 +1,27 @@
+assert: interface conversion: interface {} is int, not string | *runtime.TypeAssertionError
+assertnil: interface conversion: interface {} is nil, not string | *runtime.TypeAssertionError
+assertiface: interface conversion: int is not main.G: missing method M | *runtime.TypeAssertionError
+assertnilif: interface conversion: interface is nil, not main.G | *runtime.TypeAssertionError
+assertnamed: interface conversion: error is main.E, not *main.E2 | *runtime.TypeAssertionError
+nilmethod: runtime error: invalid memory address or nil pointer dereference | runtime.errorString
+cmp: runtime error: comparing uncomparable type []int | runtime.errorString
+nilpanic: runtime error: panic called with nil argument | *runtime.PanicNilError
+bounds: runtime error: index out of range [3] with length 0 | runtime.boundsError
+new: n | *errors.errorString
+errorf: e 1 | *errors.errorString
+wrap: e x | *fmt.wrapError
+make: runtime error: makeslice: len out of range | runtime.errorString
+[]interface {} func(int, ...string) (int, error) struct { X int; y []main.T } *interface {} <nil> [2]*main.E
+main.T{A:1, b:"x"} &main.T{A:0, b:""} []interface {}{1, "a", interface {}(nil)} []byte{0x61, 0x62} "s" 3 []main.T(nil)
+%!d(string=x) %!s(int=5) 'x' 6869 %!!(int=3)|{%!z(int=1) %!z(string=b)}|%!d(MISSING)|%!s(MISSING)
+{A:1 b:x}|  3.14|42   |-0042|ff|FF|10|101|A|U+1F600|1.234568e+03|1e+21|      ab|cd      |xy|true|+7|"a\"b\né\x00"
+2 1  5 %!f(int=002) 2 [a b]
+1 %!d(MISSING)
+1
+%!(EXTRA int=2, string=x)a1 2bc3.5
+1 2x<nil> <nil>
+1 2 x
+ <nil> E!
+0xff 010 0003.142 +1.2e+04  5 6869 6869 61 62 63 `q`     42|true  |-00005 %!t(int=1)
+1e+06 1e-05 1.23e+03 100000 1e+06 1E-07
+ true|[    1     2]|    é|00007|-ff|[true false false]

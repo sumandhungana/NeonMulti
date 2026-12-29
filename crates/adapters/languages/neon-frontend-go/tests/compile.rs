@@ -439,7 +439,14 @@ fn rejects_invalid_syntax() {
 fn reports_what_is_not_supported() {
     for (statements, feature) in [
         ("var m map[int]int", "maps"),
-        ("g := fmt.Println", "functions of `fmt` as values"),
+        ("g := fmt.Scan", "`fmt.Scan`"),
+        ("_ = error.Error", "methods of interfaces as functions"),
+        (
+            "type t interface{ int | string }",
+            "sets of types in interfaces",
+        ),
+        ("panic := 1", "another meaning for `panic`"),
+        ("defer copy(l, l)", "`copy` with `defer`"),
         ("type t[p any] int", "generic types"),
         (
             "type t []t; var z t",
@@ -451,12 +458,8 @@ fn reports_what_is_not_supported() {
         ),
         ("var z struct{ a [1<<40]int }", "arrays this large"),
         ("go f(1)", "goroutines"),
-        ("defer f(1)", "`defer`"),
         ("goto L", "`goto`"),
-        ("panic(1)", "`panic`"),
         ("x = min(1, 2)", "`min`"),
-        ("var e error", "`error`"),
-        ("fmt.Printf(\"a\")", "`fmt.Printf`"),
         ("_ = 2i", "complex numbers"),
         ("_ = 1e2000", "constants this large or precise"),
     ] {
@@ -662,6 +665,13 @@ fn deeply_nested_lists_compile() {
         format!("var z {}int; fmt.Println(z)", "[]".repeat(190)),
         format!("var z {}int; _ = {}z", "*".repeat(180), "*".repeat(180)),
         format!("{}{}", "func() { x++; ".repeat(60), "}()".repeat(60)),
+        format!("{}{}", "defer func() { x++; ".repeat(60), "}()".repeat(60)),
+        format!("var z any = x; _ = z{}", ".(any)".repeat(180)),
+        format!(
+            "var z any; {}{}",
+            "switch z := z.(type) { default: _ = z; ".repeat(60),
+            "}".repeat(60)
+        ),
         format!(
             "var z {}int{}; z2 := z; fmt.Println(z2 == z, z)",
             "struct{ a ".repeat(90),
@@ -710,6 +720,9 @@ fn hostile_input_ends_with_an_error() {
         (format!("var z {}", "struct{ a ".repeat(5000)), deep),
         (format!("_ = x{}", ".a".repeat(5000)), deep),
         (format!("_ = f{}", "(1)".repeat(5000)), deep),
+        (format!("_ = x{}", ".(any)".repeat(5000)), deep),
+        (format!("var z {}", "interface{ m(".repeat(5000)), deep),
+        (format!("defer {}", "func() { defer ".repeat(5000)), deep),
         (format!("if b {{ }} {}", "else if b { }".repeat(5000)), deep),
         (
             (0..60).fold("const a0 = 1.1".to_owned(), |text, index| {
@@ -846,7 +859,7 @@ fn rejects_wrong_structures_pointers_and_functions() {
         ("func (i int) m() {}", "invalid receiver type int"),
         (
             "type P *int; func (p P) m() {}",
-            "invalid receiver type P (pointer type)",
+            "invalid receiver type P (pointer or interface type)",
         ),
         (
             "type T struct{}; func (t *T) m() {}; func f() { T{}.m() }",
@@ -1042,5 +1055,245 @@ fn rejects_wrong_structures_pointers_and_functions() {
     ] {
         let source = format!("package main\n{declarations}\nfunc main() {{}}");
         assert_rejected(compile_file(&source), &source, Semantic, message);
+    }
+}
+
+/// Go's compiler agrees on all of these.
+#[test]
+fn accepts_interfaces_and_deferred_calls() {
+    for declarations in [
+        "type I interface{ M() }; type T struct{}; func (*T) M() {}; func f() { var i I = &T{}; i.M() }",
+        "type I interface{ M() }; func f() { var i I = nil; _ = i == nil }",
+        "type I interface{ M() }; type J interface{ I; N() }; func f() { var j J; var i I = j; _ = i }",
+        "type I interface{ M() }; type J interface{ I; N() }; func f() { var i I; j := i.(J); _ = j }",
+        "type I interface{ M() }; type J interface{ I; M() }",
+        "type I interface{ M() I }; type T struct{}; func (t T) M() I { return t }; func f() { var i I = T{}; i.M().M() }",
+        "func f() { var a any = 1; _ = a.(int) + 1; s, ok := a.(string); _, _ = s, ok }",
+        "func f() { var a any; switch x := a.(type) { case int: _ = x + 1; case string: _ = x + \"a\" } }",
+        "func f() { var a any; switch a.(type) { case nil: case error: default: } }",
+        "func f() { var a any; switch x := a.(type) { default: _ = x } }",
+        "func f() { var a any; switch a := a.(type) { case int: a++; _ = a } }",
+        "func f() { defer func() {}() }",
+        "func f() { defer recover(); defer panic(1) }",
+        "func f() int { panic(\"x\") }",
+        "func f(a any) int { switch a.(type) { case int: return 1; default: panic(a) } }",
+        "func f(a any) int { switch a.(type) { case int: break; default: return 1 }; return 2 }",
+        "func f() { x := recover(); _ = x }",
+        "func f() (err error) { return }",
+        "func f() error { return nil }",
+        "type E struct{}; func (E) Error() string { return \"\" }; func f() error { return E{} }",
+        "type E string; func (e E) Error() string { return string(e) }; func f() error { return E(\"x\") }",
+        "func f() { var a, b any; _ = a == b; _ = a == 1; _ = \"x\" == a }",
+        "type I interface{ M() }; func f() { var i I; var a any = i; _ = a == i }",
+        "type T struct{ error }; func f() { var t T; _ = t.Error(); var e error = t; _ = e }",
+        "type A interface{ M() }; type T struct{ A }; func (T) M() {}; func f() { T{}.M(); T{}.A.M() }",
+        "type A interface{ M() }; type B interface{ M() }; func f() { var a A; var b B = a; _ = b }",
+        "func f() { var p *any; _ = *p; a := any(3); p = &a; *p = \"x\" }",
+        "func f() { fs := []any{f, 1, nil, []any{}}; for _, x := range fs { _ = x } }",
+        "func g(xs ...any) int { return len(xs) }; func f() { g(); g(1, \"a\", nil); g([]any{1}...); g([]int{1}) }",
+        "func f() { var x interface{ M() int }; _ = x.M() + 1 }",
+        "func f() { var x interface{ M() int }; g := x.M; _ = g }",
+        "type I interface{ M() }; type T struct{}; func (t T) M() {}; var _ I = T{}; var _ I = (*T)(nil)",
+        "type I = interface{ M() }; func f(i I) { i.M() }",
+        "type I interface{ M(x int) (y string, e error) }; type T int; func (t T) M(z int) (string, error) { return \"\", nil }; var i I = T(1)",
+        "func f() { for { defer func() { if r := recover(); r != nil { return } }() } }",
+        "func f() (a, b int) { defer func() { a, b = b, a }(); return 1, 2 }",
+        "func f() { var e error; if e, ok := e.(interface{ Is(error) bool }); ok { e.Is(nil) } }",
+        "func f() { var a any = 1; var ok bool; var x int; x, ok = a.(int); _, _ = x, ok }",
+        "func f() { var a any = 1; type B bool; var ok B; _, ok = a.(int); _ = ok }",
+        "func f() { var a any = 1 << 3; var b any = 1.5; var c any = 'a'; _, _, _ = a, b, c }",
+        "func f() { switch a := any(1); a { case 1, \"x\", nil: } }",
+        "func f() { any := 1; _ = any }",
+        "type error int; func f() { var e error = 1; _ = e }",
+        "type T struct{ a any }; func f() { _ = T{1} == T{\"x\"}; _ = [2]any{} == [2]any{1} }",
+        "var x any = f(); func f() int { return 1 }; var y = x.(int)",
+        "var e = g().Error(); func g() error { return T{} }; type T struct{}; func (T) Error() string { return v }; var v = \"a\"",
+        "func f() { func() { recover() }(); go1 := 1; _ = go1 }",
+        "type N interface{ Next() N; Val() int }; type L struct{ n *L }; func (l *L) Next() N { return l.n }; func (l *L) Val() int { return 1 }; func f() { var n N = &L{}; for n != nil { n = n.Next() } }",
+        "type A interface{ B() B }; type B interface{ A() A }; func f(a A) { a.B().A().B() }",
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        if let Err(error) = compile_file(&source) {
+            panic!("{declarations}: {error}");
+        }
+    }
+}
+
+/// Go's compiler rejects all of these, in other words.
+#[test]
+fn rejects_wrong_interfaces_and_deferred_calls() {
+    for (declarations, message) in [
+        (
+            "type I interface{ M() }; type T struct{}; func f() { var i I = T{}; _ = i }",
+            "cannot use a value of type T as I in variable declaration: missing method M",
+        ),
+        (
+            "type I interface{ M() }; type T struct{}; func (*T) M() {}; func f() { var i I = T{}; _ = i }",
+            "cannot use a value of type T as I in variable declaration: missing method M",
+        ),
+        (
+            "type I interface{ M() }; type T struct{}; func (T) M(int) {}; func f() { var i I = T{}; _ = i }",
+            "cannot use a value of type T as I in variable declaration: missing method M",
+        ),
+        (
+            "type I interface{ M() }; func f() { var i I; i.N() }",
+            "N undefined (type I has no field or method N)",
+        ),
+        (
+            "type I interface{ M() }; type J interface{ I; N() }; func f() { var i I; var j J = i; _ = j }",
+            "cannot use a value of type I as J in variable declaration: missing method N",
+        ),
+        ("type I interface{ M(); M() }", "duplicate method M"),
+        (
+            "type I interface{ M() }; type J interface{ I; M(int) }",
+            "duplicate method with another signature",
+        ),
+        (
+            "func f() { x := 1; _ = x.(int) }",
+            "a value of type int is not an interface",
+        ),
+        (
+            "func f() { var a any = 1; _ = a + 1 }",
+            "mismatched types any and untyped int for +",
+        ),
+        (
+            "func f() { var a any = 1; var i int = a; _ = i }",
+            "cannot use a value of type any as int in variable declaration",
+        ),
+        (
+            "type I interface{ M() }; type T struct{}; func f() { var i I; _ = i.(T) }",
+            "impossible type assertion: T has no method M",
+        ),
+        (
+            "type I interface{ M() }; type T struct{}; func f() { var i I; switch i.(type) { case T: } }",
+            "impossible type assertion: T has no method M",
+        ),
+        (
+            "func f() { var a any; switch x := a.(type) { case int: } }",
+            "declared and not used: x",
+        ),
+        (
+            "func f() { var a any; switch x := a.(type) { case int, string: _ = x + 1 } }",
+            "mismatched types any and untyped int for +",
+        ),
+        (
+            "func f() { var a any; switch a.(type) { case int, int: } }",
+            "duplicate case int in type switch",
+        ),
+        (
+            "func f() { var a any; switch a.(type) { case 1: } }",
+            "a case of a type switch must be a type",
+        ),
+        (
+            "func f() { var a any; switch a.(type) { case int: fallthrough; case string: } }",
+            "cannot fallthrough in type switch",
+        ),
+        (
+            "func f() { x := 1; switch x.(type) { } }",
+            "a value of type int is not an interface",
+        ),
+        (
+            "func f() { var a any; _ = a.(type) }",
+            "use of .(type) outside type switch",
+        ),
+        (
+            "func f() { defer 1 }",
+            "expression in defer must be function call",
+        ),
+        (
+            "func f() { defer func() {} }",
+            "expression in defer must be function call",
+        ),
+        (
+            "func f() { defer len(\"a\") }",
+            "defer discards the result of this function",
+        ),
+        (
+            "func f() { defer int(3) }",
+            "defer needs a function call, not a conversion",
+        ),
+        (
+            "func f(a any) int { switch a.(type) { case int: return 1 } }",
+            "missing return",
+        ),
+        ("func f() { panic() }", "wrong number of arguments in call"),
+        (
+            "func f() { x := panic(1); _ = x }",
+            "a call without a value is used as value",
+        ),
+        (
+            "func f() { recover(1) }",
+            "wrong number of arguments in call",
+        ),
+        (
+            "func f() error { return \"x\" }",
+            "cannot use a value of type string as error in return statement: missing method Error",
+        ),
+        (
+            "type E struct{}; func (*E) Error() string { return \"\" }; func f() error { return E{} }",
+            "cannot use a value of type E as error in return statement: missing method Error",
+        ),
+        (
+            "func f() { var a any; _ = a == []int{} }",
+            "operator == not defined on values of type []int",
+        ),
+        (
+            "type I interface{ M() }; func f() { var i I; _ = i == 1 }",
+            "mismatched types I and untyped int for ==",
+        ),
+        (
+            "type I interface{ M() }; type J interface{ N() }; func f() { var i I; var j J; _ = i == j }",
+            "mismatched types I and J for ==",
+        ),
+        (
+            "type I interface{ m() }; func (i I) x() {}",
+            "invalid receiver type I (pointer or interface type)",
+        ),
+        (
+            "type A interface{ M() }; type B interface{ M() }; type T struct{ A; B }; func f() { T{}.M() }",
+            "ambiguous selector M of type T",
+        ),
+        (
+            "func g(xs ...any) int { return len(xs) }; func f() { g([]int{1}...) }",
+            "cannot use a value of type []int as []any in argument",
+        ),
+        (
+            "type I interface{ M() }; type T struct{}; var _ I = T{}",
+            "cannot use a value of type T as I in variable declaration: missing method M",
+        ),
+        (
+            "type I interface{ _() }",
+            "methods must have a unique non-blank name",
+        ),
+        (
+            "type I interface{ a int }",
+            "unexpected `int`, expected the end of the statement",
+        ),
+        (
+            "func f() { var a any = 1; x, y, z := a.(int); _, _, _ = x, y, z }",
+            "assignment mismatch: 3 on the left but 1 on the right",
+        ),
+        (
+            "func f() { var a any = 1; g := func(int, bool) {}; g(a.(int)) }",
+            "not enough arguments in call",
+        ),
+        (
+            "func f() { var a any = 1 << 70; _ = a }",
+            "constant 1180591620717411303424 overflows int",
+        ),
+        (
+            "func f() { switch a := any(1); a { case []int{}: } }",
+            "operator == not defined on values of type []int",
+        ),
+        (
+            "func f() { defer func() { x := 1 }() }",
+            "declared and not used: x",
+        ),
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        match compile_file(&source) {
+            Ok(_) => panic!("accepted {declarations}"),
+            Err(error) => assert_eq!(error.message, message, "{declarations}"),
+        }
     }
 }

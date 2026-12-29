@@ -6,21 +6,29 @@ use neon_hir::{ExpressionKind, LocalId};
 use neon_nir::{BinaryOp as Nir, Constant, IntPredicate, Type};
 
 use crate::ast::BinaryOp;
-use crate::check::{Checker, constant};
-use crate::error::Position;
+use crate::check::{Checker, Result, constant};
 use crate::lists::{add, compare, int, local, make, null, statement, with_statements};
-use crate::places::Located;
-use crate::selection::{Found, Selection};
-use crate::statements::text_arguments;
-use crate::types::GoType;
+use crate::types::{GoType, Signature};
 use crate::values::value_of;
 
 /// A function that is created when the program needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Helper {
-    /// Prints a list or structure like `fmt.Println`, given the parts of its value. Methods for
-    /// text are only used if there is no way through a field with a private name.
-    Print(GoType, bool),
+    /// Writes a value of a type for `fmt`. Methods for text are only used if there is no way to it
+    /// through a field with a private name.
+    Format(GoType, bool),
+    /// The same for what an interface holds.
+    FormatAny(bool),
+    /// Calls a method of interfaces, by its position in [`Checker::dynamic_methods`].
+    Method(usize),
+    /// Whether a value has all methods of an interface.
+    Implements(GoType),
+    /// The name of the first method that a value lacks.
+    Missing(GoType),
+    /// Compares two interfaces.
+    SameInterface,
+    /// What the library declares without a body.
+    Intrinsic(Intrinsic),
     /// Compares two arrays or structures of a type.
     Equal(GoType),
     /// Creates the object of a structure whose fields are zero values.
@@ -40,28 +48,86 @@ pub(crate) enum Helper {
     Library(usize),
 }
 
+/// Functions of the library that the compiler creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Intrinsic {
+    ThrowRecord,
+    CallDeferred,
+    IsSameValue,
+    FailWith,
+    TypeName,
+    IsText,
+    FormatAny,
+    FormatPanic,
+    FormatNumber,
+    IsPrintable,
+    PrintText,
+}
+
+impl Intrinsic {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "throwRecord" => Self::ThrowRecord,
+            "callDeferred" => Self::CallDeferred,
+            "isSameValue" => Self::IsSameValue,
+            "failWith" => Self::FailWith,
+            "typeName" => Self::TypeName,
+            "isText" => Self::IsText,
+            "formatAny" => Self::FormatAny,
+            "formatPanic" => Self::FormatPanic,
+            "formatNumber" => Self::FormatNumber,
+            "isPrintable" => Self::IsPrintable,
+            "printText" => Self::PrintText,
+            _ => return None,
+        })
+    }
+}
+
 impl Helper {
     /// Whether the code depends on everything else in the program.
     pub(crate) fn is_late(&self) -> bool {
         matches!(
             self,
-            Self::Load(_) | Self::Store(_) | Self::SamePointer(_) | Self::Call(_)
+            Self::Load(_)
+                | Self::Store(_)
+                | Self::SamePointer(_)
+                | Self::Call(_)
+                | Self::FormatAny(_)
+                | Self::Method(_)
+                | Self::Implements(_)
+                | Self::Missing(_)
+                | Self::SameInterface
+                | Self::Intrinsic(Intrinsic::TypeName | Intrinsic::IsText | Intrinsic::FormatPanic)
         )
     }
 }
 
 impl Checker<'_> {
-    pub(crate) fn helper_code(&mut self, helper: Helper) -> hir::Function {
+    pub(crate) fn helper_code(&mut self, helper: Helper) -> Result<hir::Function> {
         let (name, count, result, body) = match helper {
-            Helper::Print(ty, is_visible) => {
-                let first = self.locals("list", ty);
-                let count = self.frame.locals.len();
-                let body = if self.types.fields(ty).is_some() {
-                    self.print_structure(ty, first, is_visible)
-                } else {
-                    self.print_list(ty, first, is_visible)
-                };
-                ("print", count, None, body)
+            Helper::Format(ty, is_visible) => {
+                let (count, body) = self.format_code(ty, is_visible)?;
+                ("format", count, None, body)
+            }
+            Helper::FormatAny(is_visible) => ("format any", 3, None, self.format_any(is_visible)?),
+            Helper::Method(index) => {
+                let (count, result, body) = self.dispatch_method(index);
+                ("method", count, result, body)
+            }
+            Helper::Implements(ty) => ("implements", 1, Some(Type::Bool), self.implements(ty)),
+            Helper::Missing(ty) => {
+                let bytes = self.types.parts(GoType::String)[0];
+                ("missing", 1, Some(bytes), self.missing(ty))
+            }
+            Helper::SameInterface => (
+                "same interface",
+                2,
+                Some(Type::Bool),
+                self.compare_interfaces(),
+            ),
+            Helper::Intrinsic(intrinsic) => {
+                let (count, result, body) = self.intrinsic_code(intrinsic)?;
+                ("library", count, result, body)
             }
             Helper::Equal(ty) => {
                 let (lhs, rhs) = (self.locals("lhs", ty), self.locals("rhs", ty));
@@ -101,14 +167,78 @@ impl Checker<'_> {
         };
         // Several types can have the same name.
         let number = self.helper(helper).0;
-        hir::Function {
+        Ok(hir::Function {
             name: format!("<{name} {number}>"),
             parameter_count: count,
             locals: std::mem::take(&mut self.frame.locals),
             result,
             is_traced: false,
             body,
-        }
+        })
+    }
+
+    /// The code of a function that the library declares.
+    fn intrinsic_code(
+        &mut self,
+        intrinsic: Intrinsic,
+    ) -> Result<(usize, Option<Type>, Vec<hir::Statement>)> {
+        let text = |checker: &mut Self| {
+            let types = checker.types.parts(GoType::String);
+            let parts = types.into_iter().map(|ty| local(checker.temporary(ty), ty));
+            parts.collect::<Vec<_>>()
+        };
+        let bytes = self.types.parts(GoType::String)[0];
+        let any = Type::Ref(self.types.any_object());
+        Ok(match intrinsic {
+            Intrinsic::ThrowRecord => {
+                let record = self.library_type("panicRecord")?;
+                let ty = self.types.pointer_type(record);
+                let record = local(self.temporary(ty), ty);
+                (1, None, self.throw_record(record))
+            }
+            Intrinsic::CallDeferred => {
+                let function = self.types.function(Signature::default());
+                let record = self.library_type("panicRecord")?;
+                let types = [
+                    self.types.parts(function)[0],
+                    self.types.pointer_type(record),
+                ];
+                let [function, record] = types.map(|ty| local(self.temporary(ty), ty));
+                (2, Some(types[1]), self.call_deferred(function, record))
+            }
+            Intrinsic::IsSameValue => {
+                let [lhs, rhs] = [0, 1].map(|_| local(self.temporary(any), any));
+                let same = compare(IntPredicate::Eq, lhs, rhs);
+                (
+                    2,
+                    Some(Type::Bool),
+                    vec![hir::Statement::Return(Some(same))],
+                )
+            }
+            Intrinsic::FailWith | Intrinsic::PrintText => {
+                let parts = text(self);
+                let function = if intrinsic == Intrinsic::FailWith {
+                    &runtime::GO_FAIL
+                } else {
+                    &runtime::PRINT_BYTES
+                };
+                let call = statement(ExpressionKind::RuntimeCall(function, parts));
+                (3, None, vec![call])
+            }
+            Intrinsic::TypeName => (1, Some(bytes), self.describe_type(false)),
+            Intrinsic::IsText => (1, Some(Type::Bool), self.describe_type(true)),
+            Intrinsic::FormatAny => {
+                let printer = self.library_type("printer")?;
+                let types = [self.types.pointer_type(printer), Type::I64, any];
+                let arguments = types.map(|ty| local(self.temporary(ty), ty)).to_vec();
+                let format = self.helper(Helper::FormatAny(true));
+                let call = statement(ExpressionKind::Call(format, arguments));
+                (3, None, vec![call])
+            }
+            Intrinsic::FormatPanic => (2, None, self.format_panic()?),
+            Intrinsic::FormatNumber => (4, Some(bytes), self.format_number()),
+            Intrinsic::IsPrintable => (1, Some(Type::Bool), self.is_printable()),
+        })
     }
 
     /// Counts a new variable from 0 up to a length.
@@ -130,56 +260,6 @@ impl Checker<'_> {
             body: statements,
             update: vec![assign(index, add(local(index, Type::I64), int(1)))],
         }));
-    }
-
-    fn print_list(&mut self, ty: GoType, first: LocalId, is_visible: bool) -> Vec<hir::Statement> {
-        let mut output = vec![print_text(b"[")];
-        let element = self.types.element(ty).unwrap_or(GoType::Uint8);
-        let mut parts = self.local_parts(first, ty);
-        let (start, length) = match self.types.length(ty) {
-            Some(length) => (int(0), int(length)),
-            None => (parts.swap_remove(1), parts.swap_remove(2)),
-        };
-        let array = parts.swap_remove(0);
-        self.count_up(
-            length,
-            |checker, index, output| {
-                output.push(hir::Statement::If {
-                    condition: compare(IntPredicate::Ne, index.clone(), int(0)),
-                    then_body: vec![print_text(b" ")],
-                    else_body: Vec::new(),
-                });
-                let parts = checker.element(array, add(start, index), element, output);
-                checker.print_value(element, parts, false, is_visible, output);
-            },
-            &mut output,
-        );
-        output.push(print_text(b"]"));
-        output
-    }
-
-    fn print_structure(
-        &mut self,
-        ty: GoType,
-        first: LocalId,
-        is_visible: bool,
-    ) -> Vec<hir::Statement> {
-        let mut output = vec![print_text(b"{")];
-        let fields = self.types.fields(ty).unwrap_or_default().to_vec();
-        let mut next = first.0;
-        for (index, field) in fields.into_iter().enumerate() {
-            if index > 0 {
-                output.push(print_text(b" "));
-            }
-            let parts = self.local_parts(LocalId(next), field.ty);
-            next += parts.len();
-            // `fmt` cannot call methods of what private fields hold.
-            let is_public = field.name.chars().next().is_some_and(char::is_uppercase);
-            let is_visible = is_visible && is_public;
-            self.print_value(field.ty, parts, false, is_visible, &mut output);
-        }
-        output.push(print_text(b"}"));
-        output
     }
 
     fn compare_structures(
@@ -325,129 +405,6 @@ impl Checker<'_> {
         output
     }
 
-    /// Whether printing a value calls methods of the program.
-    pub(crate) fn calls_methods(&self, ty: GoType, is_first: bool) -> bool {
-        let mut open = vec![(ty, is_first)];
-        let mut seen = std::collections::HashSet::new();
-        while let Some((ty, is_first)) = open.pop() {
-            if !seen.insert((ty, is_first)) {
-                continue;
-            }
-            if self.print_method(ty).is_some() {
-                return true;
-            }
-            if let Some(target) = self.types.target(ty).filter(|_| is_first) {
-                open.push((target, false));
-            }
-            open.extend(self.types.element(ty).map(|element| (element, false)));
-            let fields = self.types.fields(ty).unwrap_or_default();
-            open.extend(fields.iter().map(|field| (field.ty, false)));
-        }
-        false
-    }
-
-    /// The method that `fmt` calls to print a value.
-    fn print_method(&self, ty: GoType) -> Option<Selection> {
-        let error = self.text_method(ty, "Error");
-        error.or_else(|| self.text_method(ty, "String"))
-    }
-
-    /// Prints a value given by its parts. The first value is one that is not within another one.
-    pub(crate) fn print_value(
-        &mut self,
-        ty: GoType,
-        parts: Vec<hir::Expression>,
-        is_first: bool,
-        is_visible: bool,
-        output: &mut Vec<hir::Statement>,
-    ) {
-        let parts = self.settle(parts, output);
-        let target = self.types.target(ty);
-        let has_nil = self.types.has_nil(ty) && self.types.element(ty).is_none();
-        if let Some(method) = self.print_method(ty).filter(|_| is_visible) {
-            let mut body = Vec::new();
-            let is_direct = method.path.is_empty();
-            let takes_nil = match method.found {
-                Found::Method(index) => is_direct && self.needs_pointer(index),
-                Found::Field => false,
-            };
-            let base = Located::Value(self.operand(ty, parts.clone()));
-            // What the method itself prints comes before the line.
-            body.push(statement(ExpressionKind::RuntimeCall(
-                &runtime::PRINT_DIRECT,
-                Vec::new(),
-            )));
-            if let Ok(text) = self.text_of(base, &method, &mut body) {
-                body.push(statement(ExpressionKind::RuntimeCall(
-                    &runtime::PRINT_COLLECTED,
-                    Vec::new(),
-                )));
-                body.push(statement(ExpressionKind::RuntimeCall(
-                    &runtime::PRINT_BYTES,
-                    text,
-                )));
-            }
-            if has_nil && !takes_nil {
-                self.print_unless_nil(&parts, body, output);
-            } else {
-                output.append(&mut body);
-            }
-            return;
-        }
-        if has_nil {
-            let mut body = Vec::new();
-            let target = target.filter(|&target| {
-                is_first
-                    && (self.types.fields(target).is_some() || self.types.element(target).is_some())
-                    && self.types.underlying(target) != GoType::String
-            });
-            let pointer = parts[0].clone();
-            if let Some(target) = target {
-                body.push(print_text(b"&"));
-                let pointer = self.operand(ty, vec![pointer]);
-                if let Ok(place) = self.pointee(Position::LIBRARY, pointer, &mut body) {
-                    let value = self.load(&place, &mut body);
-                    let parts = self.parts_of(value);
-                    self.print_value(target, parts, false, is_visible, &mut body);
-                }
-            } else {
-                body.push(statement(ExpressionKind::RuntimeCall(
-                    &runtime::GO_PRINT_POINTER,
-                    vec![pointer],
-                )));
-            }
-            self.print_unless_nil(&parts, body, output);
-            return;
-        }
-        let call = match self.types.underlying(ty) {
-            GoType::Slice(_) | GoType::Array(_) | GoType::Structure(_) => {
-                ExpressionKind::Call(self.helper(Helper::Print(ty, is_visible)), parts)
-            }
-            GoType::String => ExpressionKind::RuntimeCall(&runtime::PRINT_BYTES, parts),
-            basic => {
-                for part in parts {
-                    output.push(crate::statements::print_scalar(basic, part));
-                }
-                return;
-            }
-        };
-        output.push(statement(call));
-    }
-
-    fn print_unless_nil(
-        &self,
-        parts: &[hir::Expression],
-        body: Vec<hir::Statement>,
-        output: &mut Vec<hir::Statement>,
-    ) {
-        let nil = null(parts[0].ty.unwrap_or(Type::Ptr));
-        output.push(hir::Statement::If {
-            condition: compare(IntPredicate::Eq, parts[0].clone(), nil),
-            then_body: vec![print_text(b"<nil>")],
-            else_body: body,
-        });
-    }
-
     /// Returns the array or structure at an index of an array of these, and creates it if nothing
     /// has used it before. The operands must have no effects.
     pub(crate) fn inner(
@@ -517,11 +474,4 @@ pub(crate) fn assign(local: LocalId, value: hir::Expression) -> hir::Statement {
         location: value.location,
         kind: ExpressionKind::Assign(local, Box::new(value)),
     })
-}
-
-fn print_text(text: &[u8]) -> hir::Statement {
-    statement(ExpressionKind::RuntimeCall(
-        &runtime::PRINT_TEXT,
-        text_arguments(text),
-    ))
 }

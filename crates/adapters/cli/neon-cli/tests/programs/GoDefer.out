@@ -1,0 +1,37 @@
+open x
+end of order
+shown x
+close y
+closure
+deferred 2
+deferred 1
+deferred 0
+100 <nil>
+0 
+101 <nil>
+1 ok
+4 recovered: runtime error: index out of range [2] with length 0
+2 ok
+6 recovered: too large: 3
+3 ok
+8 inner second|outer first
+literal <nil> helper <nil> real p
+after <nil>
+m oops
+22
+runtime error: invalid memory address or nil pointer dereference 4
+got one
+again one
+<nil> early! late!
+runtime error: integer divide by zero {} runtime error: invalid memory address or nil pointer dereference
+before nil
+runtime error: invalid memory address or nil pointer dereference
+args 1 now
+literal 2 3
+args 1 later
+{[1 5] [d]} <nil>
+new only <nil> <nil>
+runtime error: index out of range [3] with length 3 [1 9 3] runtime error: makeslice: len out of range runtime error: slice bounds out of range [2:1]
+runtime error: negative shift amount runtime error: invalid memory address or nil pointer dereference
+recovered last
+main ends

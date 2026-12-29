@@ -16,9 +16,8 @@ use crate::error::Position;
 use crate::helpers::{Helper, assign, binary};
 use crate::number::Number;
 use crate::places::object_operand;
-use crate::statements::runtime_call;
 use crate::types::{GoType, Value};
-use crate::values::{Operand, OperandKind, convert, panic, value_of};
+use crate::values::{Operand, OperandKind, convert, value_of};
 
 /// From how many elements on constant numbers are copied instead of assigned one by one.
 const MINIMUM_COPIED: usize = 8;
@@ -479,7 +478,7 @@ impl Checker<'_> {
             .map(|part| self.keep(part, output))
             .collect::<Vec<_>>();
         if let Some(pointer) = parts.first() {
-            Self::check_pointer(position, pointer, output);
+            self.check_pointer(position, pointer, output);
         }
         Operand {
             is_addressable: true,
@@ -515,6 +514,7 @@ impl Checker<'_> {
         let value = self.settle(vec![index.value], &mut output).swap_remove(0);
         if index.constant.is_none() || known_length.is_none() {
             check_bound(
+                self,
                 position,
                 runtime::GO_INDEX,
                 (&value, index.is_unsigned),
@@ -598,7 +598,14 @@ impl Checker<'_> {
         // Go compares from the last bound to the first.
         let mut check = |problem, bound: &Option<(hir::Expression, bool)>, limit: &_| {
             if let Some((value, is_unsigned)) = bound {
-                check_bound(position, problem, (value, *is_unsigned), limit, &mut output);
+                check_bound(
+                    self,
+                    position,
+                    problem,
+                    (value, *is_unsigned),
+                    limit,
+                    &mut output,
+                );
             }
         };
         let [low, high, limit] = [0, 1, 2].map(|index| values[index].take());
@@ -876,6 +883,8 @@ impl Checker<'_> {
                 };
                 Ok(self.new_pointer(position, value))
             }
+            (Builtin::Recover, []) => self.recover(position),
+            (Builtin::Panic, _) => position.semantic("a call without a value is used as value"),
             _ => position.semantic("wrong number of arguments in call"),
         }
     }
@@ -925,8 +934,8 @@ impl Checker<'_> {
     /// Whether evaluating an expression calls functions, so that its length is not constant.
     fn has_calls(&mut self, source: &ast::Expression) -> bool {
         use ast::ExpressionKind::{
-            Address, Binary, Call, Composite, Dereference, Function, Group, Index, Literal, Name,
-            Select, Slice, Type, Unary,
+            Address, Assert, Binary, Call, Composite, Dereference, Function, Group, Index, Literal,
+            Name, Select, Slice, Type, Unary,
         };
         match &source.kind {
             Name(_) | Literal(_) | Type(_) | Function(_) => false,
@@ -934,6 +943,7 @@ impl Checker<'_> {
             | Unary(_, inner)
             | Select(inner, _)
             | Address(inner)
+            | Assert(inner, _)
             | Dereference(inner) => self.has_calls(inner),
             Binary(_, lhs, rhs) | Index(lhs, rhs) => self.has_calls(lhs) || self.has_calls(rhs),
             Slice(list, bounds) => {
@@ -1011,7 +1021,7 @@ impl Checker<'_> {
         }
         let size = int(self.types.go_size(element));
         let arguments = vec![length.clone(), capacity.clone(), size];
-        output.push(runtime_call(position, &runtime::GO_CHECK_MAKE, arguments));
+        output.push(self.check_make(position, arguments));
         let array = self.new_array(element, capacity.clone());
         let array = self.keep(array, &mut output);
         let parts = Self::bundle(output, vec![array, int(0), length, capacity]);
@@ -1285,6 +1295,12 @@ impl Checker<'_> {
             GoType::Array(_) | GoType::Structure(_) => {
                 self.array_binary(Position::LIBRARY, op, lhs, rhs)
             }
+            GoType::Interface(_) => {
+                let mut arguments = self.parts_of(lhs);
+                arguments.extend(self.parts_of(rhs));
+                let helper = self.helper(Helper::SameInterface);
+                self.compare_with(Position::LIBRARY, op, helper, arguments)
+            }
             GoType::Pointer(_) => {
                 let target = self.types.target(ty).unwrap_or(ty);
                 let mut arguments = self.parts_of(lhs);
@@ -1306,7 +1322,7 @@ impl Checker<'_> {
             }
             _ => {
                 let (lhs, rhs) = (value_of(lhs), value_of(rhs));
-                let value = crate::values::binary_value(Position::LIBRARY, op, ty, lhs, rhs);
+                let value = crate::values::binary_value(self, Position::LIBRARY, op, ty, lhs, rhs);
                 Operand::value(Position::LIBRARY, GoType::UntypedBool, value)
             }
         }
@@ -1462,6 +1478,7 @@ fn runes(text: &[u8]) -> Vec<i64> {
 
 /// Ends the program if an index or bound is not within a limit. For an index, it must be less.
 pub(crate) fn check_bound(
+    checker: &Checker<'_>,
     position: Position,
     problem: i32,
     (value, is_unsigned): (&hir::Expression, bool),
@@ -1482,7 +1499,7 @@ pub(crate) fn check_bound(
     output.push(hir::Statement::If {
         // Negative numbers are large ones here.
         condition: compare(predicate, value.clone(), limit.clone()),
-        then_body: panic(position, &runtime::GO_BOUNDS, arguments),
+        then_body: checker.panic_bounds(position, arguments),
         else_body: Vec::new(),
     });
 }

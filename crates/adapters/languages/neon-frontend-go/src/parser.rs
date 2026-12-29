@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use crate::ast::{
     BinaryOp, Clause, ConstantSource, ConstantSpec, Element, ElementValue, Expression,
-    ExpressionKind, Field, File, For, Function, If, Import, Literal, Name, Parameter, Range,
-    Signature, Statement, StatementKind, Switch, Type, TypeKind, TypeSpec, UnaryOp, VariableSpec,
+    ExpressionKind, Field, File, For, Function, If, Import, InterfaceElement, Literal, Name,
+    Parameter, Range, Signature, Statement, StatementKind, Switch, Type, TypeKind, TypeSpec,
+    TypeSwitch, UnaryOp, VariableSpec,
 };
 use crate::error::{GoError, Position};
 use crate::lexer::{Token, TokenKind};
@@ -66,6 +67,7 @@ pub(crate) fn parse(tokens: Vec<Token>) -> Result<File> {
         next: 0,
         depth: 0,
         is_header: false,
+        has_defer: false,
         tallest: 0,
     }
     .file()
@@ -78,6 +80,8 @@ struct Parser {
     depth: usize,
     /// Whether a brace after a name begins the body of a statement instead of a literal.
     is_header: bool,
+    /// Whether the current function used `defer` so far.
+    has_defer: bool,
     /// The greatest height of the expressions so far.
     tallest: usize,
 }
@@ -202,6 +206,10 @@ impl Parser {
             variables: Vec::new(),
             types: Vec::new(),
             functions: Vec::new(),
+            has_defer: self
+                .tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::Keyword("defer")),
         };
         let mut may_import = true;
         while self.token().kind != TokenKind::End {
@@ -376,6 +384,32 @@ impl Parser {
         )
     }
 
+    /// Parses the methods of an interface.
+    fn interface(&mut self) -> Result<Vec<InterfaceElement>> {
+        self.expect("{")?;
+        let mut elements = Vec::new();
+        while !self.eat("}") {
+            let position = self.position();
+            let is_method = matches!(self.token().kind, TokenKind::Identifier(_))
+                && self.tokens.get(self.next + 1).map(|token| &token.kind)
+                    == Some(&TokenKind::Symbol("("));
+            elements.push(if is_method {
+                let name = self.name()?;
+                InterfaceElement::Method(name, self.signature()?)
+            } else if self.at("~") {
+                return position.unsupported("sets of types in interfaces");
+            } else {
+                let ty = self.ty()?;
+                if self.at("|") {
+                    return position.unsupported("sets of types in interfaces");
+                }
+                InterfaceElement::Embedded(ty)
+            });
+            self.end_statement("}")?;
+        }
+        Ok(elements)
+    }
+
     /// Parses the fields of a structure.
     fn fields(&mut self) -> Result<Vec<Field>> {
         self.expect("{")?;
@@ -438,15 +472,23 @@ impl Parser {
             return self.position().unsupported("generic functions");
         }
         let signature = self.signature()?;
-        if !self.at("{") {
+        let has_body = self.at("{");
+        if !has_body && !name.position.is_library {
             return name.position.syntax("missing function body");
         }
-        let (body, end) = self.block()?;
+        self.has_defer = false;
+        let (body, end) = if has_body {
+            self.block()?
+        } else {
+            (Vec::new(), name.position)
+        };
         Ok(Function {
             name,
             receiver,
             signature,
             body,
+            has_body,
+            has_defer: self.has_defer,
             end,
         })
     }
@@ -577,7 +619,11 @@ impl Parser {
                 let kind = TypeKind::Function(Rc::new(self.signature()?));
                 return Ok(Type { position, kind });
             }
-            TokenKind::Keyword("interface") => "interfaces",
+            TokenKind::Keyword("interface") => {
+                self.advance();
+                let kind = TypeKind::Interface(Rc::new(self.interface()?));
+                return Ok(Type { position, kind });
+            }
             TokenKind::Keyword("map") => "maps",
             TokenKind::Keyword("struct") => {
                 self.advance();
@@ -655,7 +701,11 @@ impl Parser {
             "return" => StatementKind::Return(self.expressions()?),
             "type" => StatementKind::Types(self.types()?),
             "go" => return position.unsupported("goroutines"),
-            "defer" | "goto" | "select" => {
+            "defer" => {
+                self.has_defer = true;
+                StatementKind::Defer(self.expression()?)
+            }
+            "goto" | "select" => {
                 return position.unsupported(format!("`{keyword}`"));
             }
             _ => return position.syntax(format!("unexpected `{keyword}`, expected a statement")),
@@ -852,7 +902,7 @@ impl Parser {
     }
 
     fn switch_statement(&mut self) -> Result<StatementKind> {
-        let (init, tag) = self.with_header(true, Self::header)?;
+        let (init, last) = self.with_header(true, Self::switch_header)?;
         self.expect("{")?;
         let mut clauses = Vec::new();
         let mut has_default = false;
@@ -871,13 +921,79 @@ impl Parser {
             };
             self.expect(":")?;
             let body = self.statements()?;
-            clauses.push(Clause { values, body });
+            clauses.push(Clause {
+                position,
+                values,
+                body,
+            });
         }
-        Ok(StatementKind::Switch(Box::new(Switch {
+        let Some(last) = last else {
+            let tag = None;
+            return Ok(StatementKind::Switch(Box::new(Switch {
+                init,
+                tag,
+                clauses,
+            })));
+        };
+        let position = last.position;
+        let guard = |value: Expression| match value.kind {
+            ExpressionKind::Assert(value, None) => Ok(*value),
+            _ => Err(value),
+        };
+        let (name, value) = match last.kind {
+            StatementKind::Expression(value) => match guard(value) {
+                Ok(value) => (None, value),
+                Err(tag) => {
+                    let tag = Some(tag);
+                    return Ok(StatementKind::Switch(Box::new(Switch {
+                        init,
+                        tag,
+                        clauses,
+                    })));
+                }
+            },
+            StatementKind::Define(mut targets, mut values) => {
+                let (target, value) = (targets.pop(), values.pop().map(guard));
+                match (target, value) {
+                    (
+                        Some(Expression {
+                            kind: ExpressionKind::Name(text),
+                            position,
+                            ..
+                        }),
+                        Some(Ok(value)),
+                    ) if targets.is_empty() && values.is_empty() => {
+                        (Some(Name { text, position }), value)
+                    }
+                    _ => return position.syntax("cannot use a statement as value"),
+                }
+            }
+            _ => return position.syntax("cannot use a statement as value"),
+        };
+        Ok(StatementKind::TypeSwitch(Box::new(TypeSwitch {
             init,
-            tag,
+            name,
+            value,
             clauses,
         })))
+    }
+
+    /// Parses `init; value` up to a brace, where the value can declare a variable.
+    fn switch_header(&mut self) -> Result<(Option<Statement>, Option<Statement>)> {
+        let mut first = None;
+        if !self.at("{") && !self.at_statement_end() {
+            first = Some(self.simple_statement(false)?);
+        }
+        if !self.at_statement_end() {
+            return Ok((None, first));
+        }
+        self.advance();
+        let last = if self.at("{") {
+            None
+        } else {
+            Some(self.simple_statement(false)?)
+        };
+        Ok((first, last))
     }
 
     // Expressions
@@ -948,15 +1064,21 @@ impl Parser {
     fn postfix(&mut self) -> Result<Expression> {
         let mut value = self.operand()?;
         loop {
-            let position = self.position();
             let start = value.position;
             let mut height = value.height;
             let kind = if self.eat(".") {
-                if self.at("(") {
-                    return position.unsupported("type assertions");
+                if self.eat("(") {
+                    let ty = if self.eat_keyword("type") {
+                        None
+                    } else {
+                        Some(self.ty()?)
+                    };
+                    self.expect(")")?;
+                    ExpressionKind::Assert(Box::new(value), ty)
+                } else {
+                    let name = self.name()?;
+                    ExpressionKind::Select(Box::new(value), name.text)
                 }
-                let name = self.name()?;
-                ExpressionKind::Select(Box::new(value), name.text)
             } else if self.eat("(") {
                 let (arguments, is_spread) = self.with_header(false, Self::arguments)?;
                 let heights = arguments.iter().map(|argument| argument.height);
@@ -1110,7 +1232,9 @@ impl Parser {
         };
         // Expressions in the body count as parts of this one.
         let outer = std::mem::take(&mut self.tallest);
+        let outer_defer = std::mem::take(&mut self.has_defer);
         let (body, end) = self.block()?;
+        let has_defer = std::mem::replace(&mut self.has_defer, outer_defer);
         let height = self.tallest;
         self.tallest = self.tallest.max(outer);
         let text = "func".to_owned();
@@ -1119,6 +1243,8 @@ impl Parser {
             receiver: None,
             signature,
             body,
+            has_body: true,
+            has_defer,
             end,
         };
         expression(

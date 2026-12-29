@@ -705,6 +705,62 @@ fn panics_end_go_programs() {
     }
 }
 
+/// Programs with and without `defer` treat panics differently, but report them in the same way.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn uncaught_panics_describe_their_values() {
+    for (index, (code, message)) in [
+        ("panic(\"a\\nb\")", "a\n\tb"),
+        ("panic(S(\"x\"))", "main.S(\"x\")"),
+        ("panic(-1.5)", "-1.5"),
+        ("panic(fmt.Errorf(\"e %d\", 1))", "e 1"),
+        (
+            "panic(nil)",
+            "runtime error: panic called with nil argument",
+        ),
+        (
+            "var a any = S(\"s\"); fmt.Println(a.(int))",
+            "interface conversion: interface {} is main.S, not int",
+        ),
+        (
+            "var a, b any = []int{}, []int{}; fmt.Println(a == b)",
+            "runtime error: comparing uncomparable type []int",
+        ),
+        (
+            "fmt.Println([]int{1}[one])",
+            "runtime error: index out of range [1] with length 1",
+        ),
+        ("defer func() { panic(2) }(); panic(1)", "1\n\tpanic: 2"),
+        (
+            "defer func() { recover(); panic(2) }(); panic(1)",
+            "1 [recovered]\n\tpanic: 2",
+        ),
+        (
+            "defer func() { panic(recover()) }(); panic(1)",
+            "1 [recovered, repanicked]",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for unused in ["", "func unused() { defer fmt.Println() }"] {
+            let source = format!(
+                "package main\nimport \"fmt\"\ntype S string\n{unused}\nfunc main() {{\n\
+                 \tone := 1\n\t_ = one\n\tfmt.Println(\"before\")\n\t{code}\n}}\n"
+            );
+            let name = format!("Uncaught{index}{}.go", unused.len());
+            let output = run_source(&name, &source);
+            assert_eq!(
+                text(&output.stderr),
+                format!("panic: {message}\n"),
+                "{code}"
+            );
+            assert_eq!(text(&output.stdout), "before\n", "{code}");
+            assert_eq!(output.status.code(), Some(2), "{code}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn exit_codes_are_passed_on() {

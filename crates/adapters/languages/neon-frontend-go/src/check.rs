@@ -7,13 +7,14 @@ use neon_hir as hir;
 use neon_hir::{ExpressionKind, FunctionIndex, GlobalIndex, LocalId, LoopId};
 use neon_nir::{Constant, HeapTypeId, SourceFileId, SourceLocation, Type};
 
-use crate::ast::{self, TypeKind};
+use crate::ast::{self, InterfaceElement, TypeKind};
 use crate::error::{GoError, Position};
 use crate::functions::{Callable, Capture, Captured};
-use crate::helpers::Helper;
+use crate::helpers::{Helper, Intrinsic};
 use crate::lists::zero_constant;
+use crate::panics::{Deferring, Panics};
 use crate::statements::Target;
-use crate::types::{Field, GoType, Signature, Types, Unusable, Value};
+use crate::types::{Field, GoType, Method, Signature, Types, Unusable, Value};
 use crate::{lexer, parser};
 
 pub(crate) type Result<T> = std::result::Result<T, GoError>;
@@ -22,11 +23,13 @@ pub(crate) type Result<T> = std::result::Result<T, GoError>;
 const MAXIMUM_DEPTH: usize = 400;
 
 /// Functions written in Go that are added to programs which need them.
-const LIBRARY: &str = include_str!("../library/text.go");
+const LIBRARY: &str = concat!(
+    include_str!("../library/text.go"),
+    include_str!("../library/fmt.go")
+);
 
 /// Names that Go declares but that mean something not supported yet.
 const UNSUPPORTED: &[&str] = &[
-    "any",
     "clear",
     "close",
     "comparable",
@@ -34,15 +37,12 @@ const UNSUPPORTED: &[&str] = &[
     "complex128",
     "complex64",
     "delete",
-    "error",
     "imag",
     "max",
     "min",
-    "panic",
     "print",
     "println",
     "real",
-    "recover",
 ];
 
 /// What a name stands for.
@@ -64,8 +64,9 @@ pub(crate) enum Entity {
     PackageVariable(usize),
     /// A function, by its position in [`Checker::functions`].
     Function(usize),
-    /// The package `fmt`, by the position of its import.
-    Format(usize),
+    /// A package, by the position of its import, and how the names of its functions begin in the
+    /// library.
+    Package(usize, &'static str),
     Builtin(Builtin),
 }
 
@@ -78,6 +79,8 @@ pub(crate) enum Builtin {
     Length,
     Make,
     New,
+    Panic,
+    Recover,
 }
 
 struct PackageType<'a> {
@@ -173,6 +176,14 @@ pub(crate) struct Frame {
     pub(crate) next_loop: usize,
     /// The labels seen so far, and whether they were used.
     pub(crate) labels: HashMap<String, (Position, bool)>,
+    /// Its position in [`Checker::functions`].
+    pub(crate) function: usize,
+    /// What it needs if it uses `defer`.
+    pub(crate) deferring: Option<Deferring>,
+    /// The results without names if it does.
+    pub(crate) hidden_results: Vec<Entity>,
+    /// The variable with the panic that `recover` ends.
+    pub(crate) recovery: Option<LocalId>,
     /// Whether it belongs to the library, which does not see the names of the program.
     pub(crate) is_library: bool,
 }
@@ -186,7 +197,7 @@ pub(crate) struct Checker<'a> {
     constants: Vec<PackageConstant<'a>>,
     variables: Vec<PackageVariable>,
     initializers: Vec<Initializer<'a>>,
-    globals: Vec<hir::Global>,
+    pub(crate) globals: Vec<hir::Global>,
     /// Global variables for all results of a function but the first part, by the position
     /// among the parts and the type. The caller reads them right after a call.
     results: HashMap<(usize, Type), GlobalIndex>,
@@ -206,6 +217,15 @@ pub(crate) struct Checker<'a> {
     /// Where variables are declared that need an object, because something refers to them.
     pub(crate) boxed: HashSet<Position>,
     library: &'a ast::File,
+    library_types: HashMap<String, GoType>,
+    /// The methods that are called through interfaces.
+    pub(crate) dynamic_methods: Vec<Method>,
+    /// Deferred calls: the function and the type that HIR gives its result.
+    pub(crate) deferred: Vec<(usize, Option<Type>)>,
+    /// The functions that use `recover`.
+    pub(crate) recovering: HashSet<usize>,
+    /// What panics need if they are exceptions.
+    pub(crate) panics: Option<Panics>,
     helpers: HashMap<Helper, usize>,
     pending: Vec<(usize, Pending<'a>)>,
     /// Whether each import was used.
@@ -241,6 +261,11 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         new_literals: HashSet::new(),
         boxed: HashSet::new(),
         library: &library,
+        library_types: HashMap::new(),
+        dynamic_methods: Vec::new(),
+        deferred: Vec::new(),
+        recovering: HashSet::new(),
+        panics: None,
         helpers: HashMap::new(),
         pending: Vec::new(),
         used_imports: vec![false; file.imports.len()],
@@ -251,6 +276,9 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         frame: Frame::default(),
     };
     checker.declare_package(file)?;
+    if file.has_defer {
+        checker.enable_panics()?;
+    }
     for index in 0..checker.constants.len() {
         let position = checker.constants[index].name.position;
         checker.package_constant(index, position)?;
@@ -292,19 +320,36 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
     entry.extend(checker.initialization_order(&references)?);
     entry.extend(functions);
     entry.push(main);
+    let entry = checker.start_function(&entry)?;
+    let mut late = Vec::new();
+    let mut variety = 0;
     // Some code depends on everything else.
     let is_early = |(_, pending): &(usize, Pending<'_>)| match pending {
         Pending::Helper(helper) => !helper.is_late(),
         Pending::Library(_) => true,
     };
-    while let Some(last) = checker.pending.len().checked_sub(1) {
+    loop {
+        let Some(last) = checker.pending.len().checked_sub(1) else {
+            // It is created again if there is more that it depends on by now.
+            let current = checker.variety();
+            if current == variety {
+                break;
+            }
+            variety = current;
+            checker.pending = mem::take(&mut late);
+            continue;
+        };
         let next = checker.pending.iter().rposition(is_early).unwrap_or(last);
         let (index, pending) = checker.pending.remove(next);
         match pending {
             Pending::Library(function) => checker.function(index, function, true)?,
             Pending::Helper(helper) => {
+                if helper.is_late() {
+                    late.push((index, Pending::Helper(helper)));
+                }
                 checker.frame = Frame::default();
-                let code = checker.helper_code(helper);
+                checker.frame.is_library = true;
+                let code = checker.helper_code(helper)?;
                 checker.code[index] = Some(code);
             }
         }
@@ -316,7 +361,7 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         heap_types: checker.types.heap_types,
         globals: checker.globals,
         entry,
-        exception_type: None,
+        exception_type: checker.panics.map(|panics| panics.record),
         call_stack: None,
         threads: None,
     })
@@ -327,12 +372,17 @@ impl<'a> Checker<'a> {
 
     fn declare_package(&mut self, file: &'a ast::File) -> Result<()> {
         for (index, import) in file.imports.iter().enumerate() {
-            if import.path != "fmt" {
-                let feature = format!("the package {:?}", import.path);
-                return import.position.unsupported(feature);
-            }
-            let name = import.name.as_ref().map_or("fmt", |name| &name.text);
-            self.declare_in_package(name, import.position, Entity::Format(index))?;
+            let package = match &*import.path {
+                "fmt" => "fmt",
+                "errors" => "errors",
+                _ => {
+                    let feature = format!("the package {:?}", import.path);
+                    return import.position.unsupported(feature);
+                }
+            };
+            let name = import.name.as_ref().map_or(package, |name| &name.text);
+            let entity = Entity::Package(index, package);
+            self.declare_in_package(name, import.position, entity)?;
         }
         for spec in &file.types {
             check_name(&spec.name)?;
@@ -415,8 +465,8 @@ impl<'a> Checker<'a> {
         let Some(defined) = base.defined_index() else {
             return position.semantic(format!("invalid receiver type {shown}"));
         };
-        if self.types.target(base).is_some() {
-            let message = format!("invalid receiver type {shown} (pointer type)");
+        if self.types.target(base).is_some() || self.types.methods(base).is_some() {
+            let message = format!("invalid receiver type {shown} (pointer or interface type)");
             return position.semantic(message);
         }
         self.receivers.insert(index, ty);
@@ -450,7 +500,7 @@ impl<'a> Checker<'a> {
             }
             TypeState::Unknown => {}
         }
-        let defined = (!spec.is_alias).then(|| self.types.define(&spec.name.text));
+        let defined = (!spec.is_alias).then(|| self.types.define(&spec.name.text, false));
         self.package_types[index].state = TypeState::InProgress(defined);
         // It does not see the names of the function that uses it.
         let frame = mem::take(&mut self.frame);
@@ -477,7 +527,7 @@ impl<'a> Checker<'a> {
             return self.declare(&spec.name, Entity::Type(ty));
         }
         // It can refer to itself.
-        let defined = self.types.define(&spec.name.text);
+        let defined = self.types.define(&spec.name.text, false);
         self.declare(&spec.name, Entity::Type(GoType::Named(defined)))?;
         self.unknown_types += 1;
         let ty = self.ty(&spec.ty)?;
@@ -505,6 +555,51 @@ impl<'a> Checker<'a> {
                 position.unsupported("types that consist only of lists of themselves")
             }
             Err(Unusable::TooLarge) => position.unsupported("types this large"),
+        }
+    }
+
+    fn interface(&mut self, elements: &[InterfaceElement]) -> Result<GoType> {
+        let mut methods: Vec<Method> = Vec::new();
+        let mut own: Vec<&str> = Vec::new();
+        for element in elements {
+            match element {
+                InterfaceElement::Method(name, signature) => {
+                    if name.text == "_" {
+                        return name
+                            .position
+                            .semantic("methods must have a unique non-blank name");
+                    }
+                    if own.contains(&&*name.text) {
+                        let message = format!("duplicate method {}", name.text);
+                        return name.position.semantic(message);
+                    }
+                    own.push(&name.text);
+                    let signature = self.signature(signature)?;
+                    let name = name.text.clone();
+                    methods.push(Method { name, signature });
+                }
+                InterfaceElement::Embedded(ty) => {
+                    let position = ty.position;
+                    let ty = self.type_kind(ty)?;
+                    let Some(more) = self.types.methods(ty) else {
+                        if matches!(self.types.underlying(ty), GoType::Named(_)) {
+                            return position.unsupported("interfaces that refer to each other");
+                        }
+                        return position.unsupported("sets of types in interfaces");
+                    };
+                    methods.extend(more.iter().cloned());
+                }
+            }
+        }
+        match (self.types.interface(methods), elements) {
+            (Some(interface), _) => Ok(interface),
+            (None, [InterfaceElement::Method(name, _), ..]) => name
+                .position
+                .semantic("duplicate method with another signature"),
+            (None, [InterfaceElement::Embedded(ty), ..]) => ty
+                .position
+                .semantic("duplicate method with another signature"),
+            (None, []) => Ok(self.types.any()),
         }
     }
 
@@ -543,6 +638,9 @@ impl<'a> Checker<'a> {
         position: Position,
         entity: Entity,
     ) -> Result<()> {
+        if name == "panic" {
+            return position.unsupported("another meaning for `panic`");
+        }
         if name != "_" && self.package.insert(name, entity).is_some() {
             return position.semantic(format!("{name} redeclared in this block"));
         }
@@ -828,7 +926,10 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 match reference {
-                    Reference::Function(function) => open.extend(&functions[function]),
+                    // Calls through interfaces do not count, since any method can be meant.
+                    Reference::Function(function) => {
+                        open.extend(functions.get(function).into_iter().flatten());
+                    }
                     Reference::Variable(variable) => {
                         let other = self.variables[variable].initializer;
                         if !self.initializers[other].values.is_empty() {
@@ -880,9 +981,22 @@ impl<'a> Checker<'a> {
             "len" => Entity::Builtin(Builtin::Length),
             "make" => Entity::Builtin(Builtin::Make),
             "new" => Entity::Builtin(Builtin::New),
+            "panic" => Entity::Builtin(Builtin::Panic),
+            "recover" => Entity::Builtin(Builtin::Recover),
+            "any" => Entity::Type(self.types.any()),
+            "error" => Entity::Type(self.types.error()),
             _ => match GoType::from_name(name) {
                 Some(ty) => Entity::Type(ty),
-                None if self.frame.is_library => Entity::Function(self.functions_of_library(name)?),
+                None if self.frame.is_library => {
+                    let types = &self.library.types;
+                    if types.iter().any(|spec| spec.name.text == name) {
+                        Entity::Type(self.library_type(name).ok()?)
+                    } else if self.is_in_library(name) {
+                        Entity::Function(self.library_function(name).ok()?)
+                    } else {
+                        return None;
+                    }
+                }
                 None => return None,
             },
         })
@@ -919,6 +1033,7 @@ impl<'a> Checker<'a> {
                 Ok(self.types.function(signature))
             }
             TypeKind::Structure(fields) => self.structure(fields),
+            TypeKind::Interface(elements) => self.interface(elements),
             TypeKind::Name(name) => match self.lookup(name) {
                 Some(Entity::PackageType(index)) => self.package_type(index, ty.position),
                 Some(Entity::Type(ty)) => Ok(ty),
@@ -963,6 +1078,9 @@ impl<'a> Checker<'a> {
     pub(crate) fn declare(&mut self, name: &ast::Name, entity: Entity) -> Result<()> {
         if name.text == "_" {
             return Ok(());
+        }
+        if name.text == "panic" {
+            return name.position.unsupported("another meaning for `panic`");
         }
         let Some(scope) = self.frame.scopes.last_mut() else {
             return Ok(());
@@ -1081,43 +1199,108 @@ impl<'a> Checker<'a> {
         FunctionIndex(index)
     }
 
-    /// Returns a function of the library that was asked for before.
-    fn functions_of_library(&self, name: &str) -> Option<usize> {
-        let position = self.library.functions.iter();
-        let mut position = position.map(|function| &*function.name.text);
-        let position = position.position(|function| function == name)?;
-        self.helpers.get(&Helper::Library(position)).copied()
+    /// Changes whenever the program uses something else that late functions depend on.
+    fn variety(&self) -> usize {
+        let callables = self.callables.values().map(BTreeMap::len);
+        1 + self.types.variety() + callables.sum::<usize>()
     }
 
-    /// Returns a function of the library. Those that it calls are found on the way.
-    pub(crate) fn library_function(&mut self, name: &str) -> Result<usize> {
-        let library = self.library;
-        let mut result = 0;
-        // They are few and call each other, so all of them are declared at once.
-        for (position, function) in library.functions.iter().enumerate() {
-            let helper = Helper::Library(position);
-            let index = match self.helpers.get(&helper) {
-                Some(&index) => index,
-                None => {
-                    let is_library = true;
-                    let frame = Frame {
-                        is_library,
-                        ..Frame::default()
-                    };
-                    let frame = mem::replace(&mut self.frame, frame);
-                    let signature = self.signature(&function.signature)?;
-                    self.frame = frame;
-                    let index = self.new_function(signature);
-                    self.helpers.insert(helper, index);
-                    self.pending.push((index, Pending::Library(function)));
-                    index
-                }
-            };
-            if function.name.text == name {
-                result = index;
-            }
-        }
+    /// Whether the library has a function.
+    pub(crate) fn is_in_library(&self, name: &str) -> bool {
+        let mut functions = self.library.functions.iter();
+        functions.any(|function| function.receiver.is_none() && function.name.text == name)
+    }
+
+    /// Runs code that sees the names of the library.
+    fn in_library<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let frame = Frame {
+            is_library: true,
+            ..Frame::default()
+        };
+        let frame = mem::replace(&mut self.frame, frame);
+        let result = run(self)?;
+        self.frame = frame;
         Ok(result)
+    }
+
+    /// Returns a function of the library. Those that it calls are found when it is checked.
+    pub(crate) fn library_function(&mut self, name: &str) -> Result<usize> {
+        let mut functions = self.library.functions.iter();
+        let position = functions
+            .position(|function| function.receiver.is_none() && function.name.text == name);
+        let Some(position) = position else {
+            return Position::LIBRARY.semantic(format!("the library has no function {name}"));
+        };
+        self.library_function_at(position)
+    }
+
+    fn library_function_at(&mut self, position: usize) -> Result<usize> {
+        let helper = Helper::Library(position);
+        if let Some(&index) = self.helpers.get(&helper) {
+            return Ok(index);
+        }
+        let library = self.library;
+        let function = &library.functions[position];
+        let signature = self.in_library(|checker| checker.signature(&function.signature))?;
+        if let Some(&index) = self.helpers.get(&helper) {
+            return Ok(index);
+        }
+        let index = self.new_function(signature);
+        self.helpers.insert(helper, index);
+        let pending = match Intrinsic::from_name(&function.name.text) {
+            Some(intrinsic) if !function.has_body => {
+                let helper = Helper::Intrinsic(intrinsic);
+                self.helpers.insert(helper, index);
+                Pending::Helper(helper)
+            }
+            _ => Pending::Library(function),
+        };
+        self.pending.push((index, pending));
+        Ok(index)
+    }
+
+    /// Returns a type of the library and declares its methods.
+    pub(crate) fn library_type(&mut self, name: &str) -> Result<GoType> {
+        if let Some(&known) = self.library_types.get(name) {
+            return Ok(known);
+        }
+        let library = self.library;
+        let mut types = library.types.iter();
+        let Some(spec) = types.find(|spec| spec.name.text == name) else {
+            return Position::LIBRARY.semantic(format!("the library has no type {name}"));
+        };
+        let defined = self.types.define(name, true);
+        // It can refer to itself.
+        self.library_types
+            .insert(name.to_owned(), GoType::Named(defined));
+        self.unknown_types += 1;
+        let ty = self.in_library(|checker| checker.ty(&spec.ty))?;
+        self.unknown_types -= 1;
+        self.types.complete(defined, ty);
+        let ty = self.types.defined(defined);
+        self.library_types.insert(name.to_owned(), ty);
+        for (position, function) in library.functions.iter().enumerate() {
+            let Some(receiver) = &function.receiver else {
+                continue;
+            };
+            let (is_pointer, base) = match &receiver.ty.kind {
+                TypeKind::Pointer(target) => (true, &target.kind),
+                kind => (false, kind),
+            };
+            if !matches!(base, TypeKind::Name(base) if base == name) {
+                continue;
+            }
+            let index = self.library_function_at(position)?;
+            let receiver = if is_pointer {
+                self.types.pointer(ty)
+            } else {
+                ty
+            };
+            self.receivers.insert(index, receiver);
+            self.methods
+                .insert((defined, function.name.text.clone()), index);
+        }
+        Ok(ty)
     }
 
     /// Returns the global variable for a part of the results of functions.
@@ -1135,6 +1318,9 @@ impl<'a> Checker<'a> {
     fn function(&mut self, index: usize, function: &ast::Function, is_library: bool) -> Result<()> {
         // There can be several functions with these names.
         let name = match &*function.name.text {
+            name if is_library && function.receiver.is_some() => {
+                format!("<library>.{name}.{index}")
+            }
             name if is_library => format!("<library>.{name}"),
             name if function.receiver.is_some() => format!("main.{name}.{index}"),
             name @ ("init" | "_") => format!("main.{name}.{index}"),
@@ -1143,6 +1329,7 @@ impl<'a> Checker<'a> {
         self.until_known(|checker| {
             checker.frame = Frame {
                 is_library,
+                function: index,
                 ..Frame::default()
             };
             checker.function_code(index, function, name.clone())
@@ -1196,6 +1383,11 @@ impl<'a> Checker<'a> {
         }
 
         // Parameters belong to the same block as the statements.
+        let mut start = body;
+        let mut body = Vec::new();
+        if function.has_defer {
+            self.begin_deferring(&mut start)?;
+        }
         self.statements(&function.body, &mut body)?;
         self.frame.scopes.clear();
         if !signature.results.is_empty() {
@@ -1204,6 +1396,10 @@ impl<'a> Checker<'a> {
             }
             body.push(hir::Statement::Unreachable);
         }
+        // This has to happen before anything else.
+        start.splice(0..0, self.begin_recovery());
+        self.end_deferring(body, &mut start)?;
+        let body = start;
         if let Some((_, name)) = self.frame.unused.pop_first() {
             let message = format!("declared and not used: {}", name.text);
             return name.position.semantic(message);

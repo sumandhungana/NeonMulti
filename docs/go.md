@@ -1,6 +1,6 @@
 # Go
 
-`neon run main.go` compiles Go source to a native executable and runs it. The first three
+`neon run main.go` compiles Go source to a native executable and runs it. The first four
 steps of the plan work. [ADR 19](adr/0019-go.md) has the decisions behind the others and the
 measurements.
 
@@ -9,7 +9,7 @@ used to test.
 
 ## What works
 
-- `package main` in one file, with `init` functions and `import` of `fmt`.
+- `package main` in one file, with `init` functions and `import` of `fmt` and `errors`.
 - Functions with any number of parameters and results, which can have names, and with `...`;
   recursion.
 - All integer and floating-point types, `byte`, `rune` and `bool`, with every operator and
@@ -29,8 +29,11 @@ used to test.
 - Variables of the package, initialized in the order in which they depend on each other.
 - `if`, `for`, also with `range` over numbers, strings, arrays and slices, `switch` with
   `fallthrough`, `break` and `continue` with labels.
-- `fmt.Println` as a statement, for values of these types. It calls the methods `String` and
-  `Error` like Go.
+- Interfaces, also embedded ones, `any` and `error`; type assertions and type switches.
+- `defer`, `panic` and `recover`. An uncaught panic is reported like in Go, without the lines about
+  goroutines.
+- `Print`, `Println`, `Printf`, `Sprint`, `Sprintln`, `Sprintf` and `Errorf` of `fmt`, with all
+  verbs, flags and widths, and `errors.New`. Methods `String` and `Error` are used like in Go.
 - Go's rules on unused variables, imports and labels, on missing `return`, and on duplicate
   cases.
 - Dividing by zero, shifting by a negative count, and wrong indices, bounds and sizes end the
@@ -51,6 +54,11 @@ is reported, and the messages are not always those of Go.
   that.
 
 - After a panic, the lines about goroutines are missing.
+- `Printf` does not support `%x` and `%b` for floating-point numbers. The methods
+  `GoString` and `Format` are not used.
+- `panic` cannot be given another meaning, and `error.Error` or other methods of interfaces are not
+  supported as functions with the interface as an argument.
+- Interfaces with sets of types, as in `int | string`, have to wait for GO5.
 - Go ends a program that calls functions too deeply with a message once they need 1 GB. Here,
   the stack is smaller, and the program crashes.
 - Constants whose numerator or denominator has more than 4096 bits are not supported. Go
@@ -70,7 +78,7 @@ programs that both reject. Everything else is reported as "not supported yet".
 | GO1 (done) | `package main`, functions, all number types, `bool`, constants with `iota`, `if`, `for`, `switch`, constant text, `fmt.Println` for these, errors for unused variables and imports | - |
 | GO2 (done) | Strings, arrays, slices, `append`, `copy`, `range`, several results, package variables | - |
 | GO3 (done) | Structures, pointers, methods, embedding, functions as values | GO2 |
-| GO4 | Interfaces, `any`, type switches, `error`, `defer`, `panic`, `recover`, `fmt.Printf` | GO3 |
+| GO4 (done) | Interfaces, `any`, type switches, `error`, `defer`, `panic`, `recover`, `fmt.Printf` | GO3 |
 | GO5 | Maps, generic functions and types | GO4 |
 | GO6 | Goroutines, channels, `select`, `sync`, recognizing deadlocks | GO4; fibers, after an ADR of their own |
 | GO7 | The library: `strings`, `strconv`, `sort`, `slices`, `maps`, `errors`, `math`, `os`, `bufio`, `time` | GO5 |
