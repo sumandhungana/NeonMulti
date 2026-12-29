@@ -109,6 +109,9 @@ pub struct Function {
     /// Whether calls from this function are recorded in the [`CallStack`]. Only those that
     /// can lead to code which reads it actually are.
     pub is_traced: bool,
+    /// Whether loops in this function never let other threads have their turn. The functions that
+    /// it calls still can.
+    pub is_uninterrupted: bool,
     /// The body.
     pub body: Vec<Statement>,
 }

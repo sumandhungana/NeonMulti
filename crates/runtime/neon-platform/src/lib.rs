@@ -3,6 +3,8 @@
 //! Everything that differs between operating systems belongs here, so that the
 //! rest of the runtime does not depend on any of them.
 
+pub mod fiber;
+
 use std::io::{self, BufRead, Write};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

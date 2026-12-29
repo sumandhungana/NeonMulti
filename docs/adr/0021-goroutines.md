@@ -96,9 +96,26 @@ macOS was not tested. It has no such functions that are not deprecated.
 
 | Step | Adds | Finished when |
 |---|---|---|
-| GO6a | Stacks in `neon-platform`, the scheduler, `go`, `runtime.Gosched`, `time.Sleep`, deadlocks | Programs with 10,000 goroutines work, also with a collection at every allocation and many orders |
+| GO6a (done) | Stacks in `neon-platform`, the scheduler, `go`, `runtime.Gosched`, `time.Sleep`, deadlocks | Programs with 10,000 goroutines work, also with a collection at every allocation and many orders |
 | GO6b | Channels with and without a buffer, `close`, `range`, `select` | They print the same as with Go, and end in the same way when they are misused |
 | GO6c | `sync`: `Mutex`, `RWMutex`, `WaitGroup`, `Once` | The same |
 
 `runtime.Gosched` and `time.Sleep` are part of GO6 because goroutines are hard to use without them.
 The rest of these packages stays in GO7.
+
+### Notes on GO6a
+
+- Changing turns takes as long as in Go on one processor, about 170 ns. Starting 100,000 goroutines
+  that sleep takes 1.4 s instead of 0.5 s, and a million short ones, whose stacks are used again, the
+  same as in Go. Two that only calculate in short loops take twice as long, as the pauses keep LLVM
+  from using vectors.
+- Loops in functions of the library do not let others continue, which HIR marks with
+  `is_uninterrupted`. A test had found that a goroutine could change a map while another one made
+  it larger. Channels rely on this as well.
+- Nothing but references is exchanged when the turn changes. The variable for the current panic is
+  always empty by then.
+- Compiled programs do not run what Rust does at the start of a program, so there was no message for
+  a full stack, unlike in the prototype. `neon-platform` now handles that itself for programs that
+  start a goroutine.
+- On systems other than Windows, the first `go` ends the program with a message. The assembly for
+  macOS needs a machine to test it on.

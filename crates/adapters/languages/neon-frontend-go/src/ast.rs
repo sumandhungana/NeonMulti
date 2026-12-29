@@ -21,6 +21,8 @@ pub(crate) struct File {
     pub(crate) functions: Vec<Function>,
     /// Whether anything uses `defer`.
     pub(crate) has_defer: bool,
+    /// Whether it starts goroutines anywhere.
+    pub(crate) has_go: bool,
 }
 
 /// `name type` or `name = type` within `type`.
@@ -178,6 +180,9 @@ pub(crate) enum StatementKind {
     Switch(Box<Switch>),
     TypeSwitch(Box<TypeSwitch>),
     Defer(Expression),
+    Go(Expression),
+    /// `select {}`, which waits forever.
+    Wait,
     Labeled(Name, Box<Statement>),
     Break(Option<Name>),
     Continue(Option<Name>),

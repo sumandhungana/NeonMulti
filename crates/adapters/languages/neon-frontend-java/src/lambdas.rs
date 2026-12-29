@@ -947,6 +947,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: inner.hir_locals,
             result: method.result.map(JavaType::nir),
             is_traced: is_traced && !class.is_library,
+            is_uninterrupted: false,
             body,
         };
         let index = self.classes.request(self.class, Code::Lambda(number));

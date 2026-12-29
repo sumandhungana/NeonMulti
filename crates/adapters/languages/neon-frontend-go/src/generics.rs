@@ -878,6 +878,7 @@ impl<'a> Checker<'a> {
             locals: Vec::new(),
             result: None,
             is_traced: false,
+            is_uninterrupted: false,
             body: Vec::new(),
         }
     }

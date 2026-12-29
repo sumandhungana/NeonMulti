@@ -367,6 +367,7 @@ fn prepare() -> hir::Function {
         locals: Vec::new(),
         result: None,
         is_traced: false,
+        is_uninterrupted: false,
         body: vec![runtime_statement(&runtime::JAVA_START, arguments)],
     }
 }
@@ -422,6 +423,7 @@ fn start(
         locals: checker.hir_locals,
         result: None,
         is_traced: false,
+        is_uninterrupted: false,
         body: vec![
             hir::Statement::Expression(expression(frames.nir(), array)),
             hir::Statement::Try(Box::new(hir::Try {
@@ -670,6 +672,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: method.and_then(|method| method.result).map(JavaType::nir),
             is_traced: false,
+            is_uninterrupted: false,
             body,
         })
     }
@@ -840,6 +843,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: None,
             is_traced: false,
+            is_uninterrupted: false,
             body,
         })
     }
@@ -1029,6 +1033,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: None,
             is_traced: false,
+            is_uninterrupted: false,
             body,
         })
     }
@@ -1117,6 +1122,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: self.result.map(JavaType::nir),
             is_traced: false,
+            is_uninterrupted: false,
             body,
         })
     }

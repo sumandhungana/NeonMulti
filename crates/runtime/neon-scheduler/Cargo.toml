@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 neon-gc.workspace = true
+neon-platform.workspace = true
 
 [dev-dependencies]
 neon-abi.workspace = true

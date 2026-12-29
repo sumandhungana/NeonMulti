@@ -164,6 +164,11 @@ impl Checker<'_> {
             }
             StatementKind::Return(values) => self.return_statement(position, values, output)?,
             StatementKind::Defer(call) => self.defer_statement(call, output)?,
+            StatementKind::Go(call) => self.go_statement(call, output)?,
+            StatementKind::Wait => {
+                let call = self.call_library(position, "waitForever", Vec::new())?;
+                output.extend([call, hir::Statement::Unreachable]);
+            }
             StatementKind::TypeSwitch(statement) => self.type_switch(statement, label, output)?,
         }
         Ok(())
@@ -304,7 +309,7 @@ impl Checker<'_> {
             call = inner;
         }
         if let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind {
-            if self.format_function(callee)?.as_deref() == Some("fmtPrintln") && !is_spread {
+            if self.package_member(callee)?.as_deref() == Some("fmtPrintln") && !is_spread {
                 let position = call.position;
                 let arguments = if arguments.is_empty() {
                     Vec::new()
@@ -1119,7 +1124,7 @@ pub(crate) fn list_terminates(statements: &[ast::Statement]) -> bool {
 
 fn terminates(statement: &ast::Statement, label: Option<&str>) -> bool {
     match &statement.kind {
-        StatementKind::Return(_) => true,
+        StatementKind::Return(_) | StatementKind::Wait => true,
         // No program that gives this name another meaning is accepted.
         StatementKind::Expression(value) => {
             let mut value = value;

@@ -27,7 +27,8 @@ const MAXIMUM_DEPTH: usize = 400;
 const LIBRARY: &str = concat!(
     include_str!("../library/text.go"),
     include_str!("../library/fmt.go"),
-    include_str!("../library/map.go")
+    include_str!("../library/map.go"),
+    include_str!("../library/goroutine.go")
 );
 
 /// Names that Go declares but that mean something not supported yet.
@@ -389,7 +390,12 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
     entry.extend(checker.initialization_order(&references)?);
     entry.extend(functions);
     entry.push(main);
-    let entry = checker.start_function(&entry)?;
+    let entry = checker.start_function("main.<start>", &entry)?;
+    let threads = if file.has_go {
+        Some(checker.goroutine_functions()?)
+    } else {
+        None
+    };
     let mut late = Vec::new();
     let mut variety = 0;
     // Some code depends on everything else.
@@ -438,7 +444,7 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         entry,
         exception_type: checker.panics.map(|panics| panics.record),
         call_stack: None,
-        threads: None,
+        threads,
     })
 }
 
@@ -447,13 +453,9 @@ impl<'a> Checker<'a> {
 
     fn declare_package(&mut self, file: &'a ast::File) -> Result<()> {
         for (index, import) in file.imports.iter().enumerate() {
-            let package = match &*import.path {
-                "fmt" => "fmt",
-                "errors" => "errors",
-                _ => {
-                    let feature = format!("the package {:?}", import.path);
-                    return import.position.unsupported(feature);
-                }
+            let Some(package) = crate::packages::find(&import.path) else {
+                let feature = format!("the package {:?}", import.path);
+                return import.position.unsupported(feature);
             };
             let name = import.name.as_ref().map_or(package, |name| &name.text);
             let entity = Entity::Package(index, package);
@@ -574,6 +576,10 @@ impl<'a> Checker<'a> {
         let Some(defined) = base.defined_index() else {
             return position.semantic(format!("invalid receiver type {shown}"));
         };
+        if self.types.is_from_library(defined) {
+            let message = format!("cannot define new methods on non-local type {shown}");
+            return position.semantic(message);
+        }
         if self.types.target(base).is_some() || self.types.methods(base).is_some() {
             let message = format!("invalid receiver type {shown} (pointer or interface type)");
             return position.semantic(message);
@@ -1049,6 +1055,7 @@ impl<'a> Checker<'a> {
             locals: mem::take(&mut self.frame.locals),
             result: None,
             is_traced: false,
+            is_uninterrupted: false,
             body,
         };
         self.code[function] = Some(code);
@@ -1080,6 +1087,7 @@ impl<'a> Checker<'a> {
             locals: mem::take(&mut self.frame.locals),
             result: None,
             is_traced: false,
+            is_uninterrupted: false,
             body,
         });
         FunctionIndex(function)
@@ -1266,6 +1274,10 @@ impl<'a> Checker<'a> {
             }
             TypeKind::Structure(fields) => self.structure(fields),
             TypeKind::Interface(elements) => self.interface(elements),
+            TypeKind::Name(name) if name.contains('.') => {
+                let (package, name) = name.split_once('.').unwrap_or_default();
+                self.qualified_type(ty.position, package, name)
+            }
             TypeKind::Name(name) => match self.lookup(name) {
                 Some(Entity::PackageType(index)) => self.package_type(index, ty.position),
                 Some(Entity::Type(ty)) => Ok(ty),
@@ -1664,6 +1676,8 @@ impl<'a> Checker<'a> {
             locals: mem::take(&mut self.frame.locals),
             result: result.map(|&result| self.types.parts(result)[0]),
             is_traced: false,
+            // Goroutines share what the library changes, such as maps.
+            is_uninterrupted: self.frame.is_library,
             body,
         });
         Ok(())

@@ -76,6 +76,12 @@ pub(crate) enum Intrinsic {
     OrderOf,
     CheckKey,
     RandomNumber,
+    StartGoroutine,
+    GoroutineFunction,
+    PauseGoroutine,
+    Yield,
+    Sleep,
+    Wait,
 }
 
 impl Intrinsic {
@@ -96,6 +102,12 @@ impl Intrinsic {
             "orderOf" => Self::OrderOf,
             "checkKey" => Self::CheckKey,
             "randomNumber" => Self::RandomNumber,
+            "startGoroutine" => Self::StartGoroutine,
+            "goroutineFunction" => Self::GoroutineFunction,
+            "pauseGoroutine" => Self::PauseGoroutine,
+            "runtimeGosched" => Self::Yield,
+            "sleepFor" => Self::Sleep,
+            "waitForever" => Self::Wait,
             _ => return None,
         })
     }
@@ -205,6 +217,7 @@ impl Checker<'_> {
             locals: std::mem::take(&mut self.frame.locals),
             result,
             is_traced: false,
+            is_uninterrupted: true,
             body,
         })
     }
@@ -278,6 +291,34 @@ impl Checker<'_> {
                     Some(Type::I64),
                     vec![hir::Statement::Return(Some(number))],
                 )
+            }
+            Intrinsic::GoroutineFunction => {
+                let function = self.types.function(Signature::default());
+                let ty = self.types.parts(function)[0];
+                let object = ExpressionKind::RuntimeCall(&runtime::GO_FUNCTION, Vec::new());
+                let result = hir::Statement::Return(Some(make(ty, object)));
+                (0, Some(ty), vec![result])
+            }
+            Intrinsic::StartGoroutine => {
+                let function = self.types.function(Signature::default());
+                let ty = self.types.parts(function)[0];
+                let function = local(self.temporary(ty), ty);
+                let call = ExpressionKind::RuntimeCall(&runtime::GO_START, vec![function]);
+                (1, None, vec![statement(call)])
+            }
+            Intrinsic::Sleep => {
+                let time = local(self.temporary(Type::I64), Type::I64);
+                let call = ExpressionKind::RuntimeCall(&runtime::GO_SLEEP, vec![time]);
+                (1, None, vec![statement(call)])
+            }
+            Intrinsic::PauseGoroutine | Intrinsic::Yield | Intrinsic::Wait => {
+                let function = match intrinsic {
+                    Intrinsic::PauseGoroutine => &runtime::GO_PAUSE,
+                    Intrinsic::Yield => &runtime::GO_YIELD,
+                    _ => &runtime::GO_WAIT,
+                };
+                let call = ExpressionKind::RuntimeCall(function, Vec::new());
+                (0, None, vec![statement(call)])
             }
             // These are created for each type.
             Intrinsic::HashOf | Intrinsic::OrderOf | Intrinsic::CheckKey => (0, None, Vec::new()),

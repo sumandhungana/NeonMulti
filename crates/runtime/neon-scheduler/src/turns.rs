@@ -13,7 +13,7 @@ use crate::{Object, neon_pause_flag};
 const TURN: Duration = Duration::from_millis(5);
 
 /// How many nanoseconds pass at each call of [`pause`] if a seed decides about turns.
-const STEP: u64 = 10_000;
+pub(crate) const STEP: u64 = 10_000;
 
 /// The size of the native stack of each thread but the first.
 const STACK_SIZE: usize = 2 << 20;
@@ -172,6 +172,27 @@ fn threads(guard: &mut Guard) -> &mut Threads {
     guard.as_mut().expect("`lock` creates the threads")
 }
 
+/// Returns a number below `limit` that looks random, but only depends on the state.
+pub(crate) fn next_random(state: &mut u64, limit: usize) -> usize {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    let limit = u64::try_from(limit.max(1)).unwrap_or(1);
+    usize::try_from((*state >> 33) % limit).unwrap_or(0)
+}
+
+/// Decides how many calls of a function for pauses a turn lasts. Some turns are very short, and
+/// some much longer.
+pub(crate) fn turn_length(state: &mut u64) -> u32 {
+    let longest = 1 << next_random(state, 14);
+    u32::try_from(next_random(state, longest)).unwrap_or(0)
+}
+
+/// The seed that decides about turns, if there is one.
+pub(crate) fn seed() -> Option<u64> {
+    threads(&mut lock()).random
+}
+
 impl Thread {
     fn new(object: Option<usize>, activity: Activity, is_daemon: bool) -> Self {
         Self {
@@ -212,14 +233,8 @@ impl Threads {
 
     /// Returns a number below `limit` that looks random, but only depends on earlier ones.
     fn random(&mut self, limit: usize) -> usize {
-        let Some(state) = &mut self.random else {
-            return 0;
-        };
-        *state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let limit = u64::try_from(limit.max(1)).unwrap_or(1);
-        usize::try_from((*state >> 33) % limit).unwrap_or(0)
+        let state = self.random.as_mut();
+        state.map_or(0, |state| next_random(state, limit))
     }
 
     fn make_ready(&mut self, id: ThreadId) {
@@ -420,9 +435,7 @@ pub fn pause() {
             threads.pauses = pauses;
             return;
         }
-        // Some turns are very short, and some much longer.
-        let longest = 1 << threads.random(14);
-        threads.pauses = u32::try_from(threads.random(longest)).unwrap_or(0);
+        threads.pauses = threads.random.as_mut().map_or(0, turn_length);
     }
     if !threads.ready.is_empty() {
         drop(give_up(guard, Activity::Ready));

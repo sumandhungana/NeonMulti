@@ -27,7 +27,8 @@ pub use collect::{maximum, neon_unused, reserved, used};
 pub use heap::start;
 pub use layout::{HeapType, HeapTypeKind};
 pub use roots::{
-    Root, forget_roots, neon_root_top, neon_roots, protect, resume, suspend, suspend_new,
+    Others, Root, add_others, forget_roots, neon_root_top, neon_roots, protect, restore_roots,
+    resume, suspend, suspend_new, take_roots,
 };
 
 /// Why an object cannot be created.

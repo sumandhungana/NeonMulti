@@ -252,7 +252,7 @@ impl Checker<'_> {
                 return self.pointee(position, pointer, output).map(Located::Place);
             }
             ast::ExpressionKind::Select(base, name)
-                if self.format_function(source)?.is_none() && self.as_type(base)?.is_none() =>
+                if self.package_member(source)?.is_none() && self.as_type(base)?.is_none() =>
             {
                 let base = self.located(base, output)?;
                 let ty = self.located_type(&base);

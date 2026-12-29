@@ -195,11 +195,31 @@ impl Checker<'_> {
         output: &mut Vec<hir::Statement>,
     ) -> Result<()> {
         let position = call.position;
-        let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind else {
-            return position.semantic("expression in defer must be function call");
-        };
         let Some(deferring) = self.frame.deferring else {
             return position.semantic("defer outside of a function");
+        };
+        let Some(function) = self.later_call("defer", call, output)? else {
+            return Ok(());
+        };
+        let push = self.library_function("pushDeferred")?;
+        let list_type = self.list_type()?;
+        let arguments = vec![local(deferring.list, list_type), function];
+        let list = self.invoke(position, push, arguments);
+        output.push(assign(deferring.list, list));
+        Ok(())
+    }
+
+    /// Checks the call after `defer` or `go`, and evaluates everything that it needs. Returns a
+    /// function without parameters that does the rest, or `None` if there is nothing to do.
+    pub(crate) fn later_call(
+        &mut self,
+        keyword: &str,
+        call: &ast::Expression,
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<Option<hir::Expression>> {
+        let position = call.position;
+        let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind else {
+            return position.semantic(format!("expression in {keyword} must be function call"));
         };
         let mut name = &**callee;
         while let ast::ExpressionKind::Group(inner) = &name.kind {
@@ -218,15 +238,20 @@ impl Checker<'_> {
                 (self.library_function("panicValue")?, None, parts)
             }
             // It is not called by a deferred function, so it does nothing.
-            Some(Builtin::Recover) if arguments.is_empty() => return Ok(()),
+            Some(Builtin::Recover) if arguments.is_empty() => return Ok(None),
             Some(Builtin::Copy | Builtin::Delete | Builtin::Clear) => {
-                return position.unsupported("`copy`, `delete` and `clear` with `defer`");
+                let feature = format!("`copy`, `delete` and `clear` with `{keyword}`");
+                return position.unsupported(feature);
             }
-            Some(_) => return position.semantic("defer discards the result of this function"),
+            Some(_) => {
+                let message = format!("{keyword} discards the result of this function");
+                return position.semantic(message);
+            }
             None => {
                 let prepared = self.prepare_call(position, callee, arguments, *is_spread)?;
                 let Some(prepared) = prepared else {
-                    return position.semantic("defer needs a function call, not a conversion");
+                    let message = format!("{keyword} needs a function call, not a conversion");
+                    return position.semantic(message);
                 };
                 let result = prepared.results.first();
                 let result = result.map(|&result| self.types.parts(result)[0]);
@@ -249,12 +274,32 @@ impl Checker<'_> {
             let callable = Callable::Deferred(self.deferred.len() - 1);
             self.callable(ty, callable, parts, output)
         };
-        let push = self.library_function("pushDeferred")?;
-        let list_type = self.list_type()?;
-        let arguments = vec![local(deferring.list, list_type), function];
-        let list = self.invoke(position, push, arguments);
-        output.push(assign(deferring.list, list));
+        Ok(Some(function))
+    }
+
+    // Goroutines
+
+    /// Checks `go call`.
+    pub(crate) fn go_statement(
+        &mut self,
+        call: &ast::Expression,
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<()> {
+        if let Some(function) = self.later_call("go", call, output)? {
+            let start = self.library_function("goStatement")?;
+            output.push(library_call(call.position, start, vec![function]));
+        }
         Ok(())
+    }
+
+    /// Returns what programs with goroutines need.
+    pub(crate) fn goroutine_functions(&mut self) -> Result<hir::Threads> {
+        let main = FunctionIndex(self.library_function("goroutineMain")?);
+        let entry = self.start_function("<goroutine>", &[main])?;
+        Ok(hir::Threads {
+            entry: entry.first().copied().unwrap_or(main),
+            pause: FunctionIndex(self.library_function("pauseGoroutine")?),
+        })
     }
 
     fn list_type(&mut self) -> Result<Type> {
@@ -404,7 +449,12 @@ impl Checker<'_> {
     }
 
     /// Creates the function that runs a program with `defer`, given the functions to call.
-    pub(crate) fn start_function(&mut self, entry: &[FunctionIndex]) -> Result<Vec<FunctionIndex>> {
+    /// The same for what a goroutine runs.
+    pub(crate) fn start_function(
+        &mut self,
+        name: &str,
+        entry: &[FunctionIndex],
+    ) -> Result<Vec<FunctionIndex>> {
         let Some(panics) = self.panics else {
             return Ok(entry.to_vec());
         };
@@ -419,11 +469,12 @@ impl Checker<'_> {
         let arguments = vec![local(exception, ty)];
         let report = self.call_library(Position::LIBRARY, "reportPanic", arguments)?;
         self.code[index] = Some(hir::Function {
-            name: "main.<start>".to_owned(),
+            name: name.to_owned(),
             parameter_count: 0,
             locals: std::mem::take(&mut self.frame.locals),
             result: None,
             is_traced: false,
+            is_uninterrupted: false,
             body: vec![hir::Statement::Try(Box::new(hir::Try {
                 body,
                 exception,

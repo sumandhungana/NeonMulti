@@ -252,8 +252,11 @@ impl Checker<'_> {
             }
             ast::ExpressionKind::Composite(ty, elements) => self.composite(position, ty, elements),
             ast::ExpressionKind::Type(_) => position.semantic("a type is not an expression"),
-            ast::ExpressionKind::Select(base, name) => match self.format_function(source)? {
+            ast::ExpressionKind::Select(base, name) => match self.package_member(source)? {
                 Some(name) => {
+                    if let Some((ty, value)) = self.constant_of_package(&name)? {
+                        return Ok(Operand::constant(position, ty, value));
+                    }
                     let function = self.package_function(position, &name)?;
                     Ok(self.function_value(position, function))
                 }
@@ -411,40 +414,6 @@ impl Checker<'_> {
     }
 
     // Calls
-
-    /// Returns the name in the library of a function of an imported package, if the expression
-    /// is one.
-    pub(crate) fn format_function(&mut self, callee: &ast::Expression) -> Result<Option<String>> {
-        match &callee.kind {
-            ast::ExpressionKind::Group(inner) => self.format_function(inner),
-            ast::ExpressionKind::Select(package, name) => match &package.kind {
-                ast::ExpressionKind::Name(text) => match self.lookup(text) {
-                    Some(Entity::Package(index, package)) => {
-                        self.used_imports[index] = true;
-                        Ok(Some(format!("{package}{name}")))
-                    }
-                    Some(_) => Ok(None),
-                    None => self.unknown(text, package.position),
-                },
-                _ => Ok(None),
-            },
-            _ => Ok(None),
-        }
-    }
-
-    /// Returns a function of an imported package, given its name in the library.
-    pub(crate) fn package_function(&mut self, position: Position, name: &str) -> Result<usize> {
-        if self.is_in_library(name) {
-            return self.library_function(name);
-        }
-        let start = if name.starts_with("fmt") {
-            3
-        } else {
-            "errors".len()
-        };
-        let (package, name) = name.split_at(start);
-        position.unsupported(format!("`{package}.{name}`"))
-    }
 
     /// Checks the values for a number of variables. A type assertion also tells whether it
     /// succeeded if there are two.

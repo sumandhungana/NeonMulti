@@ -259,6 +259,148 @@ fn threads_can_run_in_any_order() {
     }
 }
 
+/// The same for goroutines.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn goroutines_can_run_in_any_order() {
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
+    let program = programs.join("GoGoroutines.go");
+    let expected = fs::read(program.with_extension("out")).expect("output exists");
+    let executable = build(&program);
+    // Each of them keeps a processor busy.
+    for seeds in (1..=20).collect::<Vec<_>>().chunks(5) {
+        thread::scope(|scope| {
+            for seed in seeds {
+                let (executable, expected) = (&executable, &expected);
+                scope.spawn(move || {
+                    let interval = if seed % 4 == 0 { "101" } else { "0" };
+                    let output = run(Command::new(executable)
+                        .env("NEON_TURNS", seed.to_string())
+                        .env("NEON_GC_INTERVAL", interval));
+                    assert_eq!(text(&output.stdout), text(expected), "seed {seed}");
+                    assert_eq!(output.status.code(), Some(0), "seed {seed}");
+                });
+            }
+        });
+    }
+}
+
+/// Runs all Go programs next to a goroutine that creates objects all the time. The one that starts
+/// goroutines itself relies on time, of which the other goroutine can take any amount.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn go_programs_do_the_same_next_to_another_goroutine() {
+    const OTHER: &str = "
+func main() {
+	go func() {
+		var kept [][]string
+		for i := 0; ; i++ {
+			kept = append(kept, []string{string(rune('a' + i%26))})
+			if len(kept) == 10 {
+				kept = nil
+			}
+		}
+	}()
+	originalMain()
+}
+";
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("goroutines");
+    fs::create_dir_all(&folder).expect("folder can be created");
+    let check = |program: &Path| {
+        let name = program.file_name().expect("programs have names");
+        // Other tests build the program itself at the same time.
+        let name = format!("NextTo{}", name.to_str().expect("name is Unicode"));
+        let source = fs::read_to_string(program).expect("program is readable");
+        let main = "func main() {";
+        assert_eq!(source.matches(main).count(), 1, "{}", program.display());
+        let copy = folder.join(name);
+        let source = source.replace(main, "func originalMain() {") + OTHER;
+        fs::write(&copy, source).expect("copy can be written");
+        let expected = fs::read(program.with_extension("out")).expect("output exists");
+        let executable = build(&copy);
+        for (seed, interval) in [("1", "7"), ("2", "997")] {
+            let output = run(Command::new(&executable)
+                .env("NEON_TURNS", seed)
+                .env("NEON_GC_INTERVAL", interval));
+            let errors = text(&output.stderr);
+            assert!(output.status.success(), "{}: {errors}", program.display());
+            assert_eq!(
+                text(&output.stdout),
+                text(&expected),
+                "{}",
+                program.display()
+            );
+        }
+    };
+    let programs: Vec<PathBuf> = fs::read_dir(programs)
+        .expect("programs exist")
+        .map(|entry| entry.expect("entry is readable").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "go"))
+        .filter(|path| path.file_stem().is_some_and(|name| name != "GoGoroutines"))
+        .collect();
+    thread::scope(|scope| {
+        for program in &programs {
+            scope.spawn(|| check(program));
+        }
+    });
+}
+
+/// `go` printed the same, followed by what the goroutines were doing. It mentions the size of the
+/// stack when that is full.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn goroutines_can_end_programs() {
+    const DEADLOCK: &str = "fatal error: all goroutines are asleep - deadlock!\n";
+    for (index, (code, printed, message)) in [
+        (
+            "go func() { panic(\"in goroutine\") }(); select {}",
+            "",
+            "panic: in goroutine\n",
+        ),
+        (
+            "defer fmt.Println(\"no\"); go func() { defer fmt.Println(\"yes\"); var m map[int]int; m[1] = 1 }(); time.Sleep(time.Hour)",
+            "yes\n",
+            "panic: assignment to entry in nil map\n",
+        ),
+        (
+            "go func() { defer func() { panic(fmt.Sprint(\"again \", recover())) }(); panic(\"one\") }(); select {}",
+            "",
+            "panic: one [recovered]\n\tpanic: again one\n",
+        ),
+        ("select {}", "", DEADLOCK),
+        ("go func() { select {} }(); select {}", "", DEADLOCK),
+        (
+            "go func() { time.Sleep(1000); fmt.Println(\"late\") }(); select {}",
+            "late\n",
+            DEADLOCK,
+        ),
+        (
+            "var f func(); go f(); select {}",
+            "",
+            "fatal error: go of nil func value\n",
+        ),
+        (
+            "go deep(1, nil); select {}",
+            "",
+            "fatal error: stack overflow\n",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "package main\nimport (\"fmt\"; \"time\")\n\
+             func deep(n int, s []int) int {{ t := append(s, n); return deep(n+1, t[:1]) + len(t) }}\n\
+             func main() {{ fmt.Println(\"before\"); time.Sleep(1)\n{code} }}\n"
+        );
+        let output = run_source(&format!("Goroutine{index}.go"), &source);
+        assert_eq!(text(&output.stderr), message, "{code}");
+        assert_eq!(text(&output.stdout), format!("before\n{printed}"), "{code}");
+        assert_eq!(output.status.code(), Some(2), "{code}");
+    }
+}
+
 /// Finds mistakes in programs with threads, and the same ones each time.
 #[test]
 #[ignore = "needs clang and the runtime library"]

@@ -200,16 +200,19 @@ impl Parser {
             return package.position.unsupported("packages other than `main`");
         }
         self.end_statement("")?;
+        let has = |keyword| {
+            let mut tokens = self.tokens.iter();
+            tokens.any(|token| token.kind == TokenKind::Keyword(keyword))
+        };
+        let (has_defer, has_go) = (has("defer"), has("go"));
         let mut file = File {
             imports: Vec::new(),
             constants: Vec::new(),
             variables: Vec::new(),
             types: Vec::new(),
             functions: Vec::new(),
-            has_defer: self
-                .tokens
-                .iter()
-                .any(|token| token.kind == TokenKind::Keyword("defer")),
+            has_defer,
+            has_go,
         };
         let mut may_import = true;
         while self.token().kind != TokenKind::End {
@@ -511,14 +514,20 @@ impl Parser {
             let is_pointer = self.eat("*");
             let is_generic = self.at_generic_type();
             let mut names = vec![self.name()?];
+            let mut type_name = names[0].text.clone();
+            if self.eat(".") {
+                // The field is called like the type, without the package.
+                names[0].text = self.name()?.text;
+                type_name = format!("{type_name}.{}", names[0].text);
+            }
             let is_literal = matches!(self.token().kind, TokenKind::Literal(_));
             let is_embedded =
                 is_pointer || is_literal || is_generic || self.at("}") || self.at_statement_end();
             let ty = if is_embedded {
                 let kind = if self.at("[") {
-                    TypeKind::Generic(names[0].text.clone(), Rc::new(self.type_arguments()?))
+                    TypeKind::Generic(type_name, Rc::new(self.type_arguments()?))
                 } else {
-                    TypeKind::Name(names[0].text.clone())
+                    TypeKind::Name(type_name)
                 };
                 let ty = Type {
                     position: names[0].position,
@@ -531,8 +540,8 @@ impl Parser {
                     ty
                 }
             } else {
-                if self.at(".") {
-                    return position.unsupported("types of packages");
+                if type_name.contains('.') {
+                    return self.unexpected("the end of the field");
                 }
                 while self.eat(",") {
                     names.push(self.name()?);
@@ -641,8 +650,9 @@ impl Parser {
             let Some(ty) = ty.clone() else {
                 return name.position.syntax("mixed named and unnamed parameters");
             };
-            let TypeKind::Name(text) = name.kind else {
-                return name.position.syntax("mixed named and unnamed parameters");
+            let text = match name.kind {
+                TypeKind::Name(text) if !text.contains('.') => text,
+                _ => return name.position.syntax("mixed named and unnamed parameters"),
             };
             let name = Some(Name {
                 text,
@@ -710,9 +720,9 @@ impl Parser {
         let position = self.position();
         let what = match self.token().kind {
             TokenKind::Identifier(_) => {
-                let name = self.name()?;
-                if self.at(".") {
-                    return position.unsupported("types of packages");
+                let mut name = self.name()?;
+                if self.eat(".") {
+                    name.text = format!("{}.{}", name.text, self.name()?.text);
                 }
                 let kind = if self.at("[") {
                     TypeKind::Generic(name.text, Rc::new(self.type_arguments()?))
@@ -830,14 +840,19 @@ impl Parser {
             }
             "return" => StatementKind::Return(self.expressions()?),
             "type" => StatementKind::Types(self.types()?),
-            "go" => return position.unsupported("goroutines"),
+            "go" => StatementKind::Go(self.expression()?),
+            "select" => {
+                self.expect("{")?;
+                if !self.eat("}") {
+                    return position.unsupported("`select` with cases");
+                }
+                StatementKind::Wait
+            }
             "defer" => {
                 self.has_defer = true;
                 StatementKind::Defer(self.expression()?)
             }
-            "goto" | "select" => {
-                return position.unsupported(format!("`{keyword}`"));
-            }
+            "goto" => return position.unsupported("`goto`"),
             _ => return position.syntax(format!("unexpected `{keyword}`, expected a statement")),
         };
         Ok(Statement { position, kind })
@@ -1432,6 +1447,10 @@ pub(crate) fn as_type(value: &Expression) -> Option<Type> {
     let position = value.position;
     let kind = match &value.kind {
         ExpressionKind::Name(name) => TypeKind::Name(name.clone()),
+        ExpressionKind::Select(package, name) => match &package.kind {
+            ExpressionKind::Name(package) => TypeKind::Name(format!("{package}.{name}")),
+            _ => return None,
+        },
         ExpressionKind::Type(ty) => return Some(ty.clone()),
         ExpressionKind::Group(inner) => return as_type(inner),
         ExpressionKind::Dereference(inner) => TypeKind::Pointer(Rc::new(as_type(inner)?)),

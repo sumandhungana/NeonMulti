@@ -106,6 +106,31 @@ pub const GO_HASH_FLOAT: RuntimeFunction = java("neon_go_hash_float", &[F64], I6
 /// Returns another number each time.
 pub const GO_RANDOM: RuntimeFunction = java("neon_go_random", &[], I64);
 
+/// Starts a goroutine, which calls [`THREAD_ENTRY`], given the object for the function that it runs.
+/// Ends the program if there is not enough memory.
+pub const GO_START: RuntimeFunction = procedure("neon_go_start", &[Ref]);
+
+/// Returns the object that the current goroutine was started with, or null for the first one.
+pub const GO_FUNCTION: RuntimeFunction = RuntimeFunction {
+    symbol: "neon_go_function",
+    parameters: &[],
+    result: Some(Ref),
+    may_collect: false,
+};
+
+/// Lets other goroutines continue if the current one has run for long enough.
+pub const GO_PAUSE: RuntimeFunction = waiting("neon_go_pause", &[], None);
+
+/// Lets other goroutines continue.
+pub const GO_YIELD: RuntimeFunction = waiting("neon_go_yield", &[], None);
+
+/// Lets other goroutines continue for some nanoseconds.
+pub const GO_SLEEP: RuntimeFunction = waiting("neon_go_sleep", &[I64], None);
+
+/// Lets other goroutines continue forever. Ends the program with exit code 2 once none can. Does
+/// not return.
+pub const GO_WAIT: RuntimeFunction = waiting("neon_go_wait", &[], None);
+
 /// Whether Go shows a character as it is in quotes, as 0 or 1.
 pub const GO_IS_PRINTABLE: RuntimeFunction = java("neon_go_is_printable", &[I32], I32);
 
@@ -449,6 +474,12 @@ pub const ALL: &[RuntimeFunction] = &[
     GO_HASH_BYTES,
     GO_HASH_FLOAT,
     GO_RANDOM,
+    GO_START,
+    GO_FUNCTION,
+    GO_PAUSE,
+    GO_YIELD,
+    GO_SLEEP,
+    GO_WAIT,
     GO_IS_PRINTABLE,
     GO_BOUNDS,
     GO_GROW,

@@ -5,6 +5,9 @@
 //! compiled code calls from its loops once [`neon_pause_flag`] is set. The references that
 //! a thread needs are kept for the garbage collector meanwhile.
 //!
+//! Goroutines are something else: they share one thread, as decided in ADR 21. A program has either
+//! of them. [`goroutines`] contains all functions for them.
+//!
 //! What belongs to a thread in one language, such as the calls for a stack trace, is up to the
 //! code that calls the functions here.
 
@@ -13,6 +16,7 @@
     reason = "shares a variable with compiled code and calls it"
 )]
 
+pub mod goroutines;
 mod turns;
 
 use std::ptr::NonNull;

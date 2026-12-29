@@ -1024,17 +1024,27 @@ impl Types {
         }
     }
 
+    /// Whether a type with this position belongs to the library.
+    pub(crate) fn is_from_library(&self, defined: usize) -> bool {
+        self.definitions[defined].is_library
+    }
+
     pub(crate) fn name(&self, ty: GoType) -> String {
         let index = match ty {
             GoType::Slice(index) | GoType::Array(index) => index,
             GoType::Pointer(index) => return format!("*{}", self.name(self.pointers[index])),
             GoType::Named(index) | GoType::Basic(index, _) => {
                 let definition = &self.definitions[index];
+                let name = if definition.is_library {
+                    definition.name.replacen('_', ".", 1)
+                } else {
+                    definition.name.clone()
+                };
                 return match &definition.origin {
-                    None => definition.name.clone(),
+                    None => name,
                     Some((_, types)) => {
                         let types: Vec<_> = types.iter().map(|&ty| self.name(ty)).collect();
-                        format!("{}[{}]", definition.name, types.join(","))
+                        format!("{name}[{}]", types.join(","))
                     }
                 };
             }

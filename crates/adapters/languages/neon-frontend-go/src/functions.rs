@@ -173,6 +173,10 @@ impl Checker<'_> {
                 }
                 _ => None,
             },
+            ast::ExpressionKind::Select(package, name) => match &package.kind {
+                ast::ExpressionKind::Name(package) => self.type_of_package(package, name)?,
+                _ => None,
+            },
             ast::ExpressionKind::Dereference(inner) => {
                 let target = self.as_type(inner)?;
                 target.map(|target| self.types.pointer(target))
@@ -200,8 +204,10 @@ impl Checker<'_> {
                 None => return self.unknown(name, position),
                 _ => {}
             },
-            ast::ExpressionKind::Select(base, name) if self.as_type(base)?.is_none() => {
-                if let Some(name) = self.format_function(source)? {
+            ast::ExpressionKind::Select(base, name)
+                if self.as_type(base)?.is_none() && self.as_type(source)?.is_none() =>
+            {
+                if let Some(name) = self.package_member(source)? {
                     let function = self.package_function(position, &name)?;
                     let signature = self.functions[function].clone();
                     return Ok(Some((Callee::Known(function), signature, Vec::new())));

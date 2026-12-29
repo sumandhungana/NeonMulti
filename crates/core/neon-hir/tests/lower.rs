@@ -48,6 +48,7 @@ fn function(
         locals: locals.collect(),
         result,
         is_traced: false,
+        is_uninterrupted: false,
         body,
     }
 }

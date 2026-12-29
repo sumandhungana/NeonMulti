@@ -459,7 +459,8 @@ fn reports_what_is_not_supported() {
             "types this large",
         ),
         ("var z struct{ a [1<<40]int }", "arrays this large"),
-        ("go f(1)", "goroutines"),
+        ("select { default: }", "`select` with cases"),
+        ("go copy(l, l)", "`copy`, `delete` and `clear` with `go`"),
         ("goto L", "`goto`"),
         ("x = min(1, 2)", "`min`"),
         ("_ = 2i", "complex numbers"),
@@ -1684,4 +1685,124 @@ fn rejects_wrong_maps_and_generic_code() {
             Err(error) => assert_eq!(error.message, message, "{declarations}"),
         }
     }
+}
+
+#[test]
+fn accepts_goroutines_and_what_they_need() {
+    for declarations in [
+        "func f() { go f(); go func() {}(); go func(a int) {}(1); go panic(1); go recover() }",
+        "func g() int { return 1 }; func f() { go g() }",
+        "type T struct{}; func (t *T) M() {}; func f() { var t T; go t.M(); g := t.M; go g() }",
+        "func F[T any](x T) {}; func f() { go F(3); go F[string](\"a\") }",
+        "func f() int { select {} }",
+        "func f() { for i := range 3 { go func() { defer f(); _ = i }() } }",
+        "import \"time\"; func f() { time.Sleep(3); time.Sleep(2 * time.Second); go time.Sleep(3) }",
+        "import \"time\"; func f(n int) { time.Sleep(time.Duration(n) * time.Second) }",
+        "import \"time\"; type T struct{ time.Duration }; func f() { t := T{3}; _ = t.Seconds() + t.Duration.Hours() }",
+        "import \"time\"; type T struct{ *time.Duration }; func f() { t := T{nil}; _ = t.Duration }",
+        "import \"time\"; func f(time.Duration) {}; func g(a, b time.Duration) time.Duration { f(3); return a + b }",
+        "import \"time\"; func f(x any) { switch x.(type) { case time.Duration: }; _ = x.(time.Duration) }",
+        "import \"time\"; func f() { _ = []time.Duration{1}; _ = [time.Microsecond]int{}; _ = (*time.Duration)(nil) }",
+        "import \"time\"; const c = 2 * time.Second; func f() { var i = int(c); _ = i; _ = time.Sleep }",
+        "import t \"time\"; func f() { t.Sleep(t.Second); g := t.Duration.String; _ = g(3) }",
+        "import \"runtime\"; func f() { runtime.Gosched(); go runtime.Gosched(); defer runtime.Gosched() }",
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        if let Err(error) = compile_file(&source) {
+            panic!("{declarations}: {}", error.message);
+        }
+    }
+}
+
+#[test]
+fn rejects_wrong_goroutines_and_uses_of_packages() {
+    for (declarations, message) in [
+        (
+            "func f() { go f }",
+            "expression in go must be function call",
+        ),
+        (
+            "func f() { go int(3) }",
+            "go needs a function call, not a conversion",
+        ),
+        (
+            "func f() { go len(\"a\") }",
+            "go discards the result of this function",
+        ),
+        ("func f(a int) { go f() }", "not enough arguments in call"),
+        (
+            "func f() { x := go f() }",
+            "unexpected `go`, expected an expression",
+        ),
+        (
+            "import \"time\"; func f() {}",
+            "\"time\" imported and not used",
+        ),
+        (
+            "import \"time\"; func f(n int) { time.Sleep(n) }",
+            "cannot use a value of type int as time.Duration in argument",
+        ),
+        (
+            "import \"time\"; func f(n int) { _ = n * time.Second }",
+            "mismatched types int and time.Duration for *",
+        ),
+        (
+            "import \"time\"; func f() { _ = time.Duration }",
+            "time.Duration (type) is not an expression",
+        ),
+        (
+            "import \"time\"; func f() { var x time.Second; _ = x }",
+            "time.Second is not a type",
+        ),
+        (
+            "import \"time\"; func f() { time := 3; var x time.Duration; _ = x }",
+            "time.Duration is not a type",
+        ),
+        (
+            "import \"time\"; func f() { var x time.Month; _ = x }",
+            "`time.Month`",
+        ),
+        ("import \"time\"; func f() { _ = time.Now() }", "`time.Now`"),
+        ("func f(d time.Duration) {}", "undefined: time"),
+        (
+            "import \"time\"; func f(time.Duration int) {}",
+            "mixed named and unnamed parameters",
+        ),
+        (
+            "import \"time\"; type T struct{ time.Duration int }",
+            "unexpected `int`, expected the end of the field",
+        ),
+        (
+            "import \"time\"; func (d time.Duration) X() {}",
+            "cannot define new methods on non-local type time.Duration",
+        ),
+        (
+            "import \"time\"; type D time.Duration; func f(d D) { _ = d.Seconds() }",
+            "Seconds undefined (type D has no field or method Seconds)",
+        ),
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        match compile_file(&source) {
+            Ok(_) => panic!("accepted {declarations}"),
+            Err(error) => assert_eq!(error.message, message, "{declarations}"),
+        }
+    }
+}
+
+/// Only loops of the program itself let other goroutines continue, and only if there are any.
+#[test]
+fn loops_let_goroutines_continue() {
+    let pauses = |start: &str| {
+        let source = format!(
+            "package main\nfunc f() {{}}\nfunc main() {{ {start}; m := map[int]int{{}}; for i := range 9 {{ m[i] = i }} }}"
+        );
+        let module = compile_file(&source).expect("source is valid").to_string();
+        let functions = module.split("\nfunction @").skip(1);
+        let functions =
+            functions.filter(|text| text.contains("runtime_call @neon_pause_requested"));
+        let names = functions.map(|text| text.split('(').next().unwrap_or_default().to_owned());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(pauses("f()"), Vec::<String>::new());
+    assert_eq!(pauses("go f()"), ["main.main"]);
 }

@@ -839,6 +839,9 @@ impl<'a, 's> FunctionLowering<'a, 's> {
         let Some(threads) = self.shared.program.threads else {
             return;
         };
+        if self.source.is_uninterrupted {
+            return;
+        }
         let signature = Signature::new([], Some(Type::I32));
         let callee = self.shared.runtime(&runtime::PAUSE_REQUESTED, signature);
         let arguments = Vec::new();

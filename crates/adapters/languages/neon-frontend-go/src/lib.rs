@@ -17,6 +17,7 @@ mod lexer;
 mod lists;
 mod maps;
 mod number;
+mod packages;
 mod panics;
 mod parser;
 mod places;

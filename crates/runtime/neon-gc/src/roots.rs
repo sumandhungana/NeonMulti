@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::layout::ROOT_CAPACITY;
 
@@ -49,7 +49,39 @@ pub(crate) fn roots() -> Vec<*mut u8> {
             references.map(|&address| std::ptr::with_exposed_provenance_mut::<u8>(address)),
         );
     }
+    if let Some(others) = OTHERS.get() {
+        others(&mut |address| roots.push(std::ptr::with_exposed_provenance_mut(address)));
+    }
     roots
+}
+
+/// Calls a function for each reference in a list that someone else keeps.
+pub type Others = fn(&mut dyn FnMut(usize));
+
+static OTHERS: OnceLock<Others> = OnceLock::new();
+
+/// Tells the collector about references that [`take_roots`] moved elsewhere. It calls the function
+/// at each collection. Only the first call counts.
+pub fn add_others(others: Others) {
+    let _ = OTHERS.set(others);
+}
+
+/// Moves the references in use to a list, so that another stack can have the place. Whoever keeps
+/// the list must tell the collector; see [`add_others`].
+pub fn take_roots(references: &mut Vec<usize>) {
+    references.clear();
+    references.extend(current().map(|reference| reference.expose_provenance()));
+    forget_roots();
+}
+
+/// Puts the references of a list back to where they were. No others may be in use.
+pub fn restore_roots(references: &[usize]) {
+    for (slot, &address) in neon_roots.iter().zip(references) {
+        let reference = std::ptr::with_exposed_provenance_mut(address);
+        slot.store(reference, Ordering::Relaxed);
+    }
+    let start = (&raw const neon_roots).cast_mut().cast::<Slot>();
+    neon_root_top.store(start.wrapping_add(references.len()), Ordering::Relaxed);
 }
 
 /// Keeps the references of the current thread elsewhere, so that another one can use the stack.
@@ -68,12 +100,7 @@ pub fn suspend_new(thread: u32, object: NonNull<u8>) {
 /// Puts the references of a thread back to where they were. The stack must be empty.
 pub fn resume(thread: u32) {
     let references = suspended().remove(&thread).unwrap_or_default();
-    for (slot, &address) in neon_roots.iter().zip(&references) {
-        let reference = std::ptr::with_exposed_provenance_mut(address);
-        slot.store(reference, Ordering::Relaxed);
-    }
-    let start = (&raw const neon_roots).cast_mut().cast::<Slot>();
-    neon_root_top.store(start.wrapping_add(references.len()), Ordering::Relaxed);
+    restore_roots(&references);
 }
 
 /// Removes all references of the current thread, at its end.

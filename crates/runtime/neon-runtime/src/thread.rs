@@ -13,6 +13,10 @@ pub(crate) fn set_entry(entry: Option<extern "C" fn()>) {
     *ENTRY.lock().unwrap_or_else(PoisonError::into_inner) = entry;
 }
 
+pub(crate) fn entry() -> Option<extern "C" fn()> {
+    *ENTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn id(number: i32) -> ThreadId {
     // There is no thread 0.
     ThreadId(u32::try_from(number).unwrap_or(0))
@@ -37,8 +41,7 @@ pub extern "C" fn neon_thread_pause() {
 /// `object` must be a managed object or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neon_thread_start(object: Reference, is_daemon: i32) -> i32 {
-    let entry = *ENTRY.lock().unwrap_or_else(PoisonError::into_inner);
-    let (Some(object), Some(entry)) = (object, entry) else {
+    let (Some(object), Some(entry)) = (object, entry()) else {
         return 0;
     };
     // SAFETY: guaranteed by the caller, and the function came from compiled code.

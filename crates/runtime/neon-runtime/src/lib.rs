@@ -13,6 +13,7 @@
 
 pub mod array;
 pub mod go;
+pub mod goroutine;
 pub mod java;
 pub mod math;
 pub mod thread;
@@ -251,6 +252,14 @@ mod tests {
         let _: unsafe extern "C" fn(Reference, i64, i64) -> i64 = go::neon_go_hash_bytes;
         let _: extern "C" fn(f64) -> i64 = go::neon_go_hash_float;
         let _: extern "C" fn() -> i64 = go::neon_go_random;
+        let _: unsafe extern "C" fn(Reference) = goroutine::neon_go_start;
+        let _: extern "C" fn() -> Reference = goroutine::neon_go_function;
+        let _: [extern "C" fn(); 3] = [
+            goroutine::neon_go_pause,
+            goroutine::neon_go_yield,
+            goroutine::neon_go_wait,
+        ];
+        let _: extern "C" fn(i64) = goroutine::neon_go_sleep;
         let _: extern "C" fn(i64, i64, i64) = go::neon_go_check_make;
         let _: unsafe extern "C" fn(Reference, i64, i64) -> i64 = go::neon_go_decode;
         let _: unsafe extern "C" fn(Reference, i64, i64) = neon_print_bytes;
@@ -376,6 +385,12 @@ mod tests {
                 ("neon_go_hash_bytes", &[Ref, I64, I64], Some(I64)),
                 ("neon_go_hash_float", &[F64], Some(I64)),
                 ("neon_go_random", &[], Some(I64)),
+                ("neon_go_start", &[Ref], None),
+                ("neon_go_function", &[], Some(Ref)),
+                ("neon_go_pause", &[], None),
+                ("neon_go_yield", &[], None),
+                ("neon_go_sleep", &[I64], None),
+                ("neon_go_wait", &[], None),
                 ("neon_go_is_printable", &[I32], Some(I32)),
                 ("neon_go_bounds", &[I32, I64, I64, I32], None),
                 ("neon_go_grow", &[I64, I64, I64, I32], Some(I64)),

@@ -1075,6 +1075,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: info.result.map(JavaType::nir),
             is_traced: false,
+            is_uninterrupted: false,
             body,
         }
     }
@@ -1200,6 +1201,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: Some(JavaType::String.nir()),
             is_traced: false,
+            is_uninterrupted: false,
             body,
         }
     }
@@ -1241,6 +1243,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: None,
             is_traced: false,
+            is_uninterrupted: false,
             body,
         }
     }
@@ -1292,6 +1295,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             locals: self.hir_locals,
             result: Some(JavaType::String.nir()),
             is_traced: false,
+            is_uninterrupted: false,
             body: vec![
                 hir::Statement::Switch(hir::Switch {
                     id,
