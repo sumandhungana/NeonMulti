@@ -20,6 +20,14 @@ pub extern "C" fn neon_go_print_f64(value: f64) {
     print(&format_float(value, value));
 }
 
+/// Implements `neon_abi::runtime::GO_PRINT_POINTER`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_go_print_pointer(object: Reference) {
+    // Objects do not move. Go's addresses look like this as well.
+    let address = object.map_or(0, |object| object.addr().get()) as u64;
+    print(&format!("0xc{:09x}", address & 0xf_ffff_ffff));
+}
+
 /// Implements `neon_abi::runtime::GO_PANIC`.
 ///
 /// # Safety

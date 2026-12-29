@@ -1,17 +1,21 @@
 //! The Go frontend: turns Go source code into HIR.
 //!
-//! It supports the first steps of `docs/go.md`: functions, numbers, strings, arrays, slices,
-//! exact constants, structured control flow and `fmt.Println`. Everything else is reported as an
+//! It supports the first steps of `docs/go.md`: functions, also as values, numbers, strings,
+//! arrays, slices, structures, pointers, methods, exact constants, structured control flow and
+//! `fmt.Println`. Everything else is reported as an
 //! error, never compiled to something approximate.
 
 mod ast;
 mod check;
 mod error;
+mod functions;
 mod helpers;
 mod lexer;
 mod lists;
 mod number;
 mod parser;
+mod places;
+mod selection;
 mod statements;
 mod types;
 mod values;

@@ -16,7 +16,18 @@ pub(crate) struct File {
     pub(crate) imports: Vec<Import>,
     pub(crate) constants: Vec<ConstantSpec>,
     pub(crate) variables: Vec<VariableSpec>,
+    pub(crate) types: Vec<TypeSpec>,
+    /// Functions and methods.
     pub(crate) functions: Vec<Function>,
+}
+
+/// `name type` or `name = type` within `type`.
+#[derive(Debug)]
+pub(crate) struct TypeSpec {
+    pub(crate) name: Name,
+    /// Whether it is another name for the same type.
+    pub(crate) is_alias: bool,
+    pub(crate) ty: Type,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +43,29 @@ pub(crate) enum TypeKind {
     Slice(Rc<Type>),
     /// `[length]element`, or `[...]element` without a length
     Array(Option<Rc<Expression>>, Rc<Type>),
+    /// `*target`
+    Pointer(Rc<Type>),
+    Function(Rc<Signature>),
+    Structure(Rc<Vec<Field>>),
+}
+
+/// Fields that are declared together.
+#[derive(Debug)]
+pub(crate) struct Field {
+    /// The name of an embedded field is that of its type.
+    pub(crate) names: Vec<Name>,
+    pub(crate) ty: Type,
+    pub(crate) is_embedded: bool,
+    pub(crate) tag: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Signature {
+    pub(crate) parameters: Vec<Parameter>,
+    /// Whether the last parameter takes any number of arguments. Its type is then that of a
+    /// slice.
+    pub(crate) is_variadic: bool,
+    pub(crate) results: Vec<Parameter>,
 }
 
 #[derive(Debug)]
@@ -42,14 +76,13 @@ pub(crate) struct Import {
     pub(crate) position: Position,
 }
 
+/// A function, method or function literal.
 #[derive(Debug)]
 pub(crate) struct Function {
+    /// `func` for a literal.
     pub(crate) name: Name,
-    pub(crate) parameters: Vec<Parameter>,
-    /// Whether the last parameter takes any number of arguments. Its type is then that of a
-    /// slice.
-    pub(crate) is_variadic: bool,
-    pub(crate) results: Vec<Parameter>,
+    pub(crate) receiver: Option<Parameter>,
+    pub(crate) signature: Signature,
     pub(crate) body: Vec<Statement>,
     /// Where the closing brace is.
     pub(crate) end: Position,
@@ -98,6 +131,7 @@ pub(crate) enum StatementKind {
     Expression(Expression),
     Constants(Vec<ConstantSpec>),
     Variables(Vec<VariableSpec>),
+    Types(Vec<TypeSpec>),
     /// `targets := values`
     Define(Vec<Expression>, Vec<Expression>),
     /// `targets = values`
@@ -185,6 +219,11 @@ pub(crate) enum ExpressionKind {
     Type(Type),
     /// `expression.name`
     Select(Box<Expression>, String),
+    /// `&variable`
+    Address(Box<Expression>),
+    /// `*pointer`, which can also be a type
+    Dereference(Box<Expression>),
+    Function(Box<Function>),
 }
 
 /// `key: value` in a composite literal

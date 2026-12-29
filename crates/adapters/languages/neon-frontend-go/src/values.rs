@@ -13,8 +13,9 @@ use crate::check::{Checker, Entity, Reference, Result, location};
 use crate::error::Position;
 use crate::lists::{compare, null, with_statements};
 use crate::number::{BitOp, Number};
+use crate::places::{Located, object_operand};
 use crate::statements::{runtime_call, text_arguments};
-use crate::types::{GoType, Unrepresentable, Value};
+use crate::types::{Field, GoType, Signature, Unrepresentable, Value};
 
 /// The most bits of an integer constant without a type, as in Go's own compiler.
 const MAXIMUM_BITS: usize = 512;
@@ -42,6 +43,8 @@ pub(crate) enum OperandKind {
     Value(hir::Expression),
     /// The parts of a value of another type. `nil` without a type has none.
     Parts(Vec<hir::Expression>),
+    /// A structure, by the reference to its object.
+    Object(hir::Expression),
     /// A value of an untyped type.
     Untyped(Untyped),
 }
@@ -111,9 +114,10 @@ pub(crate) fn value_of(operand: Operand) -> hir::Expression {
         OperandKind::Constant(Value::Bool(value)) => Constant::Bool(value),
         OperandKind::Constant(Value::Number(number)) => operand.ty.constant(&number),
         // The callers have excluded these.
-        OperandKind::Constant(Value::Text(_)) | OperandKind::Untyped(_) | OperandKind::Parts(_) => {
-            Constant::Bool(false)
-        }
+        OperandKind::Constant(Value::Text(_))
+        | OperandKind::Untyped(_)
+        | OperandKind::Parts(_)
+        | OperandKind::Object(_) => Constant::Bool(false),
     };
     expression(
         operand.position,
@@ -148,7 +152,7 @@ pub(crate) fn convert(
     context: &str,
 ) -> Result<Operand> {
     let position = operand.position;
-    if let (GoType::Nil, GoType::Slice(_)) = (operand.ty, ty) {
+    if operand.ty == GoType::Nil && checker.types.has_nil(ty) {
         let parts = checker.zero(ty);
         return Ok(Operand::new(position, ty, OperandKind::Parts(parts)));
     }
@@ -180,8 +184,14 @@ impl Checker<'_> {
         ty: GoType,
         context: &str,
     ) -> Result<Operand> {
-        if operand.ty == ty {
-            return Ok(operand);
+        let from = operand.ty;
+        let is_free = matches!(from, GoType::UntypedBool | GoType::UntypedString);
+        let is_same = from == ty
+            || is_free && from.basic() == ty.basic()
+            || !(from.has_name() && ty.has_name())
+                && self.types.underlying(from) == self.types.underlying(ty);
+        if is_same {
+            return Ok(Operand { ty, ..operand });
         }
         convert(self, operand, ty, context)
     }
@@ -207,7 +217,7 @@ impl Checker<'_> {
                         let number = i64::from(u32::from(*character)).into();
                         (GoType::UntypedRune, Value::Number(number))
                     }
-                    Literal::Text(text) => (GoType::String, Value::Text(text.clone())),
+                    Literal::Text(text) => (GoType::UntypedString, Value::Text(text.clone())),
                 };
                 Ok(Operand::constant(position, ty, value))
             }
@@ -230,10 +240,20 @@ impl Checker<'_> {
             }
             ast::ExpressionKind::Composite(ty, elements) => self.composite(position, ty, elements),
             ast::ExpressionKind::Type(_) => position.semantic("a type is not an expression"),
-            ast::ExpressionKind::Select(..) => match self.format_function(source)? {
-                Some(_) => position.unsupported("functions as values"),
-                None => position.unsupported("fields and methods"),
+            ast::ExpressionKind::Select(base, name) => match self.format_function(source)? {
+                Some(_) => position.unsupported("functions of `fmt` as values"),
+                None => self.select_expression(position, base, name),
             },
+            ast::ExpressionKind::Address(target) => self.address_expression(position, target),
+            ast::ExpressionKind::Dereference(pointer) => {
+                let pointer = self.expression(pointer)?;
+                let mut output = Vec::new();
+                let place = self.pointee(position, pointer, &mut output)?;
+                let value = self.load(&place, &mut output);
+                let value = Operand { position, ..value };
+                Ok(self.with_effects(output, value))
+            }
+            ast::ExpressionKind::Function(function) => self.literal(function),
         }
     }
 
@@ -252,12 +272,28 @@ impl Checker<'_> {
                 None => position.semantic("cannot use iota outside constant declaration"),
             },
             Some(Entity::Variable(local, ty)) => {
-                self.frame.unused.remove(&local);
+                self.mark_used(local);
                 let parts = self.local_parts(local, ty);
                 Ok(self.variable(position, ty, parts))
             }
+            Some(Entity::Boxed(local, ty)) => {
+                self.mark_used(local);
+                let place = self.boxed_place(local, ty);
+                let mut output = Vec::new();
+                let value = self.load(&place, &mut output);
+                let value = Operand { position, ..value };
+                Ok(self.with_effects(output, value))
+            }
             Some(Entity::PackageVariable(index)) => {
                 let (ty, global) = self.used_package_variable(index, position)?;
+                if self.types.fields(ty).is_some() {
+                    let object = self.types.pointer_type(ty);
+                    let object = expression(position, object, ExpressionKind::Global(global));
+                    return Ok(Operand {
+                        position,
+                        ..object_operand(ty, object)
+                    });
+                }
                 let parts = self.global_parts(global, ty);
                 Ok(self.variable(position, ty, parts))
             }
@@ -266,8 +302,10 @@ impl Checker<'_> {
                 GoType::Nil,
                 OperandKind::Parts(Vec::new()),
             )),
-            Some(Entity::Type(_)) => position.semantic(format!("{name} is not an expression")),
-            Some(Entity::Function(_)) => position.unsupported("functions as values"),
+            Some(Entity::Type(_) | Entity::PackageType(_)) => {
+                position.semantic(format!("{name} is not an expression"))
+            }
+            Some(Entity::Function(index)) => Ok(self.function_value(position, index)),
             Some(Entity::Format(_)) => {
                 position.semantic(format!("use of package {name} without selector"))
             }
@@ -283,6 +321,55 @@ impl Checker<'_> {
             position,
             is_addressable: true,
             ..self.operand(ty, parts)
+        }
+    }
+
+    /// Evaluates statements before a value.
+    pub(crate) fn with_effects(
+        &mut self,
+        statements: Vec<hir::Statement>,
+        mut operand: Operand,
+    ) -> Operand {
+        if statements.is_empty() {
+            return operand;
+        }
+        operand.kind = match operand.kind {
+            OperandKind::Value(value) => OperandKind::Value(with_statements(statements, value)),
+            OperandKind::Object(value) => OperandKind::Object(with_statements(statements, value)),
+            OperandKind::Parts(parts) => OperandKind::Parts(Self::bundle(statements, parts)),
+            // Constants have no effects.
+            kind => kind,
+        };
+        operand
+    }
+
+    /// Checks `&target`.
+    fn address_expression(
+        &mut self,
+        position: Position,
+        target: &ast::Expression,
+    ) -> Result<Operand> {
+        let mut literal = target;
+        while let ast::ExpressionKind::Group(inner) = &literal.kind {
+            literal = inner;
+        }
+        if let ast::ExpressionKind::Composite(..) = &literal.kind {
+            let value = self.expression(literal)?;
+            return Ok(self.new_pointer(position, value));
+        }
+        let mut output = Vec::new();
+        match self.located(literal, &mut output)? {
+            Located::Place(place) => {
+                let ty = self.place_type(&place).unwrap_or(GoType::Nil);
+                let pointer = self.address(&place, &mut output);
+                let parts = Self::bundle(output, vec![pointer]);
+                let ty = self.types.pointer(ty);
+                Ok(self.operand_at(position, ty, parts))
+            }
+            Located::Value(value) => {
+                let ty = self.types.name(value.ty);
+                position.semantic(format!("cannot take address of a value of type {ty}"))
+            }
         }
     }
 
@@ -320,24 +407,6 @@ impl Checker<'_> {
         }
     }
 
-    /// Returns the position of a function of the program, if the expression is one.
-    pub(crate) fn called_function(&mut self, callee: &ast::Expression) -> Result<Option<usize>> {
-        match &callee.kind {
-            ast::ExpressionKind::Group(inner) => self.called_function(inner),
-            ast::ExpressionKind::Name(name) => match self.lookup(name) {
-                Some(Entity::Function(index)) => {
-                    if !callee.position.is_library {
-                        self.references.insert(Reference::Function(index));
-                    }
-                    Ok(Some(index))
-                }
-                Some(_) => Ok(None),
-                None => self.unknown(name, callee.position),
-            },
-            _ => Ok(None),
-        }
-    }
-
     /// Checks several values. A call that returns several can stand for all of them.
     pub(crate) fn operands(&mut self, sources: &[ast::Expression]) -> Result<Vec<Operand>> {
         if let [source] = sources {
@@ -346,14 +415,19 @@ impl Checker<'_> {
                 call = inner;
             }
             if let ast::ExpressionKind::Call(callee, arguments, is_spread) = &call.kind
-                && let Some(index) = self.called_function(callee)?
-                && self.functions[index].results.len() > 1
+                && self.format_function(callee)?.is_none()
             {
                 let position = source.position;
-                let code = self.nested(position, |checker| {
-                    checker.call(position, index, arguments, *is_spread)
+                let call = self.nested(position, |checker| {
+                    checker.function_call(position, callee, arguments, *is_spread)
                 })?;
-                return Ok(self.results(position, index, code));
+                if let Some((types, call)) = call {
+                    let results = self.results(position, &types, call);
+                    if results.is_empty() {
+                        return position.semantic("a call without a value is used as value");
+                    }
+                    return Ok(results);
+                }
             }
         }
         sources
@@ -362,17 +436,20 @@ impl Checker<'_> {
             .collect()
     }
 
-    /// Checks a call of a function of the program.
-    pub(crate) fn call(
+    /// Checks the arguments of a call and returns all of their parts.
+    pub(crate) fn arguments(
         &mut self,
         position: Position,
-        index: usize,
+        signature: &Signature,
         arguments: &[ast::Expression],
         is_spread: bool,
-    ) -> Result<hir::Expression> {
-        let mut arguments = self.operands(arguments)?;
-        let signature = self.functions[index].clone();
-        let mut types = signature.parameters;
+    ) -> Result<Vec<hir::Expression>> {
+        let mut arguments = if arguments.is_empty() {
+            Vec::new()
+        } else {
+            self.operands(arguments)?
+        };
+        let mut types = signature.parameters.clone();
         let count = types.len();
         if is_spread && !signature.is_variadic {
             return position.semantic("have (...) but the function is not variadic");
@@ -413,7 +490,7 @@ impl Checker<'_> {
                 parts.extend(self.new_list(ty, element, length, values));
             }
         }
-        Ok(self.invoke(position, index, parts))
+        Ok(parts)
     }
 
     /// Creates a call with the parts of all arguments. Its value is the first part of the first
@@ -437,15 +514,14 @@ impl Checker<'_> {
     pub(crate) fn results(
         &mut self,
         position: Position,
-        index: usize,
+        types: &[GoType],
         call: hir::Expression,
     ) -> Vec<Operand> {
-        let types = self.functions[index].results.clone();
         let mut statements = Vec::new();
         let mut call = Some(call);
         let mut count = 0;
         let mut results = Vec::new();
-        for ty in types {
+        for &ty in types {
             let mut parts = Vec::new();
             for ty in self.types.parts(ty) {
                 let part = call.take().unwrap_or_else(|| {
@@ -488,9 +564,8 @@ impl Checker<'_> {
         if self.format_function(callee)?.is_some() {
             return position.unsupported("using the results of functions of `fmt`");
         }
-        if let Some(index) = self.called_function(callee)? {
-            let call = self.call(position, index, arguments, is_spread)?;
-            let mut results = self.results(position, index, call);
+        if let Some((types, call)) = self.function_call(position, callee, arguments, is_spread)? {
+            let mut results = self.results(position, &types, call);
             return match (results.pop(), results.is_empty()) {
                 (Some(result), true) => Ok(result),
                 (Some(_), false) => {
@@ -503,16 +578,13 @@ impl Checker<'_> {
         while let ast::ExpressionKind::Group(inner) = &function.kind {
             function = inner;
         }
-        let ty = match &function.kind {
-            ast::ExpressionKind::Type(ty) => self.ty(ty)?,
-            ast::ExpressionKind::Name(name) => match self.lookup(name) {
-                Some(Entity::Type(ty)) => ty,
-                Some(Entity::Builtin(builtin)) => {
-                    return self.builtin(position, builtin, arguments, is_spread);
-                }
-                _ => return self.not_callable(callee),
-            },
-            _ => return self.not_callable(callee),
+        if let ast::ExpressionKind::Name(name) = &function.kind
+            && let Some(Entity::Builtin(builtin)) = self.lookup(name)
+        {
+            return self.builtin(position, builtin, arguments, is_spread);
+        }
+        let Some(ty) = self.as_type(function)? else {
+            return position.semantic("cannot call this expression");
         };
         let ([argument], false) = (arguments, is_spread) else {
             return position.semantic("a conversion needs exactly one argument");
@@ -521,20 +593,25 @@ impl Checker<'_> {
         self.conversion(position, argument, ty)
     }
 
-    fn not_callable<T>(&mut self, callee: &ast::Expression) -> Result<T> {
-        let ty = self.expression(callee)?.ty;
-        let ty = self.types.name(ty);
-        let position = callee.position;
-        position.semantic(format!("cannot call a value of type {ty}"))
-    }
-
     /// Converts a value to a type explicitly.
     fn conversion(&mut self, position: Position, operand: Operand, ty: GoType) -> Result<Operand> {
         let from = operand.ty;
         if from == ty {
             // The result does not belong to a variable any more.
             let kind = match operand.kind {
-                OperandKind::Parts(_) => OperandKind::Parts(self.by_value(operand)),
+                OperandKind::Parts(_) | OperandKind::Object(_) => {
+                    OperandKind::Parts(self.by_value(operand))
+                }
+                kind => kind,
+            };
+            return Ok(Operand::new(position, ty, kind));
+        }
+        if self.have_same_values(from, ty) {
+            // Only the type changes.
+            let kind = match operand.kind {
+                OperandKind::Parts(_) | OperandKind::Object(_) => {
+                    OperandKind::Parts(self.by_value(operand))
+                }
                 kind => kind,
             };
             return Ok(Operand::new(position, ty, kind));
@@ -562,13 +639,41 @@ impl Checker<'_> {
         Ok(Operand::value(position, ty, cast(value, from, ty)))
     }
 
+    /// Whether a conversion between two types changes nothing about the value.
+    fn have_same_values(&self, from: GoType, to: GoType) -> bool {
+        let same = |from, to| {
+            let (from, to) = (self.types.underlying(from), self.types.underlying(to));
+            let is_same = |fields: (&Field, &Field)| {
+                let (from, to) = fields;
+                (&from.name, from.ty, from.is_embedded) == (&to.name, to.ty, to.is_embedded)
+            };
+            from == to
+                || match (self.types.fields(from), self.types.fields(to)) {
+                    // Only tags may differ.
+                    (Some(from), Some(to)) => {
+                        from.len() == to.len() && from.iter().zip(to).all(is_same)
+                    }
+                    _ => false,
+                }
+        };
+        // Objects for structures with other tags have another type.
+        let has_same_target = || match (from, to) {
+            (GoType::Pointer(_), GoType::Pointer(_)) => {
+                let target = |ty| self.types.target(ty).map(|ty| self.types.underlying(ty));
+                target(from) == target(to)
+            }
+            _ => false,
+        };
+        from != GoType::Nil && (same(from, to) || has_same_target())
+    }
+
     // Operators
 
     fn unary(&mut self, position: Position, op: UnaryOp, operand: Operand) -> Result<Operand> {
         let ty = operand.ty;
         let is_defined = match op {
             UnaryOp::Plus | UnaryOp::Negate => ty.is_numeric(),
-            UnaryOp::Not => ty == GoType::Bool,
+            UnaryOp::Not => ty.basic() == GoType::Bool,
             UnaryOp::Complement => ty.is_integer(),
         };
         if !is_defined {
@@ -614,7 +719,9 @@ impl Checker<'_> {
                 Ok(Operand::value(position, ty, value))
             }
             // No operator is defined on strings.
-            OperandKind::Constant(Value::Text(_)) | OperandKind::Parts(_) => Ok(operand),
+            OperandKind::Constant(Value::Text(_))
+            | OperandKind::Parts(_)
+            | OperandKind::Object(_) => Ok(operand),
         }
     }
 
@@ -642,7 +749,17 @@ impl Checker<'_> {
             }
             _ => {}
         }
-        if let (GoType::Slice(_), GoType::Nil) | (GoType::Nil, GoType::Slice(_)) = (lhs.ty, rhs.ty)
+        // Other constants and comparisons take the type of the other operand as well.
+        let is_free = |ty| matches!(ty, GoType::UntypedBool | GoType::UntypedString);
+        if lhs.ty.basic() == rhs.ty.basic() {
+            if is_free(lhs.ty) {
+                lhs.ty = rhs.ty;
+            } else if is_free(rhs.ty) {
+                rhs.ty = lhs.ty;
+            }
+        }
+        let is_nil = [lhs.ty, rhs.ty].map(|ty| ty == GoType::Nil);
+        if (is_nil[0] && self.types.has_nil(rhs.ty) || is_nil[1] && self.types.has_nil(lhs.ty))
             && matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
         {
             let list = if lhs.ty == GoType::Nil { rhs } else { lhs };
@@ -654,7 +771,15 @@ impl Checker<'_> {
             };
             let null = null(array.ty.unwrap_or(Type::Ptr));
             let value = compare(predicate, array, null);
-            return Ok(Operand::value(position, GoType::Bool, value));
+            return Ok(Operand::value(position, GoType::UntypedBool, value));
+        }
+        // Values can be compared if one could be assigned to the other.
+        if op.is_comparison()
+            && lhs.ty != rhs.ty
+            && !(lhs.ty.has_name() && rhs.ty.has_name())
+            && self.types.underlying(lhs.ty) == self.types.underlying(rhs.ty)
+        {
+            rhs.ty = lhs.ty;
         }
         let ty = lhs.ty;
         if ty != rhs.ty {
@@ -664,10 +789,10 @@ impl Checker<'_> {
         }
         let is_defined = match op {
             BinaryOp::Equal | BinaryOp::NotEqual => self.types.is_comparable(ty),
-            BinaryOp::And | BinaryOp::Or => ty == GoType::Bool,
-            BinaryOp::Add => ty.is_numeric() || ty == GoType::String,
+            BinaryOp::And | BinaryOp::Or => ty.basic() == GoType::Bool,
+            BinaryOp::Add => ty.is_numeric() || ty.basic() == GoType::String,
             BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => ty.is_numeric(),
-            _ if op.is_comparison() => ty.is_numeric() || ty == GoType::String,
+            _ if op.is_comparison() => ty.is_numeric() || ty.basic() == GoType::String,
             _ => ty.is_integer(),
         };
         if !is_defined {
@@ -685,10 +810,9 @@ impl Checker<'_> {
         if let (OperandKind::Constant(lhs), OperandKind::Constant(rhs)) = (&lhs.kind, &rhs.kind) {
             return fold(position, op, ty, lhs, rhs);
         }
-        match ty {
-            GoType::String => return Ok(self.text_binary(position, op, lhs, rhs)),
-            GoType::Array(_) => return Ok(self.array_binary(position, op, lhs, rhs)),
-            _ => {}
+        if !ty.is_scalar() {
+            let value = self.typed_binary(op, ty, lhs, rhs);
+            return Ok(Operand { position, ..value });
         }
         if ty.is_untyped() {
             if op.is_comparison() {
@@ -711,7 +835,11 @@ impl Checker<'_> {
             });
         }
         let value = binary_value(position, op, ty, value_of(lhs), value_of(rhs));
-        let ty = if op.is_comparison() { GoType::Bool } else { ty };
+        let ty = if op.is_comparison() {
+            GoType::UntypedBool
+        } else {
+            ty
+        };
         Ok(Operand::value(position, ty, value))
     }
 
@@ -883,7 +1011,7 @@ pub(crate) fn panic(
     ]
 }
 
-fn panic_with(position: Position, message: &str) -> Vec<hir::Statement> {
+pub(crate) fn panic_with(position: Position, message: &str) -> Vec<hir::Statement> {
     let arguments = text_arguments(message.as_bytes());
     panic(position, &runtime::GO_PANIC, arguments)
 }
@@ -1042,7 +1170,7 @@ fn fold(position: Position, op: BinaryOp, ty: GoType, lhs: &Value, rhs: &Value) 
         };
         return Ok(Operand::constant(
             position,
-            GoType::Bool,
+            GoType::UntypedBool,
             Value::Bool(result),
         ));
     }

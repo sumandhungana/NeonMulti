@@ -671,10 +671,30 @@ fn panics_end_go_programs() {
             "make([]int, 2, zero)",
             "makeslice: cap out of range",
         ),
+        (
+            "PanicField",
+            "(*struct{ a, b int })(nil).b",
+            "invalid memory address or nil pointer dereference",
+        ),
+        (
+            "PanicPointer",
+            "*(*int)(nil)",
+            "invalid memory address or nil pointer dereference",
+        ),
+        (
+            "PanicFunction",
+            "(func() int)(nil)()",
+            "invalid memory address or nil pointer dereference",
+        ),
+        (
+            "PanicElement",
+            "[]struct{ a int }{{1}}[zero+1].a",
+            "index out of range [1] with length 1",
+        ),
     ] {
         let source = format!(
             "package main\nimport \"fmt\"\nfunc main() {{\n\tzero := 0\n\
-             \tarray := [3]int{{}}\n\tlist := make([]int, 3, 4)\n\t_, _ = list, array\n\
+             \tarray := [3]int{{}}\n\tlist := make([]int, 3, 4)\n\t_, _, _ = zero, list, array\n\
              \tfmt.Println(\"before\")\n\tfmt.Println(\"never\", {code})\n}}\n"
         );
         let output = run_source(&format!("{name}.go"), &source);

@@ -8,13 +8,14 @@
 use neon_abi::runtime;
 use neon_hir as hir;
 use neon_hir::{ExpressionKind, GlobalIndex, LocalId};
-use neon_nir::{BinaryOp as Nir, Constant, ConvertOp, FieldIndex, IntPredicate, Type};
+use neon_nir::{BinaryOp as Nir, Constant, ConvertOp, FieldIndex, HeapTypeId, IntPredicate, Type};
 
 use crate::ast::{self, BinaryOp, ElementValue};
 use crate::check::{Builtin, Checker, Entity, Result, constant};
 use crate::error::Position;
 use crate::helpers::{Helper, assign, binary};
 use crate::number::Number;
+use crate::places::object_operand;
 use crate::statements::runtime_call;
 use crate::types::{GoType, Value};
 use crate::values::{Operand, OperandKind, convert, panic, value_of};
@@ -26,46 +27,14 @@ const MINIMUM_COPIED: usize = 8;
 const MAXIMUM_LITERAL: i64 = 1 << 32;
 
 /// An array and the position of the first element that is meant.
-type Start = (hir::Expression, hir::Expression);
+pub(crate) type Start = (hir::Expression, hir::Expression);
 
 /// An index, or a bound of a slice.
-struct Index {
+pub(crate) struct Index {
     /// An `i64`.
-    value: hir::Expression,
-    is_unsigned: bool,
+    pub(crate) value: hir::Expression,
+    pub(crate) is_unsigned: bool,
     constant: Option<i64>,
-}
-
-/// Somewhere to store a value.
-#[derive(Clone)]
-pub(crate) enum Place {
-    Blank,
-    Variable(LocalId, GoType),
-    Global(GlobalIndex, GoType),
-    /// An element whose index has not been compared to the length yet. No part has effects.
-    Element(Box<ElementPlace>),
-}
-
-#[derive(Clone)]
-pub(crate) struct ElementPlace {
-    position: Position,
-    array: hir::Expression,
-    start: hir::Expression,
-    length: hir::Expression,
-    index: hir::Expression,
-    is_unsigned: bool,
-    ty: GoType,
-}
-
-impl Place {
-    /// The type of the values that can be stored, or `None` for any.
-    pub(crate) fn ty(&self) -> Option<GoType> {
-        match self {
-            Self::Blank => None,
-            Self::Variable(_, ty) | Self::Global(_, ty) => Some(*ty),
-            Self::Element(element) => Some(element.ty),
-        }
-    }
 }
 
 impl Checker<'_> {
@@ -86,7 +55,12 @@ impl Checker<'_> {
         }
     }
 
-    fn operand_at(&self, position: Position, ty: GoType, parts: Vec<hir::Expression>) -> Operand {
+    pub(crate) fn operand_at(
+        &self,
+        position: Position,
+        ty: GoType,
+        parts: Vec<hir::Expression>,
+    ) -> Operand {
         Operand {
             position,
             ..self.operand(ty, parts)
@@ -97,6 +71,12 @@ impl Checker<'_> {
     pub(crate) fn parts_of(&mut self, operand: Operand) -> Vec<hir::Expression> {
         match operand.kind {
             OperandKind::Parts(parts) => parts,
+            OperandKind::Object(object) => {
+                let mut output = Vec::new();
+                let object = self.keep(object, &mut output);
+                let parts = self.object_parts(&object, operand.ty, &mut output);
+                Self::bundle(output, parts)
+            }
             OperandKind::Constant(Value::Text(text)) => {
                 let array = self.types.array_of(GoType::Uint8);
                 let length = int(text.len() as i64);
@@ -136,11 +116,31 @@ impl Checker<'_> {
 
     /// The parts of the zero value of a type.
     pub(crate) fn zero(&mut self, ty: GoType) -> Vec<hir::Expression> {
-        if let (Some(length), Some(element)) = (self.types.length(ty), self.types.element(ty)) {
-            return vec![self.new_array(element, int(length))];
+        let mut parts = Vec::new();
+        for leaf in self.types.leaves(ty) {
+            if let (Some(length), Some(element)) =
+                (self.types.length(leaf), self.types.element(leaf))
+            {
+                parts.push(self.new_array(element, int(length)));
+                continue;
+            }
+            let types = self.types.parts(leaf).into_iter();
+            parts.extend(types.map(|ty| constant(zero_constant(ty))));
         }
-        let types = self.types.parts(ty).into_iter();
-        types.map(|ty| constant(zero_constant(ty))).collect()
+        if parts.iter().filter(|part| !is_constant(part)).count() > 1 {
+            // Only the first part may have effects.
+            let mut output = Vec::new();
+            let kept = parts.into_iter().map(|part| self.keep(part, &mut output));
+            let kept = kept.collect();
+            return Self::bundle(output, kept);
+        }
+        if let Some(created) = parts.iter().skip(1).position(|part| !is_constant(part)) {
+            let mut output = Vec::new();
+            let part = std::mem::replace(&mut parts[created + 1], int(0));
+            parts[created + 1] = self.keep(part, &mut output);
+            return Self::bundle(output, parts);
+        }
+        parts
     }
 
     /// Creates an array of NIR whose elements are zero values.
@@ -189,29 +189,42 @@ impl Checker<'_> {
         parts
     }
 
-    /// Returns the parts of a value that can be stored. An array that belongs to a variable is
+    /// Returns the parts of a value that can be stored. Arrays that belong to a variable are
     /// copied.
     pub(crate) fn by_value(&mut self, operand: Operand) -> Vec<hir::Expression> {
         let ty = operand.ty;
-        let is_copied = operand.is_addressable;
+        let is_copied = operand.is_addressable && self.types.is_compound(ty);
         let parts = self.parts_of(operand);
-        let (true, Some(length), Some(element)) =
-            (is_copied, self.types.length(ty), self.types.element(ty))
-        else {
-            return parts;
+        let leaves = if is_copied {
+            self.types.leaves(ty)
+        } else {
+            Vec::new()
         };
+        if !leaves.iter().any(|&leaf| self.types.length(leaf).is_some()) {
+            return parts;
+        }
         let mut output = Vec::new();
-        let source = self.settle(parts, &mut output).swap_remove(0);
-        let target = self.zero(ty).swap_remove(0);
-        let target = self.keep(target, &mut output);
-        self.move_elements(
-            element,
-            (target.clone(), int(0)),
-            (source, int(0)),
-            int(length),
-            &mut output,
-        );
-        Self::bundle(output, vec![target])
+        let mut parts = self.settle(parts, &mut output);
+        let mut next = 0;
+        for leaf in leaves {
+            let count = self.types.parts_count(leaf);
+            if let (Some(length), Some(element)) =
+                (self.types.length(leaf), self.types.element(leaf))
+            {
+                let target = self.zero(leaf).swap_remove(0);
+                let target = self.keep(target, &mut output);
+                let source = std::mem::replace(&mut parts[next], target.clone());
+                self.move_elements(
+                    element,
+                    (target, int(0)),
+                    (source, int(0)),
+                    int(length),
+                    &mut output,
+                );
+            }
+            next += count;
+        }
+        Self::bundle(output, parts)
     }
 
     /// Evaluates a value now. The result does not change if the program changes variables.
@@ -257,10 +270,14 @@ impl Checker<'_> {
         if self.types.length(ty).is_some() {
             return vec![self.inner(array, index, ty, output)];
         }
+        if self.types.fields(ty).is_some() {
+            let object = self.inner(array, index, ty, output);
+            return self.object_parts(&object, ty, output);
+        }
         let stored = self.types.stored(ty);
         let get = ExpressionKind::ArrayGet(Box::new(array), Box::new(index));
         let get = make(stored, get);
-        if ty.is_scalar() {
+        if self.types.element(ty).is_none() {
             return vec![get];
         }
         let object = self.keep(get, output);
@@ -287,7 +304,7 @@ impl Checker<'_> {
 
     /// Stores a value in an array. The conditions for [`element`](Self::element) apply. If the
     /// array is new, nothing else refers to its elements yet.
-    fn store_element(
+    pub(crate) fn store_element(
         &mut self,
         (array, index): Start,
         ty: GoType,
@@ -311,8 +328,15 @@ impl Checker<'_> {
             );
             return;
         }
+        if self.types.fields(ty).is_some() && !is_new {
+            let object = self.inner(array, index, ty, output);
+            self.store_object(&object, ty, parts, output);
+            return;
+        }
         let stored = self.types.stored(ty);
-        let value = if parts.len() == 1 {
+        let value = if self.types.fields(ty).is_some() {
+            self.new_object(ty, parts, output)
+        } else if parts.len() == 1 {
             parts.swap_remove(0)
         } else {
             let object = ExpressionKind::NewObject(self.types.box_of(ty));
@@ -343,7 +367,7 @@ impl Checker<'_> {
         output: &mut Vec<hir::Statement>,
     ) {
         let mut arguments = vec![target, target_start, source, source_start, count];
-        let call = if self.types.length(element).is_some() {
+        let call = if self.types.is_compound(element) {
             ExpressionKind::Call(self.helper(Helper::Move(element)), arguments)
         } else {
             let any = Type::Ref(self.types.any_array());
@@ -357,68 +381,8 @@ impl Checker<'_> {
         output.push(statement(call));
     }
 
-    // Places
-
-    /// Finds out where an assignment stores its value. That does not count as using a variable,
-    /// unless its old value is used as well.
-    pub(crate) fn place(
-        &mut self,
-        target: &ast::Expression,
-        is_used: bool,
-        output: &mut Vec<hir::Statement>,
-    ) -> Result<Place> {
-        let position = target.position;
-        match &target.kind {
-            ast::ExpressionKind::Group(inner) => self.place(inner, is_used, output),
-            ast::ExpressionKind::Name(name) if name == "_" && !is_used => Ok(Place::Blank),
-            ast::ExpressionKind::Name(name) => match self.lookup(name) {
-                Some(Entity::Variable(local, ty)) => {
-                    if is_used {
-                        self.frame.unused.remove(&local);
-                    }
-                    Ok(Place::Variable(local, ty))
-                }
-                Some(Entity::PackageVariable(index)) => {
-                    let (ty, global) = self.used_package_variable(index, position)?;
-                    Ok(Place::Global(global, ty))
-                }
-                Some(_) => position.semantic(format!("cannot assign to {name}")),
-                None => self.unknown(name, position),
-            },
-            ast::ExpressionKind::Index(list, index) => {
-                let list = self.expression(list)?;
-                let ty = list.ty;
-                let is_assignable = match ty {
-                    GoType::Slice(_) => true,
-                    GoType::Array(_) => list.is_addressable,
-                    _ => false,
-                };
-                let Some(element) = self.types.element(ty).filter(|_| is_assignable) else {
-                    let ty = self.types.name(ty);
-                    let message = format!("cannot assign to an element of a value of type {ty}");
-                    return position.semantic(message);
-                };
-                let parts = self.parts_of(list);
-                let parts = self.settle(parts, output);
-                let index = self.index(index, self.types.length(ty))?;
-                let value = self.keep(index.value, output);
-                let (array, start, length) = self.extent(ty, parts);
-                Ok(Place::Element(Box::new(ElementPlace {
-                    position,
-                    array,
-                    start,
-                    length,
-                    index: value,
-                    is_unsigned: index.is_unsigned,
-                    ty: element,
-                })))
-            }
-            _ => position.semantic("cannot assign to this expression"),
-        }
-    }
-
     /// Returns the array, start and length of a list or string.
-    fn extent(
+    pub(crate) fn extent(
         &self,
         ty: GoType,
         parts: Vec<hir::Expression>,
@@ -432,112 +396,10 @@ impl Checker<'_> {
         }
     }
 
-    /// Compares the index of a place with the length, and returns the element.
-    fn checked(&mut self, place: &ElementPlace, output: &mut Vec<hir::Statement>) -> Start {
-        let is_unsigned = place.is_unsigned;
-        check_bound(
-            place.position,
-            runtime::GO_INDEX,
-            (&place.index, is_unsigned),
-            &place.length,
-            output,
-        );
-        let index = add(place.start.clone(), place.index.clone());
-        let index = self.settle(vec![index], output).swap_remove(0);
-        (place.array.clone(), index)
-    }
-
-    /// Returns the value at a place.
-    pub(crate) fn load(&mut self, place: &Place, output: &mut Vec<hir::Statement>) -> Operand {
-        let (ty, parts) = match place {
-            Place::Blank => return self.operand(GoType::Nil, Vec::new()),
-            Place::Variable(local, ty) => (*ty, self.local_parts(*local, *ty)),
-            Place::Global(global, ty) => (*ty, self.global_parts(*global, *ty)),
-            Place::Element(element) => {
-                let (array, index) = self.checked(element, output);
-                (element.ty, self.element(array, index, element.ty, output))
-            }
-        };
-        self.operand(ty, parts)
-    }
-
-    /// Stores a value whose type is that of the place, if that has one.
-    pub(crate) fn store(
-        &mut self,
-        place: Place,
-        parts: Vec<hir::Expression>,
-        output: &mut Vec<hir::Statement>,
-    ) {
-        match place {
-            Place::Blank => output.extend(parts.into_iter().map(hir::Statement::Expression)),
-            Place::Variable(first, ty) => {
-                if self.types.length(ty).is_some() {
-                    let target = self.local_parts(first, ty);
-                    self.overwrite(ty, target, parts, output);
-                    return;
-                }
-                for (index, part) in parts.into_iter().enumerate() {
-                    output.push(assign(LocalId(first.0 + index), part));
-                }
-            }
-            Place::Global(first, ty) => self.store_global(first, ty, parts, output),
-            Place::Element(place) => {
-                let parts = self.settle(parts, output);
-                let start = self.checked(&place, output);
-                self.store_element(start, place.ty, parts, false, output);
-            }
-        }
-    }
-
-    pub(crate) fn store_global(
-        &mut self,
-        first: GlobalIndex,
-        ty: GoType,
-        parts: Vec<hir::Expression>,
-        output: &mut Vec<hir::Statement>,
-    ) {
-        if self.types.length(ty).is_some() {
-            let target = self.global_parts(first, ty);
-            self.overwrite(ty, target, parts, output);
-            return;
-        }
-        for (index, part) in parts.into_iter().enumerate() {
-            let global = GlobalIndex(first.0 + index);
-            let ty = part.ty;
-            let kind = ExpressionKind::AssignGlobal(global, Box::new(part));
-            output.push(hir::Statement::Expression(hir::Expression {
-                ty,
-                kind,
-                location: None,
-            }));
-        }
-    }
-
-    /// Changes the elements of an array, since slices can refer to it.
-    fn overwrite(
-        &mut self,
-        ty: GoType,
-        target: Vec<hir::Expression>,
-        source: Vec<hir::Expression>,
-        output: &mut Vec<hir::Statement>,
-    ) {
-        let source = self.settle(source, output).swap_remove(0);
-        let target = self.settle(target, output).swap_remove(0);
-        let element = self.types.element(ty).unwrap_or(GoType::Uint8);
-        let length = self.types.length(ty).unwrap_or(0);
-        self.move_elements(
-            element,
-            (target, int(0)),
-            (source, int(0)),
-            int(length),
-            output,
-        );
-    }
-
     // Indexing and slicing
 
     /// Checks an index. For constants, `length` is the number that they must be less than.
-    fn index(&mut self, source: &ast::Expression, length: Option<i64>) -> Result<Index> {
+    pub(crate) fn index(&mut self, source: &ast::Expression, length: Option<i64>) -> Result<Index> {
         let index = self.bound(source)?;
         if let (Some(constant), Some(length)) = (index.constant, length)
             && constant >= length
@@ -592,12 +454,51 @@ impl Checker<'_> {
         index: &ast::Expression,
     ) -> Result<Operand> {
         let list = self.expression(list)?;
+        let mut output = Vec::new();
+        let list = self.follow_array(list, &mut output);
+        let value = self.index_value(position, list, index)?;
+        Ok(self.with_effects(output, value))
+    }
+
+    /// Goes from a pointer to an array to the array itself. Other values stay as they are.
+    pub(crate) fn follow_array(
+        &mut self,
+        list: Operand,
+        output: &mut Vec<hir::Statement>,
+    ) -> Operand {
+        let position = list.position;
+        let Some(target) = self.types.target(list.ty) else {
+            return list;
+        };
+        if self.types.length(target).is_none() {
+            return list;
+        }
+        let parts = self.parts_of(list);
+        let parts = parts
+            .into_iter()
+            .map(|part| self.keep(part, output))
+            .collect::<Vec<_>>();
+        if let Some(pointer) = parts.first() {
+            Self::check_pointer(position, pointer, output);
+        }
+        Operand {
+            is_addressable: true,
+            ..self.operand_at(position, target, parts)
+        }
+    }
+
+    pub(crate) fn index_value(
+        &mut self,
+        position: Position,
+        list: Operand,
+        index: &ast::Expression,
+    ) -> Result<Operand> {
         let ty = list.ty;
         let Some(element) = self.types.element(ty) else {
             let ty = self.types.name(ty);
             return position.semantic(format!("cannot index a value of type {ty}"));
         };
-        let is_addressable = match ty {
+        let is_addressable = match self.types.underlying(ty) {
             GoType::Slice(_) => true,
             GoType::Array(_) => list.is_addressable,
             _ => false,
@@ -621,7 +522,18 @@ impl Checker<'_> {
                 &mut output,
             );
         }
-        let parts = self.element(array, add(start, value), element, &mut output);
+        let index = add(start, value);
+        if self.types.fields(element).is_some() {
+            let index = self.settle(vec![index], &mut output).swap_remove(0);
+            let object = self.inner(array, index, element, &mut output);
+            let value = Operand {
+                position,
+                is_addressable,
+                ..object_operand(element, object)
+            };
+            return Ok(self.with_effects(output, value));
+        }
+        let parts = self.element(array, index, element, &mut output);
         let parts = Self::bundle(output, parts);
         Ok(Operand {
             is_addressable,
@@ -636,6 +548,8 @@ impl Checker<'_> {
         bounds: &[Option<Box<ast::Expression>>; 3],
     ) -> Result<Operand> {
         let list = self.expression(list)?;
+        let mut output = Vec::new();
+        let list = self.follow_array(list, &mut output);
         let ty = list.ty;
         let Some(element) = self.types.element(ty) else {
             let ty = self.types.name(ty);
@@ -644,18 +558,19 @@ impl Checker<'_> {
         if self.types.length(ty).is_some() && !list.is_addressable {
             return position.semantic("cannot slice an array that is not a variable");
         }
-        let result = match ty {
+        let result = match self.types.underlying(ty) {
             GoType::String if bounds[2].is_some() => {
                 return position.semantic("cannot use 3-index slice of a string");
             }
-            GoType::String => GoType::String,
+            GoType::String => ty.default(),
+            // Slicing a slice does not change its type.
+            GoType::Slice(_) => ty,
             _ => self.types.slice(element),
         };
         let known_length = match &list.kind {
             OperandKind::Constant(Value::Text(text)) => Some(text.len() as i64),
             _ => self.types.length(ty),
         };
-        let mut output = Vec::new();
         let parts = self.parts_of(list);
         let parts = self.settle(parts, &mut output);
         let capacity = parts.get(3).cloned();
@@ -708,7 +623,7 @@ impl Checker<'_> {
 
         let subtract = |lhs, rhs: &hir::Expression| binary(Nir::Sub, lhs, rhs.clone());
         let mut parts = vec![array, add(start, low.clone()), subtract(end, &low)];
-        if result != GoType::String {
+        if result.basic() != GoType::String {
             parts.push(subtract(capacity, &low));
         }
         let parts = parts.into_iter().map(|part| self.keep(part, &mut output));
@@ -762,7 +677,12 @@ impl Checker<'_> {
         ty: GoType,
         elements: &[ast::Element],
     ) -> Result<Operand> {
-        let Some(element) = self.types.element(ty).filter(|_| ty != GoType::String) else {
+        if self.types.fields(ty).is_some() {
+            return self.structure_literal(position, ty, elements);
+        }
+        let element = self.types.element(ty);
+        let Some(element) = element.filter(|_| ty.basic() != GoType::String) else {
+            let ty = self.types.name(ty);
             let message = format!("invalid composite literal type {ty}");
             return position.semantic(message);
         };
@@ -780,10 +700,24 @@ impl Checker<'_> {
                     let value = self.expression(value)?;
                     self.assignable(value, element, "array or slice literal")?
                 }
-                ElementValue::Elements(position, elements) => self
-                    .nested(*position, |checker| {
-                        checker.composite_value(*position, element, elements)
-                    })?,
+                ElementValue::Elements(position, elements) => {
+                    self.nested(*position, |checker| {
+                        // `&` can be left out along with the type.
+                        let target = checker.types.target(element);
+                        let ty = target.unwrap_or(element);
+                        let value = checker.composite_value(*position, ty, elements)?;
+                        Ok(match target {
+                            Some(_) => {
+                                let pointer = checker.new_pointer(*position, value);
+                                Operand {
+                                    ty: element,
+                                    ..pointer
+                                }
+                            }
+                            None => value,
+                        })
+                    })?
+                }
             };
             let position = value.position;
             if limit.is_some_and(|limit| next >= limit) {
@@ -802,6 +736,78 @@ impl Checker<'_> {
         }
         let length = limit.unwrap_or(length);
         let parts = self.new_list(ty, element, length, values);
+        Ok(self.operand_at(position, ty, parts))
+    }
+
+    /// Checks `type{field: value}` or `type{value}` for a structure.
+    fn structure_literal(
+        &mut self,
+        position: Position,
+        ty: GoType,
+        elements: &[ast::Element],
+    ) -> Result<Operand> {
+        let fields = self.types.fields(ty).unwrap_or_default().to_vec();
+        let shown = self.types.name(ty);
+        let has_keys = elements
+            .first()
+            .is_some_and(|element| element.key.is_some());
+        let mut output = Vec::new();
+        let mut values: Vec<Option<Vec<hir::Expression>>> = vec![None; fields.len()];
+        for (index, element) in elements.iter().enumerate() {
+            let ElementValue::Expression(source) = &element.value else {
+                return position.semantic("missing type in composite literal");
+            };
+            if element.key.is_some() != has_keys {
+                let message = "mixture of field:value and value elements in struct literal";
+                return source.position.semantic(message);
+            }
+            let index = match &element.key {
+                None => index,
+                Some(key) => {
+                    let ast::ExpressionKind::Name(name) = &key.kind else {
+                        return key
+                            .position
+                            .semantic("invalid field name in struct literal");
+                    };
+                    let found = fields.iter().position(|field| field.name == *name);
+                    let Some(found) = found.filter(|_| name != "_") else {
+                        let message =
+                            format!("unknown field {name} in struct literal of type {shown}");
+                        return key.position.semantic(message);
+                    };
+                    if values[found].is_some() {
+                        let message = format!("duplicate field name {name} in struct literal");
+                        return key.position.semantic(message);
+                    }
+                    found
+                }
+            };
+            let Some(field) = fields.get(index) else {
+                let message = format!("too many values in struct literal of type {shown}");
+                return source.position.semantic(message);
+            };
+            let value = self.expression(source)?;
+            let value = self.assignable(value, field.ty, "struct literal")?;
+            values[index] = Some(self.detach(value, &mut output));
+        }
+        if !has_keys && !elements.is_empty() && elements.len() < fields.len() {
+            let message = format!("too few values in struct literal of type {shown}");
+            return position.semantic(message);
+        }
+        let mut parts = Vec::new();
+        for (field, value) in fields.iter().zip(values) {
+            parts.extend(match value {
+                Some(value) => value,
+                None => {
+                    let zero = self.zero(field.ty);
+                    self.settle(zero, &mut output)
+                }
+            });
+        }
+        if fields.is_empty() {
+            parts = self.zero(ty);
+        }
+        let parts = Self::bundle(output, parts);
         Ok(self.operand_at(position, ty, parts))
     }
 
@@ -830,9 +836,9 @@ impl Checker<'_> {
                 self.store_element(place, element, parts, true, &mut output);
             }
         }
-        let parts = match ty {
-            GoType::Array(_) => vec![array],
-            _ => vec![array, int(0), int(length), int(length)],
+        let parts = match self.types.length(ty) {
+            Some(_) => vec![array],
+            None => vec![array, int(0), int(length), int(length)],
         };
         Self::bundle(output, parts)
     }
@@ -857,6 +863,19 @@ impl Checker<'_> {
             }
             (Builtin::Copy, [target, source]) => self.copy(position, target, source),
             (Builtin::Length | Builtin::Capacity, [list]) => self.length(position, builtin, list),
+            (Builtin::New, [value]) => {
+                let value = match self.as_type(value)? {
+                    Some(ty) => {
+                        let parts = self.zero(ty);
+                        self.operand_at(position, ty, parts)
+                    }
+                    None => {
+                        let value = self.expression(value)?;
+                        self.stored(value)?
+                    }
+                };
+                Ok(self.new_pointer(position, value))
+            }
             _ => position.semantic("wrong number of arguments in call"),
         }
     }
@@ -868,8 +887,11 @@ impl Checker<'_> {
         source: &ast::Expression,
     ) -> Result<Operand> {
         let list = self.expression(source)?;
-        let ty = list.ty;
-        let is_defined = match ty {
+        // The length of an array is known even if the pointer to it is `nil`.
+        let target = self.types.target(list.ty);
+        let target = target.filter(|&target| self.types.length(target).is_some());
+        let ty = target.unwrap_or(list.ty);
+        let is_defined = match ty.basic() {
             GoType::String => builtin == Builtin::Length,
             _ => self.types.element(ty).is_some(),
         };
@@ -901,13 +923,18 @@ impl Checker<'_> {
     }
 
     /// Whether evaluating an expression calls functions, so that its length is not constant.
-    fn has_calls(&self, source: &ast::Expression) -> bool {
+    fn has_calls(&mut self, source: &ast::Expression) -> bool {
         use ast::ExpressionKind::{
-            Binary, Call, Composite, Group, Index, Literal, Name, Select, Slice, Type, Unary,
+            Address, Binary, Call, Composite, Dereference, Function, Group, Index, Literal, Name,
+            Select, Slice, Type, Unary,
         };
         match &source.kind {
-            Name(_) | Literal(_) | Type(_) => false,
-            Group(inner) | Unary(_, inner) | Select(inner, _) => self.has_calls(inner),
+            Name(_) | Literal(_) | Type(_) | Function(_) => false,
+            Group(inner)
+            | Unary(_, inner)
+            | Select(inner, _)
+            | Address(inner)
+            | Dereference(inner) => self.has_calls(inner),
             Binary(_, lhs, rhs) | Index(lhs, rhs) => self.has_calls(lhs) || self.has_calls(rhs),
             Slice(list, bounds) => {
                 self.has_calls(list) || bounds.iter().flatten().any(|bound| self.has_calls(bound))
@@ -919,7 +946,9 @@ impl Checker<'_> {
                     Name(name) => matches!(
                         self.lookup(name),
                         Some(
-                            Entity::Type(_) | Entity::Builtin(Builtin::Length | Builtin::Capacity)
+                            Entity::Type(_)
+                                | Entity::PackageType(_)
+                                | Entity::Builtin(Builtin::Length | Builtin::Capacity)
                         )
                     ),
                     _ => false,
@@ -929,7 +958,7 @@ impl Checker<'_> {
         }
     }
 
-    fn element_calls(&self, element: &ast::Element) -> bool {
+    fn element_calls(&mut self, element: &ast::Element) -> bool {
         match &element.value {
             ElementValue::Expression(value) => self.has_calls(value),
             ElementValue::Elements(_, elements) => {
@@ -944,20 +973,23 @@ impl Checker<'_> {
         ty: &ast::Expression,
         sizes: &[ast::Expression],
     ) -> Result<Operand> {
-        let ty = match &ty.kind {
-            ast::ExpressionKind::Type(ty) => self.ty(ty)?,
-            ast::ExpressionKind::Name(name) => match self.lookup(name) {
-                Some(Entity::Type(ty)) => ty,
-                Some(_) => return ty.position.semantic(format!("{name} is not a type")),
-                None => return self.unknown(name, ty.position),
-            },
+        let source = ty;
+        let ty = match (self.as_type(source)?, &source.kind) {
+            (Some(ty), _) => ty,
+            (None, ast::ExpressionKind::Name(name)) => {
+                return match self.lookup(name) {
+                    Some(_) => source.position.semantic(format!("{name} is not a type")),
+                    None => self.unknown(name, source.position),
+                };
+            }
             _ => {
-                return ty
+                return source
                     .position
                     .semantic("the first argument of make must be a type");
             }
         };
-        let (GoType::Slice(_), Some(element)) = (ty, self.types.element(ty)) else {
+        let (GoType::Slice(_), Some(element)) = (self.types.underlying(ty), self.types.element(ty))
+        else {
             let ty = self.types.name(ty);
             return position.semantic(format!("cannot make a value of type {ty}"));
         };
@@ -995,9 +1027,10 @@ impl Checker<'_> {
         let target = self.expression(target)?;
         let source = self.expression(source)?;
         let element = self.types.element(target.ty);
-        let is_valid = matches!(target.ty, GoType::Slice(_))
-            && (target.ty == source.ty
-                || (source.ty == GoType::String && element == Some(GoType::Uint8)));
+        let is_text = |element: GoType| element.basic() == GoType::Uint8;
+        let is_valid = matches!(self.types.underlying(target.ty), GoType::Slice(_))
+            && (self.types.underlying(target.ty) == self.types.underlying(source.ty)
+                || (source.ty.basic() == GoType::String && element.is_some_and(is_text)));
         let Some(element) = element.filter(|_| is_valid) else {
             let (target, source) = (self.types.name(target.ty), self.types.name(source.ty));
             return position.semantic(format!("cannot copy a value of type {source} to {target}"));
@@ -1043,7 +1076,8 @@ impl Checker<'_> {
             return position.semantic("not enough arguments in call");
         };
         let ty = list.ty;
-        let (GoType::Slice(_), Some(element)) = (ty, self.types.element(ty)) else {
+        let (GoType::Slice(_), Some(element)) = (self.types.underlying(ty), self.types.element(ty))
+        else {
             let ty = self.types.name(ty);
             return position.semantic(format!("cannot append to a value of type {ty}"));
         };
@@ -1054,7 +1088,9 @@ impl Checker<'_> {
             let (Some(source), None) = (values.next(), values.next()) else {
                 return position.semantic("can only use ... with one argument in append");
             };
-            let source = if source.ty == GoType::String && element == GoType::Uint8 {
+            let is_text = source.ty.basic() == GoType::String;
+            let is_same = self.types.underlying(source.ty) == self.types.underlying(ty);
+            let source = if is_text && element.basic() == GoType::Uint8 || is_same {
                 source
             } else {
                 self.assignable(source, ty, "append")?
@@ -1157,6 +1193,7 @@ impl Checker<'_> {
         lhs: Operand,
         rhs: Operand,
     ) -> Operand {
+        let ty = lhs.ty;
         let mut output = Vec::new();
         let lhs = self.parts_of(lhs);
         let lhs = self.settle(lhs, &mut output);
@@ -1176,7 +1213,7 @@ impl Checker<'_> {
                 self.move_elements(GoType::Uint8, target, source, count, &mut output);
             }
             let parts = Self::bundle(output, vec![array, int(0), length]);
-            return self.operand_at(position, GoType::String, parts);
+            return self.operand_at(position, ty, parts);
         }
         let same_length = compare(IntPredicate::Eq, lhs[2].clone(), rhs[2].clone());
         let arguments = lhs.into_iter().chain(rhs).collect();
@@ -1200,10 +1237,14 @@ impl Checker<'_> {
             BinaryOp::Greater => compared(IntPredicate::Sgt),
             _ => compared(IntPredicate::Sge),
         };
-        Operand::value(position, GoType::Bool, with_statements(output, value))
+        Operand::value(
+            position,
+            GoType::UntypedBool,
+            with_statements(output, value),
+        )
     }
 
-    /// Compares arrays.
+    /// Compares arrays or structures.
     pub(crate) fn array_binary(
         &mut self,
         position: Position,
@@ -1214,14 +1255,24 @@ impl Checker<'_> {
         let helper = self.helper(Helper::Equal(lhs.ty));
         let mut arguments = self.parts_of(lhs);
         arguments.extend(self.parts_of(rhs));
+        self.compare_with(position, op, helper, arguments)
+    }
+
+    fn compare_with(
+        &self,
+        position: Position,
+        op: BinaryOp,
+        helper: hir::FunctionIndex,
+        arguments: Vec<hir::Expression>,
+    ) -> Operand {
         let mut value = make(Type::Bool, ExpressionKind::Call(helper, arguments));
         if op == BinaryOp::NotEqual {
             value = binary(Nir::Xor, value, constant(Constant::Bool(true)));
         }
-        Operand::value(position, GoType::Bool, value)
+        Operand::value(position, GoType::UntypedBool, value)
     }
 
-    /// Compares elements of a type that has `==`.
+    /// Compares elements of a type that has `==`, or joins strings.
     pub(crate) fn typed_binary(
         &mut self,
         op: BinaryOp,
@@ -1229,13 +1280,34 @@ impl Checker<'_> {
         lhs: Operand,
         rhs: Operand,
     ) -> Operand {
-        match ty {
+        match self.types.underlying(ty) {
             GoType::String => self.text_binary(Position::LIBRARY, op, lhs, rhs),
-            GoType::Array(_) => self.array_binary(Position::LIBRARY, op, lhs, rhs),
+            GoType::Array(_) | GoType::Structure(_) => {
+                self.array_binary(Position::LIBRARY, op, lhs, rhs)
+            }
+            GoType::Pointer(_) => {
+                let target = self.types.target(ty).unwrap_or(ty);
+                let mut arguments = self.parts_of(lhs);
+                arguments.extend(self.parts_of(rhs));
+                if self.types.is_compound(target) {
+                    // Both are references to the object itself.
+                    let predicate = if op == BinaryOp::Equal {
+                        IntPredicate::Eq
+                    } else {
+                        IntPredicate::Ne
+                    };
+                    let rhs = arguments.pop().unwrap_or_else(|| int(0));
+                    let lhs = arguments.pop().unwrap_or_else(|| int(0));
+                    let value = compare(predicate, lhs, rhs);
+                    return Operand::value(Position::LIBRARY, GoType::UntypedBool, value);
+                }
+                let helper = self.helper(Helper::SamePointer(self.types.underlying(target)));
+                self.compare_with(Position::LIBRARY, op, helper, arguments)
+            }
             _ => {
                 let (lhs, rhs) = (value_of(lhs), value_of(rhs));
                 let value = crate::values::binary_value(Position::LIBRARY, op, ty, lhs, rhs);
-                Operand::value(Position::LIBRARY, GoType::Bool, value)
+                Operand::value(Position::LIBRARY, GoType::UntypedBool, value)
             }
         }
     }
@@ -1249,8 +1321,8 @@ impl Checker<'_> {
         ty: GoType,
     ) -> Result<Option<Operand>> {
         let from = operand.ty;
-        let elements = |checker: &Self, ty| match ty {
-            GoType::Slice(_) => checker.types.element(ty),
+        let elements = |checker: &Self, ty| match checker.types.underlying(ty) {
+            GoType::Slice(_) => checker.types.element(ty).map(GoType::basic),
             _ => None,
         };
         if let (OperandKind::Constant(Value::Text(text)), Some(element)) =
@@ -1269,7 +1341,7 @@ impl Checker<'_> {
             let parts = self.new_list(ty, element, length, (0..).zip(numbers).collect());
             return Ok(Some(self.operand_at(position, ty, parts)));
         }
-        let library = match (from, ty) {
+        let library = match (from.basic(), ty.basic()) {
             (from, GoType::String) if from.is_integer() => {
                 if let OperandKind::Constant(Value::Number(number)) = &operand.kind {
                     let character = u32::try_from(number.low_bits()).ok();
@@ -1289,7 +1361,7 @@ impl Checker<'_> {
             (GoType::String, _) if elements(self, ty) == Some(GoType::Uint8) => {
                 return Ok(Some(self.copy_bytes(position, operand, ty)));
             }
-            (GoType::Nil, GoType::Slice(_)) => {
+            (GoType::Nil, _) if self.types.has_nil(ty) => {
                 return self.assignable(operand, ty, "conversion").map(Some);
             }
             _ => return Ok(None),
@@ -1303,8 +1375,9 @@ impl Checker<'_> {
         };
         let function = self.library_function(library)?;
         let call = self.invoke(position, function, argument);
-        let mut results = self.results(position, function, call);
-        Ok(results.pop())
+        let types = self.functions[function].results.clone();
+        let mut results = self.results(position, &types, call);
+        Ok(results.pop().map(|result| Operand { ty, ..result }))
     }
 
     /// Converts between strings and slices of bytes, which do not share memory.
@@ -1314,7 +1387,8 @@ impl Checker<'_> {
         let parts = self.parts_of(operand);
         let parts = self.settle(parts, &mut output);
         let (source, start, length) = self.extent(from, parts);
-        let capacity = if ty == GoType::String {
+        let is_text = ty.basic() == GoType::String;
+        let capacity = if is_text {
             length.clone()
         } else {
             let arguments = vec![int(0), length.clone(), int(1), constant(Constant::I32(0))];
@@ -1332,7 +1406,7 @@ impl Checker<'_> {
             &mut output,
         );
         let mut parts = vec![array, int(0), length];
-        if ty != GoType::String {
+        if !is_text {
             parts.push(capacity);
         }
         let parts = Self::bundle(output, parts);
@@ -1387,7 +1461,7 @@ fn runes(text: &[u8]) -> Vec<i64> {
 }
 
 /// Ends the program if an index or bound is not within a limit. For an index, it must be less.
-fn check_bound(
+pub(crate) fn check_bound(
     position: Position,
     problem: i32,
     (value, is_unsigned): (&hir::Expression, bool),
@@ -1444,7 +1518,7 @@ fn push_number(bytes: &mut Vec<u8>, ty: GoType, number: &Number) {
     }
 }
 
-fn field_index(field: usize) -> FieldIndex {
+pub(crate) fn field_index(field: usize) -> FieldIndex {
     FieldIndex::from_raw(u32::try_from(field).unwrap_or(u32::MAX))
 }
 
@@ -1479,6 +1553,19 @@ pub(crate) fn statement(call: ExpressionKind) -> hir::Statement {
         kind: call,
         location: None,
     })
+}
+
+fn is_constant(value: &hir::Expression) -> bool {
+    matches!(value.kind, ExpressionKind::Constant(_))
+}
+
+/// The index of the type of an object, which must not be null.
+pub(crate) fn type_of(object: hir::Expression) -> hir::Expression {
+    make(Type::I32, ExpressionKind::TypeOf(Box::new(object)))
+}
+
+pub(crate) fn type_index(object: HeapTypeId) -> hir::Expression {
+    make(Type::I32, ExpressionKind::TypeIndex(object))
 }
 
 pub(crate) fn int(value: i64) -> hir::Expression {

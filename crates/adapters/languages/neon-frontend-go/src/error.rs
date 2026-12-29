@@ -46,7 +46,7 @@ impl GoError {
 }
 
 /// A place in the source code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Position {
     pub(crate) line: u32,
     pub(crate) column: u32,

@@ -7,7 +7,10 @@ use neon_nir::{BinaryOp as Nir, Constant, IntPredicate, Type};
 
 use crate::ast::BinaryOp;
 use crate::check::{Checker, constant};
-use crate::lists::{add, compare, int, local, null, statement, with_statements};
+use crate::error::Position;
+use crate::lists::{add, compare, int, local, make, null, statement, with_statements};
+use crate::places::Located;
+use crate::selection::{Found, Selection};
 use crate::statements::text_arguments;
 use crate::types::GoType;
 use crate::values::value_of;
@@ -15,10 +18,21 @@ use crate::values::value_of;
 /// A function that is created when the program needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Helper {
-    /// Prints a list like `fmt.Println`, given the parts of its value.
-    Print(GoType),
-    /// Compares two arrays of a type.
+    /// Prints a list or structure like `fmt.Println`, given the parts of its value. Methods for
+    /// text are only used if there is no way through a field with a private name.
+    Print(GoType, bool),
+    /// Compares two arrays or structures of a type.
     Equal(GoType),
+    /// Creates the object of a structure whose fields are zero values.
+    Zero(GoType),
+    /// Reads what a pointer to a value of a type refers to, except for structures and arrays.
+    Load(GoType),
+    /// Stores such a value.
+    Store(GoType),
+    /// Compares such pointers.
+    SamePointer(GoType),
+    /// Calls a function value of a type.
+    Call(GoType),
     /// Copies elements like the runtime's `COPY_ELEMENTS`, but for elements of a type that is an
     /// array itself. They stay the same objects, since slices can refer to them.
     Move(GoType),
@@ -26,30 +40,69 @@ pub(crate) enum Helper {
     Library(usize),
 }
 
+impl Helper {
+    /// Whether the code depends on everything else in the program.
+    pub(crate) fn is_late(&self) -> bool {
+        matches!(
+            self,
+            Self::Load(_) | Self::Store(_) | Self::SamePointer(_) | Self::Call(_)
+        )
+    }
+}
+
 impl Checker<'_> {
     pub(crate) fn helper_code(&mut self, helper: Helper) -> hir::Function {
         let (name, count, result, body) = match helper {
-            Helper::Print(ty) => {
-                let name = format!("<print {}>", self.types.name(ty));
+            Helper::Print(ty, is_visible) => {
                 let first = self.locals("list", ty);
                 let count = self.frame.locals.len();
-                (name, count, None, self.print_list(ty, first))
+                let body = if self.types.fields(ty).is_some() {
+                    self.print_structure(ty, first, is_visible)
+                } else {
+                    self.print_list(ty, first, is_visible)
+                };
+                ("print", count, None, body)
             }
             Helper::Equal(ty) => {
-                let name = format!("<equal {}>", self.types.name(ty));
                 let (lhs, rhs) = (self.locals("lhs", ty), self.locals("rhs", ty));
-                let body = self.compare_arrays(ty, lhs, rhs);
-                (name, 2, Some(Type::Bool), body)
+                let count = self.frame.locals.len();
+                let body = if self.types.fields(ty).is_some() {
+                    self.compare_structures(ty, lhs, rhs)
+                } else {
+                    self.compare_arrays(ty, lhs, rhs)
+                };
+                ("equal", count, Some(Type::Bool), body)
             }
-            Helper::Move(ty) => {
-                let name = format!("<move {}>", self.types.name(ty));
-                (name, 5, None, self.move_arrays(ty))
+            Helper::Zero(ty) => {
+                let mut body = Vec::new();
+                let parts = self.zero(ty);
+                let parts = self.settle(parts, &mut body);
+                let object = self.new_object(ty, parts, &mut body);
+                let result = object.ty;
+                body.push(hir::Statement::Return(Some(object)));
+                ("zero", 0, result, body)
             }
+            Helper::Load(ty) => {
+                let result = self.types.parts(ty)[0];
+                ("load", 1, Some(result), self.access_pointer(ty, false))
+            }
+            Helper::Store(ty) => {
+                let count = 1 + self.types.parts_count(ty);
+                ("store", count, None, self.access_pointer(ty, true))
+            }
+            Helper::SamePointer(ty) => ("same", 2, Some(Type::Bool), self.compare_pointers(ty)),
+            Helper::Call(ty) => {
+                let (count, result, body) = self.dispatch(ty);
+                ("call", count, result, body)
+            }
+            Helper::Move(ty) => ("move", 5, None, self.move_compounds(ty)),
             // These come from source code.
-            Helper::Library(_) => (String::new(), 0, None, Vec::new()),
+            Helper::Library(_) => ("", 0, None, Vec::new()),
         };
+        // Several types can have the same name.
+        let number = self.helper(helper).0;
         hir::Function {
-            name,
+            name: format!("<{name} {number}>"),
             parameter_count: count,
             locals: std::mem::take(&mut self.frame.locals),
             result,
@@ -79,7 +132,7 @@ impl Checker<'_> {
         }));
     }
 
-    fn print_list(&mut self, ty: GoType, first: LocalId) -> Vec<hir::Statement> {
+    fn print_list(&mut self, ty: GoType, first: LocalId, is_visible: bool) -> Vec<hir::Statement> {
         let mut output = vec![print_text(b"[")];
         let element = self.types.element(ty).unwrap_or(GoType::Uint8);
         let mut parts = self.local_parts(first, ty);
@@ -97,12 +150,91 @@ impl Checker<'_> {
                     else_body: Vec::new(),
                 });
                 let parts = checker.element(array, add(start, index), element, output);
-                checker.print_parts(element, parts, output);
+                checker.print_value(element, parts, false, is_visible, output);
             },
             &mut output,
         );
         output.push(print_text(b"]"));
         output
+    }
+
+    fn print_structure(
+        &mut self,
+        ty: GoType,
+        first: LocalId,
+        is_visible: bool,
+    ) -> Vec<hir::Statement> {
+        let mut output = vec![print_text(b"{")];
+        let fields = self.types.fields(ty).unwrap_or_default().to_vec();
+        let mut next = first.0;
+        for (index, field) in fields.into_iter().enumerate() {
+            if index > 0 {
+                output.push(print_text(b" "));
+            }
+            let parts = self.local_parts(LocalId(next), field.ty);
+            next += parts.len();
+            // `fmt` cannot call methods of what private fields hold.
+            let is_public = field.name.chars().next().is_some_and(char::is_uppercase);
+            let is_visible = is_visible && is_public;
+            self.print_value(field.ty, parts, false, is_visible, &mut output);
+        }
+        output.push(print_text(b"}"));
+        output
+    }
+
+    fn compare_structures(
+        &mut self,
+        ty: GoType,
+        lhs: LocalId,
+        rhs: LocalId,
+    ) -> Vec<hir::Statement> {
+        let mut output = Vec::new();
+        let fields = self.types.fields(ty).unwrap_or_default().to_vec();
+        let mut before = 0;
+        for field in fields {
+            let [lhs, rhs] = [lhs, rhs].map(|first| {
+                let parts = self.local_parts(LocalId(first.0 + before), field.ty);
+                self.operand(field.ty, parts)
+            });
+            before += self.types.parts_count(field.ty);
+            if field.name == "_" {
+                continue;
+            }
+            let differs = self.typed_binary(BinaryOp::NotEqual, field.ty, lhs, rhs);
+            output.push(hir::Statement::If {
+                condition: value_of(differs),
+                then_body: vec![hir::Statement::Return(Some(constant(Constant::Bool(
+                    false,
+                ))))],
+                else_body: Vec::new(),
+            });
+        }
+        output.push(hir::Statement::Return(Some(constant(Constant::Bool(true)))));
+        output
+    }
+
+    /// Returns parts of a value from a helper, as other functions do.
+    pub(crate) fn return_parts(
+        &mut self,
+        parts: Vec<hir::Expression>,
+        output: &mut Vec<hir::Statement>,
+    ) {
+        let parts: Vec<_> = parts
+            .into_iter()
+            .map(|part| self.keep(part, output))
+            .collect();
+        let mut parts = parts.into_iter();
+        let first = parts.next();
+        for (index, part) in parts.enumerate() {
+            let ty = part.ty;
+            let global = self.result_global(index + 1, ty.unwrap_or(Type::I64));
+            output.push(hir::Statement::Expression(hir::Expression {
+                ty,
+                kind: ExpressionKind::AssignGlobal(global, Box::new(part)),
+                location: None,
+            }));
+        }
+        output.push(hir::Statement::Return(first));
     }
 
     fn compare_arrays(&mut self, ty: GoType, lhs: LocalId, rhs: LocalId) -> Vec<hir::Statement> {
@@ -132,7 +264,7 @@ impl Checker<'_> {
         output
     }
 
-    fn move_arrays(&mut self, ty: GoType) -> Vec<hir::Statement> {
+    fn move_compounds(&mut self, ty: GoType) -> Vec<hir::Statement> {
         let array = Type::Ref(self.types.array_of(ty));
         let [target, target_start, source, source_start, count] =
             [array, Type::I64, array, Type::I64, Type::I64].map(|ty| {
@@ -175,6 +307,11 @@ impl Checker<'_> {
                 let source_index = checker.keep(add(source_start, index), output);
                 let target = checker.inner(target, target_index, ty, output);
                 let source = checker.inner(source, source_index, ty, output);
+                if checker.types.fields(ty).is_some() {
+                    let parts = checker.object_parts(&source, ty, output);
+                    checker.store_object(&target, ty, parts, output);
+                    return;
+                }
                 checker.move_elements(
                     element,
                     (target, int(0)),
@@ -188,21 +325,108 @@ impl Checker<'_> {
         output
     }
 
-    /// Prints a value given by its parts.
-    pub(crate) fn print_parts(
+    /// Whether printing a value calls methods of the program.
+    pub(crate) fn calls_methods(&self, ty: GoType, is_first: bool) -> bool {
+        let mut open = vec![(ty, is_first)];
+        let mut seen = std::collections::HashSet::new();
+        while let Some((ty, is_first)) = open.pop() {
+            if !seen.insert((ty, is_first)) {
+                continue;
+            }
+            if self.print_method(ty).is_some() {
+                return true;
+            }
+            if let Some(target) = self.types.target(ty).filter(|_| is_first) {
+                open.push((target, false));
+            }
+            open.extend(self.types.element(ty).map(|element| (element, false)));
+            let fields = self.types.fields(ty).unwrap_or_default();
+            open.extend(fields.iter().map(|field| (field.ty, false)));
+        }
+        false
+    }
+
+    /// The method that `fmt` calls to print a value.
+    fn print_method(&self, ty: GoType) -> Option<Selection> {
+        let error = self.text_method(ty, "Error");
+        error.or_else(|| self.text_method(ty, "String"))
+    }
+
+    /// Prints a value given by its parts. The first value is one that is not within another one.
+    pub(crate) fn print_value(
         &mut self,
         ty: GoType,
         parts: Vec<hir::Expression>,
+        is_first: bool,
+        is_visible: bool,
         output: &mut Vec<hir::Statement>,
     ) {
-        let call = match ty {
-            GoType::Slice(_) | GoType::Array(_) => {
-                ExpressionKind::Call(self.helper(Helper::Print(ty)), parts)
+        let parts = self.settle(parts, output);
+        let target = self.types.target(ty);
+        let has_nil = self.types.has_nil(ty) && self.types.element(ty).is_none();
+        if let Some(method) = self.print_method(ty).filter(|_| is_visible) {
+            let mut body = Vec::new();
+            let is_direct = method.path.is_empty();
+            let takes_nil = match method.found {
+                Found::Method(index) => is_direct && self.needs_pointer(index),
+                Found::Field => false,
+            };
+            let base = Located::Value(self.operand(ty, parts.clone()));
+            // What the method itself prints comes before the line.
+            body.push(statement(ExpressionKind::RuntimeCall(
+                &runtime::PRINT_DIRECT,
+                Vec::new(),
+            )));
+            if let Ok(text) = self.text_of(base, &method, &mut body) {
+                body.push(statement(ExpressionKind::RuntimeCall(
+                    &runtime::PRINT_COLLECTED,
+                    Vec::new(),
+                )));
+                body.push(statement(ExpressionKind::RuntimeCall(
+                    &runtime::PRINT_BYTES,
+                    text,
+                )));
+            }
+            if has_nil && !takes_nil {
+                self.print_unless_nil(&parts, body, output);
+            } else {
+                output.append(&mut body);
+            }
+            return;
+        }
+        if has_nil {
+            let mut body = Vec::new();
+            let target = target.filter(|&target| {
+                is_first
+                    && (self.types.fields(target).is_some() || self.types.element(target).is_some())
+                    && self.types.underlying(target) != GoType::String
+            });
+            let pointer = parts[0].clone();
+            if let Some(target) = target {
+                body.push(print_text(b"&"));
+                let pointer = self.operand(ty, vec![pointer]);
+                if let Ok(place) = self.pointee(Position::LIBRARY, pointer, &mut body) {
+                    let value = self.load(&place, &mut body);
+                    let parts = self.parts_of(value);
+                    self.print_value(target, parts, false, is_visible, &mut body);
+                }
+            } else {
+                body.push(statement(ExpressionKind::RuntimeCall(
+                    &runtime::GO_PRINT_POINTER,
+                    vec![pointer],
+                )));
+            }
+            self.print_unless_nil(&parts, body, output);
+            return;
+        }
+        let call = match self.types.underlying(ty) {
+            GoType::Slice(_) | GoType::Array(_) | GoType::Structure(_) => {
+                ExpressionKind::Call(self.helper(Helper::Print(ty, is_visible)), parts)
             }
             GoType::String => ExpressionKind::RuntimeCall(&runtime::PRINT_BYTES, parts),
-            _ => {
+            basic => {
                 for part in parts {
-                    output.push(crate::statements::print_scalar(ty, part));
+                    output.push(crate::statements::print_scalar(basic, part));
                 }
                 return;
             }
@@ -210,8 +434,22 @@ impl Checker<'_> {
         output.push(statement(call));
     }
 
-    /// Returns the array at an index of an array of arrays, and creates it if nothing has used
-    /// it before. The operands must have no effects.
+    fn print_unless_nil(
+        &self,
+        parts: &[hir::Expression],
+        body: Vec<hir::Statement>,
+        output: &mut Vec<hir::Statement>,
+    ) {
+        let nil = null(parts[0].ty.unwrap_or(Type::Ptr));
+        output.push(hir::Statement::If {
+            condition: compare(IntPredicate::Eq, parts[0].clone(), nil),
+            then_body: vec![print_text(b"<nil>")],
+            else_body: body,
+        });
+    }
+
+    /// Returns the array or structure at an index of an array of these, and creates it if nothing
+    /// has used it before. The operands must have no effects.
     pub(crate) fn inner(
         &mut self,
         array: hir::Expression,
@@ -228,7 +466,14 @@ impl Checker<'_> {
         };
         let result = self.temporary(stored);
         output.push(hir::Statement::Declare(result, Some(get)));
-        let new = self.zero(ty).swap_remove(0);
+        let new = if self.types.fields(ty).is_some() {
+            make(
+                stored,
+                ExpressionKind::Call(self.helper(Helper::Zero(ty)), Vec::new()),
+            )
+        } else {
+            self.zero(ty).swap_remove(0)
+        };
         let inner = local(result, stored);
         let set =
             ExpressionKind::ArraySet(Box::new(array), Box::new(index), Box::new(inner.clone()));

@@ -9,11 +9,12 @@ use neon_nir::{Constant, IntPredicate, Type};
 
 use crate::ast::{self, BinaryOp, StatementKind};
 use crate::check::{
-    Builtin, Checker, Entity, Result, check_count, check_values, constant, declare_parts, location,
+    Builtin, Checker, Entity, Result, check_count, check_values, constant, location,
 };
 use crate::error::Position;
 use crate::helpers::assign;
-use crate::lists::{Place, add, compare, int, local};
+use crate::lists::{add, compare, int, local};
+use crate::places::Place;
 use crate::types::{GoType, Value};
 use crate::values::{Operand, OperandKind, convert, value_of};
 
@@ -78,6 +79,11 @@ impl Checker<'_> {
                     self.variables(spec, output)?;
                 }
             }
+            StatementKind::Types(specs) => {
+                for spec in specs {
+                    self.local_type(spec)?;
+                }
+            }
             StatementKind::Define(targets, values) => {
                 self.define(position, targets, values, output)?;
             }
@@ -90,7 +96,7 @@ impl Checker<'_> {
                 check_values(position, places.len(), values.len())?;
                 let mut converted = Vec::new();
                 for (value, place) in values.into_iter().zip(&places) {
-                    converted.push(match place.ty() {
+                    converted.push(match self.place_type(place) {
                         Some(ty) => self.assignable(value, ty, "assignment")?,
                         None => self.stored(value)?,
                     });
@@ -106,6 +112,15 @@ impl Checker<'_> {
                 let old = Operand {
                     position: target.position,
                     ..old
+                };
+                let old = match old.kind {
+                    // The new value is computed before the variable changes, but only once.
+                    OperandKind::Object(_) => {
+                        let ty = old.ty;
+                        let parts = self.detach(old, output);
+                        self.operand(ty, parts)
+                    }
+                    _ => old,
                 };
                 let value = self.expression(value)?;
                 let ty = old.ty;
@@ -164,8 +179,7 @@ impl Checker<'_> {
         if let (Some(ty), true) = (ty, spec.values.is_empty()) {
             for name in &spec.names {
                 let zero = self.zero(ty);
-                let local = self.declare_variable(name, ty)?;
-                declare_parts(local, zero, output);
+                self.declare_variable(name, ty, zero, output)?;
             }
             return Ok(());
         }
@@ -175,8 +189,7 @@ impl Checker<'_> {
         let types: Vec<GoType> = values.iter().map(|value| value.ty).collect();
         let values = self.all_parts(values, output);
         for ((name, ty), parts) in spec.names.iter().zip(types).zip(values) {
-            let local = self.declare_variable(name, ty)?;
-            declare_parts(local, parts, output);
+            self.declare_variable(name, ty, parts, output)?;
         }
         Ok(())
     }
@@ -200,7 +213,7 @@ impl Checker<'_> {
     }
 
     /// Gives a value the type that a variable with it has.
-    fn stored(&mut self, value: Operand) -> Result<Operand> {
+    pub(crate) fn stored(&mut self, value: Operand) -> Result<Operand> {
         if value.ty == GoType::Nil {
             return value.position.semantic("use of untyped nil in assignment");
         }
@@ -221,8 +234,8 @@ impl Checker<'_> {
         let mut converted = Vec::new();
         for (value, target) in values.into_iter().zip(&names) {
             converted.push(match target {
-                Definition::Existing(place) if place.ty().is_some() => {
-                    let ty = place.ty().unwrap_or(value.ty);
+                Definition::Existing(place) if self.place_type(place).is_some() => {
+                    let ty = self.place_type(place).unwrap_or(value.ty);
                     self.assignable(value, ty, "assignment")?
                 }
                 _ => self.stored(value)?,
@@ -233,8 +246,7 @@ impl Checker<'_> {
         for ((target, ty), parts) in names.into_iter().zip(types).zip(values) {
             match target {
                 Definition::New(name) => {
-                    let local = self.declare_variable(&name, ty)?;
-                    declare_parts(local, parts, output);
+                    self.declare_variable(&name, ty, parts, output)?;
                 }
                 Definition::Existing(place) => self.store(place, parts, output),
             }
@@ -300,8 +312,9 @@ impl Checker<'_> {
                 }
                 return self.print_line(call.position, arguments, output);
             }
-            if let Some(index) = self.called_function(callee)? {
-                let call = self.call(call.position, index, arguments, *is_spread)?;
+            if let Some((_, call)) =
+                self.function_call(call.position, callee, arguments, *is_spread)?
+            {
                 output.push(hir::Statement::Expression(call));
                 return Ok(());
             }
@@ -334,11 +347,18 @@ impl Checker<'_> {
             let mut value = self.assignable(value, ty, "argument to fmt.Println")?;
             if ty == GoType::Nil {
                 value.kind = OperandKind::Constant(Value::Text(b"<nil>".to_vec()));
-            } else if !value.is_constant() {
+            } else if !value.is_constant() || self.calls_methods(ty, true) {
                 let parts = self.detach(value, output);
                 value = self.operand(ty, parts);
             }
             values.push(value);
+        }
+        // Methods can print something themselves, which comes before this line.
+        let is_collected = values
+            .iter()
+            .any(|value| self.calls_methods(value.ty, true));
+        if is_collected {
+            output.push(runtime_call(position, &runtime::PRINT_COLLECT, Vec::new()));
         }
         // Text that is known now is printed together.
         let mut text = Vec::new();
@@ -355,12 +375,19 @@ impl Checker<'_> {
                     print_text(position, &mut text, output);
                     let ty = value.ty;
                     let parts = self.parts_of(value);
-                    self.print_parts(ty, parts, output);
+                    self.print_value(ty, parts, true, true, output);
                 }
             }
         }
         text.push(b'\n');
         print_text(position, &mut text, output);
+        if is_collected {
+            output.push(runtime_call(
+                position,
+                &runtime::PRINT_COLLECTED,
+                Vec::new(),
+            ));
+        }
         Ok(())
     }
 
@@ -377,20 +404,21 @@ impl Checker<'_> {
             if variables.is_empty() {
                 return position.semantic("not enough return values");
             }
-            for ((name, local), ty) in variables.into_iter().zip(types) {
-                if name != "_"
-                    && !matches!(self.lookup(&name), Some(Entity::Variable(found, _)) if found == local)
-                {
+            for (name, entity) in variables {
+                let id = |entity: &Entity| match entity {
+                    Entity::Variable(id, _) | Entity::Boxed(id, _) => Some(*id),
+                    _ => None,
+                };
+                if name != "_" && self.lookup(&name).as_ref().and_then(id) != id(&entity) {
                     let message = format!("result parameter {name} not in scope at return");
                     return position.semantic(message);
                 }
-                let result = Operand {
-                    is_addressable: true,
-                    ..{
-                        let parts = self.local_parts(local, ty);
-                        self.operand(ty, parts)
-                    }
+                let place = match entity {
+                    Entity::Boxed(id, ty) => self.boxed_place(id, ty),
+                    Entity::Variable(id, ty) => Place::Variable(id, ty),
+                    _ => continue,
                 };
+                let result = self.load(&place, output);
                 parts.extend(self.detach(result, output));
             }
         } else {
@@ -435,7 +463,7 @@ impl Checker<'_> {
 
     fn condition(&mut self, condition: &ast::Expression) -> Result<hir::Expression> {
         let value = self.expression(condition)?;
-        if value.ty != GoType::Bool {
+        if value.ty.basic() != GoType::Bool {
             let message = format!(
                 "a condition of type {} must be boolean",
                 self.types.name(value.ty)
@@ -492,6 +520,7 @@ impl Checker<'_> {
         let condition = condition.map(|condition| self.condition(condition));
         let condition = condition.transpose()?;
         let mut update = Vec::new();
+        self.renew_variables(&mut update);
         if let Some(post) = &statement.post {
             self.statement(post, None, &mut update)?;
         }
@@ -515,6 +544,41 @@ impl Checker<'_> {
         Ok(())
     }
 
+    /// Gives the variables of a loop new objects for the next iteration, since something can
+    /// still refer to those of the last one.
+    fn renew_variables(&mut self, output: &mut Vec<hir::Statement>) {
+        let scope = self.frame.scopes.last();
+        let mut variables: Vec<_> = scope
+            .into_iter()
+            .flat_map(HashMap::values)
+            .filter_map(|entity| match entity {
+                Entity::Boxed(id, ty) => Some((*id, *ty, true)),
+                Entity::Variable(id, ty) => Some((*id, *ty, false)),
+                _ => None,
+            })
+            .collect();
+        variables.sort_unstable_by_key(|(id, ..)| *id);
+        for (id, ty, is_boxed) in variables {
+            if !is_boxed && !self.types.is_compound(ty) {
+                continue;
+            }
+            let place = if is_boxed {
+                self.boxed_place(id, ty)
+            } else {
+                Place::Variable(id, ty)
+            };
+            let value = self.load(&place, output);
+            let parts = self.by_value(value);
+            let mut parts = self.settle(parts, output);
+            if is_boxed {
+                parts = vec![self.in_object(ty, parts, output)];
+            }
+            for (index, part) in parts.into_iter().enumerate() {
+                output.push(assign(hir::LocalId(id.0 + index), part));
+            }
+        }
+    }
+
     /// Runs statements for each number, element or character.
     fn range_statement(
         &mut self,
@@ -525,7 +589,20 @@ impl Checker<'_> {
     ) -> Result<()> {
         let position = range.value.position;
         let mut value = self.expression(&range.value)?;
-        let ty = value.ty;
+        let mut ty = value.ty;
+        if let Some(target) = self.types.target(ty)
+            && self.types.length(target).is_some()
+        {
+            // The elements are read from the array itself, which is not copied.
+            ty = target;
+            let has_values = range.targets.len() > 1;
+            if has_values {
+                value = self.follow_array(value, output);
+            }
+            value.ty = target;
+            value.is_addressable = false;
+        }
+        let is_text = ty.basic() == GoType::String;
         let [key_target, value_target] = [0, 1].map(|index| {
             let target = range.targets.get(index);
             target
@@ -567,7 +644,7 @@ impl Checker<'_> {
             {
                 // The number gets the type of the variable.
                 let place = self.place(target, false, &mut Vec::new())?;
-                key_ty = place.ty().unwrap_or(key_ty);
+                key_ty = self.place_type(&place).unwrap_or(key_ty);
             }
             let value = self.assignable(value, key_ty, "range clause")?;
             if !key_ty.is_integer() {
@@ -583,7 +660,7 @@ impl Checker<'_> {
         output.push(hir::Statement::Declare(key, Some(zero)));
         let key_value = local(key, count_ty);
         let next = self.temporary(count_ty);
-        if ty == GoType::String {
+        if is_text {
             output.push(hir::Statement::Declare(next, None));
         }
 
@@ -596,7 +673,7 @@ impl Checker<'_> {
         self.frame.scopes.push(HashMap::new());
         let mut statements = Vec::new();
         let mut current = vec![self.operand(key_ty, vec![key_value.clone()])];
-        if ty == GoType::String {
+        if is_text {
             let (character, after) = self.decode(&parts, key_value.clone(), &mut statements);
             statements.push(assign(next, after));
             current.push(self.operand(GoType::Int32, vec![character]));
@@ -620,7 +697,7 @@ impl Checker<'_> {
             };
             if !range.is_definition {
                 let place = self.place(target, false, &mut statements)?;
-                let ty = place.ty().unwrap_or(value.ty);
+                let ty = self.place_type(&place).unwrap_or(value.ty.default());
                 let value = self.assignable(value, ty, "range clause")?;
                 let parts = self.by_value(value);
                 self.store(place, parts, &mut statements);
@@ -640,8 +717,7 @@ impl Checker<'_> {
             new.push(name.text.clone());
             let ty = value.ty;
             let parts = self.by_value(value);
-            let variable = self.declare_variable(&name, ty)?;
-            declare_parts(variable, parts, &mut statements);
+            self.declare_variable(&name, ty, parts, &mut statements)?;
         }
         if range.is_definition && new.is_empty() {
             return position.semantic("no new variables on left side of :=");
@@ -650,7 +726,7 @@ impl Checker<'_> {
         self.frame.scopes.pop();
         self.frame.targets.pop();
 
-        let update = if ty == GoType::String {
+        let update = if is_text {
             assign(key, local(next, count_ty))
         } else {
             let sum = crate::helpers::binary(neon_nir::BinaryOp::Add, key_value.clone(), one);
@@ -802,13 +878,16 @@ impl Checker<'_> {
                 if value.ty.is_untyped() && tag.ty.is_numeric() {
                     value = convert(self, value, tag.ty, "switch case")?;
                 }
+                if value.ty == GoType::UntypedString && tag.ty.basic() == GoType::String {
+                    value.ty = tag.ty;
+                }
                 let constant = match &value.kind {
                     OperandKind::Constant(constant) => Some(constant.clone()),
                     _ => None,
                 };
                 if let Some(constant) = &constant
                     && value.ty == tag.ty
-                    && tag.ty != GoType::Bool
+                    && tag.ty.basic() != GoType::Bool
                     && !seen.insert(constant.clone())
                 {
                     let message = format!("duplicate case {constant} in expression switch");

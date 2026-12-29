@@ -84,6 +84,20 @@ pub const GO_PRINT_F64: RuntimeFunction = procedure("neon_go_print_f64", &[F64])
 /// message (address, length). Does not return.
 pub const GO_PANIC: RuntimeFunction = procedure("neon_go_panic", &[Ptr, I64]);
 
+/// Prints where an object is, like a pointer in Go. The number stays the same for an object, but is
+/// not its address.
+pub const GO_PRINT_POINTER: RuntimeFunction = procedure("neon_go_print_pointer", &[Ref]);
+
+/// Collects what is printed from now on until [`PRINT_COLLECTED`], which prints it. This can be
+/// nested, but nothing becomes a part of what is collected around it.
+pub const PRINT_COLLECT: RuntimeFunction = procedure("neon_print_collect", &[]);
+
+/// Prints directly until [`PRINT_COLLECTED`], even within [`PRINT_COLLECT`].
+pub const PRINT_DIRECT: RuntimeFunction = procedure("neon_print_direct", &[]);
+
+/// Ends the last [`PRINT_COLLECT`] or [`PRINT_DIRECT`].
+pub const PRINT_COLLECTED: RuntimeFunction = procedure("neon_print_collected", &[]);
+
 /// Ends the program like [`GO_PANIC`] because of a wrong index (what is wrong, as in the
 /// constants below; the index; the number that it exceeds; 1 if the index is unsigned or else
 /// 0). Does not return.
@@ -418,6 +432,10 @@ pub const ALL: &[RuntimeFunction] = &[
     GO_PRINT_F32,
     GO_PRINT_F64,
     GO_PANIC,
+    GO_PRINT_POINTER,
+    PRINT_COLLECT,
+    PRINT_DIRECT,
+    PRINT_COLLECTED,
     GO_BOUNDS,
     GO_GROW,
     GO_CHECK_MAKE,

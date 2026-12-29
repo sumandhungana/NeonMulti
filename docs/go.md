@@ -1,6 +1,6 @@
 # Go
 
-`neon run main.go` compiles Go source to a native executable and runs it. The first two
+`neon run main.go` compiles Go source to a native executable and runs it. The first three
 steps of the plan work. [ADR 19](adr/0019-go.md) has the decisions behind the others and the
 measurements.
 
@@ -20,10 +20,17 @@ used to test.
   numbers, `[]byte` and `[]rune`.
 - Arrays and slices of all these types, also nested, with composite literals, `append`, `copy`,
   `make`, `len` and `cap`. Slices grow to the same capacities as in Go.
+- Structures, also without a name, with tags and embedded fields; `==` and composite literals for
+  them.
+- Pointers to variables, fields, elements and structures; `new`, also with a value.
+- Defined types and aliases, in the package and in functions, and methods for the former.
+- Functions, methods and function literals as values. Literals share the variables of the
+  functions around them, and each iteration of a loop has its own.
 - Variables of the package, initialized in the order in which they depend on each other.
 - `if`, `for`, also with `range` over numbers, strings, arrays and slices, `switch` with
   `fallthrough`, `break` and `continue` with labels.
-- `fmt.Println` as a statement, for values of these types.
+- `fmt.Println` as a statement, for values of these types. It calls the methods `String` and
+  `Error` like Go.
 - Go's rules on unused variables, imports and labels, on missing `return`, and on duplicate
   cases.
 - Dividing by zero, shifting by a negative count, and wrong indices, bounds and sizes end the
@@ -33,6 +40,15 @@ Everything else is reported as "not supported yet" with its position. Only the f
 is reported, and the messages are not always those of Go.
 
 ## Known differences
+
+- The addresses that `fmt.Println` prints for pointers and functions are other ones. Two pointers
+  to the same number, string or the like can show different addresses, but are equal.
+- If `String` or `Error` panics for a `nil` pointer, the program ends. Go prints `<nil>`.
+- Types that consist only of lists of themselves, as in `type T []T`, and structures with more
+  than 1000 values are not supported. Neither are `T.Method` for methods of embedded fields and
+  `(*T).Method` for methods whose receiver is no pointer.
+- A constant can depend on the size of an array type that depends on this constant. Go reports
+  that.
 
 - After a panic, the lines about goroutines are missing.
 - Go ends a program that calls functions too deeply with a message once they need 1 GB. Here,
@@ -53,7 +69,7 @@ programs that both reject. Everything else is reported as "not supported yet".
 |---|---|---|
 | GO1 (done) | `package main`, functions, all number types, `bool`, constants with `iota`, `if`, `for`, `switch`, constant text, `fmt.Println` for these, errors for unused variables and imports | - |
 | GO2 (done) | Strings, arrays, slices, `append`, `copy`, `range`, several results, package variables | - |
-| GO3 | Structures, pointers, methods, embedding, functions as values | GO2 |
+| GO3 (done) | Structures, pointers, methods, embedding, functions as values | GO2 |
 | GO4 | Interfaces, `any`, type switches, `error`, `defer`, `panic`, `recover`, `fmt.Printf` | GO3 |
 | GO5 | Maps, generic functions and types | GO4 |
 | GO6 | Goroutines, channels, `select`, `sync`, recognizing deadlocks | GO4; fibers, after an ADR of their own |

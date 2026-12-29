@@ -5,14 +5,15 @@ use std::mem;
 
 use neon_hir as hir;
 use neon_hir::{ExpressionKind, FunctionIndex, GlobalIndex, LocalId, LoopId};
-use neon_nir::{Constant, SourceFileId, SourceLocation, Type};
+use neon_nir::{Constant, HeapTypeId, SourceFileId, SourceLocation, Type};
 
 use crate::ast::{self, TypeKind};
 use crate::error::{GoError, Position};
+use crate::functions::{Callable, Capture, Captured};
 use crate::helpers::Helper;
 use crate::lists::zero_constant;
 use crate::statements::Target;
-use crate::types::{GoType, Types, Value};
+use crate::types::{Field, GoType, Signature, Types, Unusable, Value};
 use crate::{lexer, parser};
 
 pub(crate) type Result<T> = std::result::Result<T, GoError>;
@@ -37,7 +38,6 @@ const UNSUPPORTED: &[&str] = &[
     "imag",
     "max",
     "min",
-    "new",
     "panic",
     "print",
     "println",
@@ -49,6 +49,8 @@ const UNSUPPORTED: &[&str] = &[
 #[derive(Debug, Clone)]
 pub(crate) enum Entity {
     Type(GoType),
+    /// A type of the package, by its position in [`Checker::package_types`].
+    PackageType(usize),
     Constant(GoType, Value),
     /// A constant of the package, by its position in [`Checker::constants`].
     PackageConstant(usize),
@@ -56,6 +58,8 @@ pub(crate) enum Entity {
     Nil,
     /// The first of the variables in HIR that hold the parts of the value.
     Variable(LocalId, GoType),
+    /// The variable in HIR that holds the object for a variable that something refers to.
+    Boxed(LocalId, GoType),
     /// A variable of the package, by its position in [`Checker::variables`].
     PackageVariable(usize),
     /// A function, by its position in [`Checker::functions`].
@@ -73,15 +77,21 @@ pub(crate) enum Builtin {
     Copy,
     Length,
     Make,
+    New,
 }
 
-/// The parameters and results of a function.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Signature {
-    pub(crate) parameters: Vec<GoType>,
-    /// Whether the last parameter, a slice, takes any number of arguments.
-    pub(crate) is_variadic: bool,
-    pub(crate) results: Vec<GoType>,
+struct PackageType<'a> {
+    spec: &'a ast::TypeSpec,
+    state: TypeState,
+}
+
+#[derive(Clone, Copy)]
+enum TypeState {
+    Unknown,
+    /// What it means is being found out. It has a position in [`Types`] unless it is only
+    /// another name.
+    InProgress(Option<usize>),
+    Known(GoType),
 }
 
 struct PackageConstant<'a> {
@@ -150,19 +160,29 @@ pub(crate) struct Frame {
     pub(crate) unused: BTreeMap<LocalId, ast::Name>,
     pub(crate) results: Vec<GoType>,
     /// The results, if they have names.
-    pub(crate) result_variables: Vec<(String, LocalId)>,
+    pub(crate) result_variables: Vec<(String, Entity)>,
+    /// Where the variables were declared.
+    pub(crate) declared: BTreeMap<LocalId, Position>,
+    /// Whether it is a function literal, which can use the variables of the function around it.
+    pub(crate) is_literal: bool,
+    /// The variables of other functions that it uses.
+    pub(crate) captures: Vec<Capture>,
+    pub(crate) captured: Captured,
     /// The loops and switches around the current statement.
     pub(crate) targets: Vec<Target>,
-    next_loop: usize,
+    pub(crate) next_loop: usize,
     /// The labels seen so far, and whether they were used.
     pub(crate) labels: HashMap<String, (Position, bool)>,
     /// Whether it belongs to the library, which does not see the names of the program.
-    is_library: bool,
+    pub(crate) is_library: bool,
 }
 
 pub(crate) struct Checker<'a> {
     pub(crate) types: Types,
     package: HashMap<&'a str, Entity>,
+    package_types: Vec<PackageType<'a>>,
+    /// How many types are being found out.
+    unknown_types: usize,
     constants: Vec<PackageConstant<'a>>,
     variables: Vec<PackageVariable>,
     initializers: Vec<Initializer<'a>>,
@@ -171,8 +191,20 @@ pub(crate) struct Checker<'a> {
     /// among the parts and the type. The caller reads them right after a call.
     results: HashMap<(usize, Type), GlobalIndex>,
     pub(crate) functions: Vec<Signature>,
+    /// The types of the receivers of methods, by the positions of these.
+    pub(crate) receivers: HashMap<usize, GoType>,
+    /// The methods of defined types, by the positions of these and the name.
+    pub(crate) methods: HashMap<(usize, String), usize>,
     /// The code of each function, once it exists.
-    code: Vec<Option<hir::Function>>,
+    pub(crate) code: Vec<Option<hir::Function>>,
+    /// The functions that are used as values, by their signatures, and the types of the objects.
+    pub(crate) callables: BTreeMap<usize, BTreeMap<Callable, HeapTypeId>>,
+    /// Function literals by where they are.
+    pub(crate) literals: HashMap<Position, usize>,
+    /// Those of the declaration that is being checked.
+    pub(crate) new_literals: HashSet<usize>,
+    /// Where variables are declared that need an object, because something refers to them.
+    pub(crate) boxed: HashSet<Position>,
     library: &'a ast::File,
     helpers: HashMap<Helper, usize>,
     pending: Vec<(usize, Pending<'a>)>,
@@ -182,6 +214,8 @@ pub(crate) struct Checker<'a> {
     /// What the current declaration of the package refers to.
     pub(crate) references: BTreeSet<Reference>,
     depth: usize,
+    /// The functions around the one being checked, outermost first.
+    pub(crate) outer: Vec<Frame>,
     pub(crate) frame: Frame,
 }
 
@@ -191,13 +225,21 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
     let mut checker = Checker {
         types: Types::default(),
         package: HashMap::new(),
+        package_types: Vec::new(),
+        unknown_types: 0,
         constants: Vec::new(),
         variables: Vec::new(),
         initializers: Vec::new(),
         globals: Vec::new(),
         results: HashMap::new(),
         functions: Vec::new(),
+        receivers: HashMap::new(),
+        methods: HashMap::new(),
         code: Vec::new(),
+        callables: BTreeMap::new(),
+        literals: HashMap::new(),
+        new_literals: HashSet::new(),
+        boxed: HashSet::new(),
         library: &library,
         helpers: HashMap::new(),
         pending: Vec::new(),
@@ -205,6 +247,7 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         iota: None,
         references: BTreeSet::new(),
         depth: 0,
+        outer: Vec::new(),
         frame: Frame::default(),
     };
     checker.declare_package(file)?;
@@ -222,6 +265,7 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
     let mut references = Vec::new();
     for (index, function) in file.functions.iter().enumerate() {
         match &*function.name.text {
+            _ if function.receiver.is_some() => {}
             "init" => functions.push(FunctionIndex(index)),
             "main" => main = Some(FunctionIndex(index)),
             _ => {}
@@ -248,7 +292,14 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
     entry.extend(checker.initialization_order(&references)?);
     entry.extend(functions);
     entry.push(main);
-    while let Some((index, pending)) = checker.pending.pop() {
+    // Some code depends on everything else.
+    let is_early = |(_, pending): &(usize, Pending<'_>)| match pending {
+        Pending::Helper(helper) => !helper.is_late(),
+        Pending::Library(_) => true,
+    };
+    while let Some(last) = checker.pending.len().checked_sub(1) {
+        let next = checker.pending.iter().rposition(is_early).unwrap_or(last);
+        let (index, pending) = checker.pending.remove(next);
         match pending {
             Pending::Library(function) => checker.function(index, function, true)?,
             Pending::Helper(helper) => {
@@ -283,6 +334,15 @@ impl<'a> Checker<'a> {
             let name = import.name.as_ref().map_or("fmt", |name| &name.text);
             self.declare_in_package(name, import.position, Entity::Format(index))?;
         }
+        for spec in &file.types {
+            check_name(&spec.name)?;
+            let entity = Entity::PackageType(self.package_types.len());
+            self.package_types.push(PackageType {
+                spec,
+                state: TypeState::Unknown,
+            });
+            self.declare_in_package(&spec.name.text, spec.name.position, entity)?;
+        }
         for spec in &file.constants {
             for (index, name) in spec.names.iter().enumerate() {
                 check_name(name)?;
@@ -302,8 +362,12 @@ impl<'a> Checker<'a> {
         }
         for (index, function) in file.functions.iter().enumerate() {
             let name = &*function.name.text;
+            if function.receiver.is_some() {
+                continue;
+            }
+            let signature = &function.signature;
             if matches!(name, "init" | "main")
-                && !(function.parameters.is_empty() && function.results.is_empty())
+                && !(signature.parameters.is_empty() && signature.results.is_empty())
             {
                 let message = format!("func {name} must have no arguments and no return values");
                 return function.name.position.semantic(message);
@@ -318,10 +382,159 @@ impl<'a> Checker<'a> {
         let count = file.functions.len();
         self.functions = vec![Signature::default(); count];
         self.code.resize_with(count, || None);
+        let mut types = Vec::new();
+        for index in 0..self.package_types.len() {
+            let name = &self.package_types[index].spec.name;
+            types.push((name.position, self.package_type(index, name.position)?));
+        }
+        for (position, ty) in types {
+            self.check_type(position, ty)?;
+        }
         for (index, function) in file.functions.iter().enumerate() {
-            self.functions[index] = self.signature(function)?;
+            self.functions[index] = self.signature(&function.signature)?;
+            if let Some(receiver) = &function.receiver {
+                self.declare_method(index, &function.name, receiver)?;
+            }
         }
         Ok(())
+    }
+
+    fn declare_method(
+        &mut self,
+        index: usize,
+        name: &ast::Name,
+        receiver: &ast::Parameter,
+    ) -> Result<()> {
+        let position = receiver.ty.position;
+        let ty = self.ty(&receiver.ty)?;
+        let base = match ty {
+            GoType::Pointer(_) => self.types.target(ty).unwrap_or(ty),
+            _ => ty,
+        };
+        let shown = self.types.name(base);
+        let Some(defined) = base.defined_index() else {
+            return position.semantic(format!("invalid receiver type {shown}"));
+        };
+        if self.types.target(base).is_some() {
+            let message = format!("invalid receiver type {shown} (pointer type)");
+            return position.semantic(message);
+        }
+        self.receivers.insert(index, ty);
+        if name.text == "_" {
+            return Ok(());
+        }
+        let fields = self.types.fields(base).unwrap_or_default();
+        if fields.iter().any(|field| field.name == name.text) {
+            let message = format!("field and method with the same name {}", name.text);
+            return name.position.semantic(message);
+        }
+        let key = (defined, name.text.clone());
+        if self.methods.insert(key, index).is_some() {
+            let message = format!("method {shown}.{} already declared", name.text);
+            return name.position.semantic(message);
+        }
+        Ok(())
+    }
+
+    // Types
+
+    /// Returns what a type of the package means, and finds that out if it is not known yet.
+    pub(crate) fn package_type(&mut self, index: usize, position: Position) -> Result<GoType> {
+        let spec = self.package_types[index].spec;
+        match self.package_types[index].state {
+            TypeState::Known(ty) => return Ok(ty),
+            TypeState::InProgress(Some(defined)) => return Ok(GoType::Named(defined)),
+            TypeState::InProgress(None) => {
+                let message = format!("invalid recursive type {}", spec.name.text);
+                return position.semantic(message);
+            }
+            TypeState::Unknown => {}
+        }
+        let defined = (!spec.is_alias).then(|| self.types.define(&spec.name.text));
+        self.package_types[index].state = TypeState::InProgress(defined);
+        // It does not see the names of the function that uses it.
+        let frame = mem::take(&mut self.frame);
+        self.unknown_types += 1;
+        let ty = self.nested(position, |checker| checker.ty(&spec.ty))?;
+        self.unknown_types -= 1;
+        self.frame = frame;
+        let ty = match defined {
+            Some(defined) => {
+                self.types.complete(defined, ty);
+                self.types.defined(defined)
+            }
+            None => ty,
+        };
+        self.package_types[index].state = TypeState::Known(ty);
+        Ok(ty)
+    }
+
+    /// Declares a type within a function.
+    pub(crate) fn local_type(&mut self, spec: &ast::TypeSpec) -> Result<()> {
+        let position = spec.name.position;
+        if spec.is_alias {
+            let ty = self.ty(&spec.ty)?;
+            return self.declare(&spec.name, Entity::Type(ty));
+        }
+        // It can refer to itself.
+        let defined = self.types.define(&spec.name.text);
+        self.declare(&spec.name, Entity::Type(GoType::Named(defined)))?;
+        self.unknown_types += 1;
+        let ty = self.ty(&spec.ty)?;
+        self.unknown_types -= 1;
+        self.types.complete(defined, ty);
+        let ty = self.types.defined(defined);
+        self.check_type(position, ty)?;
+        if let Some(scope) = self.frame.scopes.last_mut()
+            && spec.name.text != "_"
+        {
+            scope.insert(spec.name.text.clone(), Entity::Type(ty));
+        }
+        Ok(())
+    }
+
+    /// Reports a type that has no values.
+    fn check_type(&mut self, position: Position, ty: GoType) -> Result<()> {
+        match self.types.check(ty) {
+            Ok(()) => Ok(()),
+            Err(Unusable::Recursive(ty)) => {
+                let name = self.types.name(ty);
+                position.semantic(format!("invalid recursive type {name}"))
+            }
+            Err(Unusable::OnlyLists) => {
+                position.unsupported("types that consist only of lists of themselves")
+            }
+            Err(Unusable::TooLarge) => position.unsupported("types this large"),
+        }
+    }
+
+    fn structure(&mut self, fields: &[ast::Field]) -> Result<GoType> {
+        let mut result: Vec<Field> = Vec::new();
+        for field in fields {
+            let ty = self.ty(&field.ty)?;
+            if field.is_embedded {
+                let target = match ty {
+                    GoType::Pointer(_) => self.types.target(ty),
+                    _ => None,
+                };
+                if self.types.target(target.unwrap_or(ty)).is_some() {
+                    let message = "embedded field type cannot be a pointer";
+                    return field.ty.position.semantic(message);
+                }
+            }
+            for name in &field.names {
+                if name.text != "_" && result.iter().any(|other| other.name == name.text) {
+                    return name.position.semantic(format!("{} redeclared", name.text));
+                }
+                result.push(Field {
+                    name: name.text.clone(),
+                    ty,
+                    is_embedded: field.is_embedded,
+                    tag: field.tag.clone(),
+                });
+            }
+        }
+        Ok(self.types.structure(result))
     }
 
     fn declare_in_package(
@@ -375,7 +588,7 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn signature(&mut self, function: &ast::Function) -> Result<Signature> {
+    pub(crate) fn signature(&mut self, function: &ast::Signature) -> Result<Signature> {
         let mut types = |parameters: &[ast::Parameter]| {
             let types = parameters.iter().map(|parameter| self.ty(&parameter.ty));
             types.collect::<Result<_>>()
@@ -467,16 +680,33 @@ impl<'a> Checker<'a> {
 
     fn create_globals(&mut self, index: usize, ty: GoType) -> (GoType, GlobalIndex) {
         let global = GlobalIndex(self.globals.len());
-        for (part, ty) in self.types.parts(ty).into_iter().enumerate() {
+        for (part, ty) in self.types.held(ty).into_iter().enumerate() {
             let initializer = &self.initializers[self.variables[index].initializer];
             let position = initializer.variables.iter().position(|&v| v == Some(index));
             let name = &initializer.names[position.unwrap_or(0)].text;
             self.globals.push(hir::Global {
-                name: format!("main.{name}.{part}"),
+                name: format!("main.{name}.{index}.{part}"),
                 initial: zero_constant(ty),
             });
         }
         *self.variables[index].global.insert((ty, global))
+    }
+
+    /// Runs checks again if they find variables that need an object, so that these are known from
+    /// the start.
+    fn until_known(&mut self, run: impl Fn(&mut Self) -> Result<()>) -> Result<()> {
+        // Something else can be checked in the meantime.
+        let outer = mem::take(&mut self.new_literals);
+        loop {
+            let known = self.boxed.len();
+            run(self)?;
+            if self.boxed.len() == known {
+                break;
+            }
+            self.forget_literals();
+        }
+        self.new_literals = outer;
+        Ok(())
     }
 
     /// Creates the function that initializes variables, unless it exists.
@@ -490,16 +720,27 @@ impl<'a> Checker<'a> {
             }
             InitializerState::Known(_) => return Ok(()),
         }
+        let function = self.new_function(Signature::default());
+        let frame = mem::take(&mut self.frame);
+        let references = mem::take(&mut self.references);
+        let iota = self.iota.take();
+        self.until_known(|checker| checker.initializer_code(index, function))?;
+        self.frame = frame;
+        self.iota = iota;
+        let initializer = &mut self.initializers[index];
+        initializer.references = mem::replace(&mut self.references, references);
+        initializer.state = InitializerState::Known(FunctionIndex(function));
+        Ok(())
+    }
+
+    fn initializer_code(&mut self, index: usize, function: usize) -> Result<()> {
+        let initializer = &self.initializers[index];
         let (names, values) = (initializer.names.clone(), initializer.values);
         let (variables, declared) = (initializer.variables.clone(), initializer.ty);
-        let new_frame = Frame {
+        self.frame = Frame {
             scopes: vec![HashMap::new()],
             ..Frame::default()
         };
-        let frame = mem::replace(&mut self.frame, new_frame);
-        let references = mem::take(&mut self.references);
-        let iota = self.iota.take();
-
         let declared = declared.map(|ty| self.ty(ty)).transpose()?;
         let mut body = Vec::new();
         if let (Some(ty), []) = (declared, values) {
@@ -533,39 +774,33 @@ impl<'a> Checker<'a> {
             is_traced: false,
             body,
         };
-        let function = self.new_function(Signature::default());
         self.code[function] = Some(code);
-        self.frame = frame;
-        self.iota = iota;
-        let initializer = &mut self.initializers[index];
-        initializer.references = mem::replace(&mut self.references, references);
-        initializer.state = InitializerState::Known(FunctionIndex(function));
         Ok(())
     }
 
-    /// Creates the arrays that global variables hold from the start.
+    /// Creates the arrays and structures that global variables hold from the start.
     fn zero_function(&mut self) -> FunctionIndex {
         self.frame = Frame::default();
         let mut body = Vec::new();
         for index in 0..self.variables.len() {
-            if let Some((ty @ GoType::Array(_), global)) = self.variables[index].global {
-                for value in self.zero(ty) {
-                    let kind = ExpressionKind::AssignGlobal(global, Box::new(value));
-                    let ty = None;
-                    let location = None;
-                    body.push(hir::Statement::Expression(hir::Expression {
-                        ty,
-                        kind,
-                        location,
-                    }));
-                }
+            if let Some((ty, global)) = self.variables[index].global
+                && self.types.is_compound(ty)
+            {
+                let parts = self.zero(ty);
+                let parts = self.settle(parts, &mut body);
+                let value = self.in_object(ty, parts, &mut body);
+                body.push(hir::Statement::Expression(hir::Expression {
+                    ty: value.ty,
+                    kind: ExpressionKind::AssignGlobal(global, Box::new(value)),
+                    location: None,
+                }));
             }
         }
         let function = self.new_function(Signature::default());
         self.code[function] = Some(hir::Function {
             name: "main.<zero>".to_owned(),
             parameter_count: 0,
-            locals: Vec::new(),
+            locals: mem::take(&mut self.frame.locals),
             result: None,
             is_traced: false,
             body,
@@ -626,18 +861,17 @@ impl<'a> Checker<'a> {
 
     // Names
 
-    pub(crate) fn lookup(&self, name: &str) -> Option<Entity> {
-        let mut scopes = self.frame.scopes.iter().rev();
+    pub(crate) fn lookup(&mut self, name: &str) -> Option<Entity> {
+        if let Some(entity) = self.find_local(self.outer.len(), name) {
+            return Some(entity);
+        }
         let package = (!self.frame.is_library).then_some(&self.package);
-        let entity = scopes
-            .find_map(|scope| scope.get(name))
-            .or_else(|| package?.get(name));
-        if let Some(entity) = entity {
+        if let Some(entity) = package.and_then(|package| package.get(name)) {
             return Some(entity.clone());
         }
         Some(match name {
-            "true" => Entity::Constant(GoType::Bool, Value::Bool(true)),
-            "false" => Entity::Constant(GoType::Bool, Value::Bool(false)),
+            "true" => Entity::Constant(GoType::UntypedBool, Value::Bool(true)),
+            "false" => Entity::Constant(GoType::UntypedBool, Value::Bool(false)),
             "iota" => Entity::Iota,
             "nil" => Entity::Nil,
             "append" => Entity::Builtin(Builtin::Append),
@@ -645,6 +879,7 @@ impl<'a> Checker<'a> {
             "copy" => Entity::Builtin(Builtin::Copy),
             "len" => Entity::Builtin(Builtin::Length),
             "make" => Entity::Builtin(Builtin::Make),
+            "new" => Entity::Builtin(Builtin::New),
             _ => match GoType::from_name(name) {
                 Some(ty) => Entity::Type(ty),
                 None if self.frame.is_library => Entity::Function(self.functions_of_library(name)?),
@@ -665,14 +900,33 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn ty(&mut self, ty: &ast::Type) -> Result<GoType> {
+        let result = self.type_kind(ty)?;
+        // Types within others that are not known yet are checked along with those.
+        if self.unknown_types == 0 && !matches!(ty.kind, TypeKind::Name(_)) {
+            self.check_type(ty.position, result)?;
+        }
+        Ok(result)
+    }
+
+    fn type_kind(&mut self, ty: &ast::Type) -> Result<GoType> {
         match &ty.kind {
+            TypeKind::Pointer(target) => {
+                let target = self.type_kind(target)?;
+                Ok(self.types.pointer(target))
+            }
+            TypeKind::Function(signature) => {
+                let signature = self.signature(signature)?;
+                Ok(self.types.function(signature))
+            }
+            TypeKind::Structure(fields) => self.structure(fields),
             TypeKind::Name(name) => match self.lookup(name) {
+                Some(Entity::PackageType(index)) => self.package_type(index, ty.position),
                 Some(Entity::Type(ty)) => Ok(ty),
                 Some(_) => ty.position.semantic(format!("{name} is not a type")),
                 None => self.unknown(name, ty.position),
             },
             TypeKind::Slice(element) => {
-                let element = self.ty(element)?;
+                let element = self.type_kind(element)?;
                 Ok(self.types.slice(element))
             }
             TypeKind::Array(None, _) => ty
@@ -680,7 +934,7 @@ impl<'a> Checker<'a> {
                 .semantic("invalid use of [...] array (outside a composite literal)"),
             TypeKind::Array(Some(length), element) => {
                 let length = self.array_length(length)?;
-                let element = self.ty(element)?;
+                let element = self.type_kind(element)?;
                 self.array_type(ty.position, element, length)
             }
         }
@@ -694,7 +948,13 @@ impl<'a> Checker<'a> {
         length: i64,
     ) -> Result<GoType> {
         let array = self.types.array(element, length);
-        if self.types.go_size(array).max(length) > 1 << 40 {
+        // The size of types that are not known yet is checked later.
+        let size = if self.unknown_types == 0 {
+            self.types.go_size(array)
+        } else {
+            0
+        };
+        if size.max(length) > 1 << 40 {
             return position.unsupported("arrays this large");
         }
         Ok(array)
@@ -731,14 +991,54 @@ impl<'a> Checker<'a> {
         first
     }
 
+    /// Declares a variable with a value.
+    pub(crate) fn introduce(
+        &mut self,
+        name: &ast::Name,
+        ty: GoType,
+        parts: Vec<hir::Expression>,
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<Entity> {
+        // Arrays are objects anyway.
+        let is_boxed = name.text != "_"
+            && self.boxed.contains(&name.position)
+            && self.types.length(ty).is_none();
+        let (local, entity) = if is_boxed {
+            let parts = self.settle(parts, output);
+            let object = self.in_object(ty, parts, output);
+            let object_type = object.ty.unwrap_or(Type::Ptr);
+            let local = LocalId(self.frame.locals.len());
+            self.frame.locals.push(hir::Local {
+                name: name.text.clone(),
+                ty: object_type,
+            });
+            output.push(hir::Statement::Declare(local, Some(object)));
+            (local, Entity::Boxed(local, ty))
+        } else {
+            let local = self.locals(&name.text, ty);
+            declare_parts(local, parts, output);
+            (local, Entity::Variable(local, ty))
+        };
+        self.frame.declared.insert(local, name.position);
+        self.declare(name, entity.clone())?;
+        Ok(entity)
+    }
+
     /// Declares a variable that has to be used.
-    pub(crate) fn declare_variable(&mut self, name: &ast::Name, ty: GoType) -> Result<LocalId> {
-        let local = self.locals(&name.text, ty);
-        self.declare(name, Entity::Variable(local, ty))?;
-        if name.text != "_" {
+    pub(crate) fn declare_variable(
+        &mut self,
+        name: &ast::Name,
+        ty: GoType,
+        parts: Vec<hir::Expression>,
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<()> {
+        let entity = self.introduce(name, ty, parts, output)?;
+        if let (true, Entity::Variable(local, _) | Entity::Boxed(local, _)) =
+            (name.text != "_", entity)
+        {
             self.frame.unused.insert(local, name.clone());
         }
-        Ok(local)
+        Ok(())
     }
 
     pub(crate) fn new_loop(&mut self) -> LoopId {
@@ -764,7 +1064,7 @@ impl<'a> Checker<'a> {
     // Functions
 
     /// Reserves a place for a function.
-    fn new_function(&mut self, signature: Signature) -> usize {
+    pub(crate) fn new_function(&mut self, signature: Signature) -> usize {
         self.functions.push(signature);
         self.code.push(None);
         self.functions.len() - 1
@@ -805,7 +1105,7 @@ impl<'a> Checker<'a> {
                         ..Frame::default()
                     };
                     let frame = mem::replace(&mut self.frame, frame);
-                    let signature = self.signature(function)?;
+                    let signature = self.signature(&function.signature)?;
                     self.frame = frame;
                     let index = self.new_function(signature);
                     self.helpers.insert(helper, index);
@@ -833,31 +1133,65 @@ impl<'a> Checker<'a> {
     }
 
     fn function(&mut self, index: usize, function: &ast::Function, is_library: bool) -> Result<()> {
-        let signature = self.functions[index].clone();
-        self.frame = Frame {
-            scopes: vec![HashMap::new()],
-            results: signature.results.clone(),
-            is_library,
-            ..Frame::default()
+        // There can be several functions with these names.
+        let name = match &*function.name.text {
+            name if is_library => format!("<library>.{name}"),
+            name if function.receiver.is_some() => format!("main.{name}.{index}"),
+            name @ ("init" | "_") => format!("main.{name}.{index}"),
+            name => format!("main.{name}"),
         };
+        self.until_known(|checker| {
+            checker.frame = Frame {
+                is_library,
+                ..Frame::default()
+            };
+            checker.function_code(index, function, name.clone())
+        })
+    }
+
+    /// Creates the code of a function in the current frame.
+    pub(crate) fn function_code(
+        &mut self,
+        index: usize,
+        function: &ast::Function,
+        name: String,
+    ) -> Result<()> {
+        let signature = self.functions[index].clone();
+        self.frame.scopes = vec![HashMap::new()];
+        self.frame.results.clone_from(&signature.results);
 
         let mut body = Vec::new();
-        for (parameter, &ty) in function.parameters.iter().zip(&signature.parameters) {
+        let receiver = self.receivers.get(&index).copied();
+        let types = receiver.into_iter().chain(signature.parameters);
+        let parameters = function
+            .receiver
+            .iter()
+            .chain(&function.signature.parameters);
+        let mut boxed = Vec::new();
+        for (parameter, ty) in parameters.zip(types) {
             let name = parameter.name.as_ref();
             let local = self.locals(name.map_or("_", |name| &name.text), ty);
-            if let Some(name) = name {
-                self.declare(name, Entity::Variable(local, ty))?;
+            let Some(name) = name else {
+                continue;
+            };
+            if self.boxed.contains(&name.position) && self.types.length(ty).is_none() {
+                boxed.push((name, ty, local));
+                continue;
             }
+            self.frame.declared.insert(local, name.position);
+            self.declare(name, Entity::Variable(local, ty))?;
         }
         let parameter_count = self.frame.locals.len();
-        for (result, &ty) in function.results.iter().zip(&signature.results) {
+        for (name, ty, local) in boxed {
+            let parts = self.local_parts(local, ty);
+            self.introduce(name, ty, parts, &mut body)?;
+        }
+        for (result, &ty) in function.signature.results.iter().zip(&signature.results) {
             if let Some(name) = &result.name {
-                let local = self.locals(&name.text, ty);
-                self.declare(name, Entity::Variable(local, ty))?;
-                let variable = (name.text.clone(), local);
-                self.frame.result_variables.push(variable);
                 let zero = self.zero(ty);
-                declare_parts(local, zero, &mut body);
+                let entity = self.introduce(name, ty, zero, &mut body)?;
+                let variable = (name.text.clone(), entity);
+                self.frame.result_variables.push(variable);
             }
         }
 
@@ -882,12 +1216,6 @@ impl<'a> Checker<'a> {
             return position.semantic(format!("label {name} defined and not used"));
         }
 
-        // There can be several functions with these names.
-        let name = match &*function.name.text {
-            name if is_library => format!("<library>.{name}"),
-            name @ ("init" | "_") => format!("main.{name}.{index}"),
-            name => format!("main.{name}"),
-        };
         let result = signature.results.first();
         self.code[index] = Some(hir::Function {
             name,

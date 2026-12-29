@@ -149,7 +149,7 @@ fn rejects_what_breaks_the_rules() {
         ("x = _", "cannot use _ as value"),
         ("_++", "cannot use _ as value"),
         ("f = 1", "cannot assign to f"),
-        ("f(1) = 1", "cannot assign to this expression"),
+        ("f(1) = 1", "cannot assign to a value of type int"),
         (
             "x, n = 1",
             "assignment mismatch: 2 on the left but 1 on the right",
@@ -183,7 +183,7 @@ fn rejects_what_breaks_the_rules() {
         ("b = !x", "operator ! not defined on a value of type int"),
         (
             "_ = -\"a\"",
-            "operator - not defined on a value of type string",
+            "operator - not defined on a value of type untyped string",
         ),
         ("x = x / 0", "division by zero"),
         ("_ = 1.0 / 0", "division by zero"),
@@ -282,14 +282,8 @@ fn rejects_what_breaks_the_rules() {
             "a = [2]int{}",
             "cannot use a value of type [2]int as [3]int in assignment",
         ),
-        (
-            "s[0] = 1",
-            "cannot assign to an element of a value of type string",
-        ),
-        (
-            "[3]int{}[0] = 1",
-            "cannot assign to an element of a value of type [3]int",
-        ),
+        ("s[0] = 1", "cannot assign to a value of type uint8"),
+        ("[3]int{}[0] = 1", "cannot assign to a value of type int"),
         (
             "_ = [3]int{}[:]",
             "cannot slice an array that is not a variable",
@@ -445,20 +439,23 @@ fn rejects_invalid_syntax() {
 fn reports_what_is_not_supported() {
     for (statements, feature) in [
         ("var m map[int]int", "maps"),
-        ("p := &x", "pointers"),
-        ("var p *int", "pointers"),
-        ("g := func() {}", "functions as values"),
-        ("g := f", "functions as values"),
-        ("_ = x.y", "fields and methods"),
-        ("_ = t{1}", "composite literals"),
-        ("_ = int{1}", "composite literals"),
+        ("g := fmt.Println", "functions of `fmt` as values"),
+        ("type t[p any] int", "generic types"),
+        (
+            "type t []t; var z t",
+            "types that consist only of lists of themselves",
+        ),
+        (
+            "type t struct{ a, b, c, d, e, f, g, h, i, j string }; type w struct { a, b, c, d, e, f, g, h, i, j t }; var z struct { a, b, c, d w }",
+            "types this large",
+        ),
+        ("var z struct{ a [1<<40]int }", "arrays this large"),
         ("go f(1)", "goroutines"),
         ("defer f(1)", "`defer`"),
         ("goto L", "`goto`"),
         ("panic(1)", "`panic`"),
         ("x = min(1, 2)", "`min`"),
         ("var e error", "`error`"),
-        ("type t int", "type declarations"),
         ("fmt.Printf(\"a\")", "`fmt.Printf`"),
         ("_ = 2i", "complex numbers"),
         ("_ = 1e2000", "constants this large or precise"),
@@ -545,7 +542,12 @@ fn checks_declarations() {
             Semantic,
             "result parameter r not in scope at return",
         ),
-        ("package main; func (t T) f() {}", Unsupported, "methods"),
+        ("package main; func (t T) f() {}", Semantic, "undefined: T"),
+        (
+            "package main; func (a, b int) f() {}",
+            Syntax,
+            "a method must have exactly one receiver",
+        ),
         (
             "package main; func f[T any]() {}",
             Unsupported,
@@ -658,6 +660,13 @@ fn deeply_nested_lists_compile() {
         format!("var z {}int; _ = z", "[2]".repeat(35)),
         format!("s = {}s", "s + ".repeat(190)),
         format!("var z {}int; fmt.Println(z)", "[]".repeat(190)),
+        format!("var z {}int; _ = {}z", "*".repeat(180), "*".repeat(180)),
+        format!("{}{}", "func() { x++; ".repeat(60), "}()".repeat(60)),
+        format!(
+            "var z {}int{}; z2 := z; fmt.Println(z2 == z, z)",
+            "struct{ a ".repeat(90),
+            " }".repeat(90)
+        ),
         format!(
             "{}for range l {{ {}",
             "for _, x = range l { ".repeat(60),
@@ -692,6 +701,15 @@ fn hostile_input_ends_with_an_error() {
         ),
         (format!("var z {}int", "[]".repeat(5000)), deep),
         (format!("_ = []int{}", "{".repeat(5000)), deep),
+        (format!("_ = {}", "func() { _ = ".repeat(5000)), deep),
+        (
+            format!("_ = {}x", "&*".to_owned() + &"*".repeat(5000)),
+            deep,
+        ),
+        (format!("var z {}int", "*".repeat(5000)), deep),
+        (format!("var z {}", "struct{ a ".repeat(5000)), deep),
+        (format!("_ = x{}", ".a".repeat(5000)), deep),
+        (format!("_ = f{}", "(1)".repeat(5000)), deep),
         (format!("if b {{ }} {}", "else if b { }".repeat(5000)), deep),
         (
             (0..60).fold("const a0 = 1.1".to_owned(), |text, index| {
@@ -711,5 +729,318 @@ fn hostile_input_ends_with_an_error() {
         let result = thread.spawn(move || compile_body(&statements));
         let result = result.unwrap().join().unwrap();
         assert_rejected(result, message, Unsupported, message);
+    }
+}
+
+/// Go's compiler agrees on all of these.
+#[test]
+fn accepts_structures_pointers_and_functions() {
+    for declarations in [
+        "type T struct{ t *T; s []T; f func(T) T }",
+        "type U []T; type T struct{ u U }",
+        "type T struct{}; func (t *T) m() {}; func f() { (&T{}).m(); var t T; t.m() }",
+        "type T struct{}; func (t *T) m() {}; func f() { _ = (*T).m; g := (*T).m; g(nil) }",
+        "type A struct{ x int }; type B struct{ x int }; type C struct { A; B }; func f() { var c C; _ = c.A.x }",
+        "func f() { x := 1; func() { _ = x }() }",
+        "func f() { var g func(); _ = g == nil }",
+        "func g(a int) (int, int) { return a, a }; func f() { h := g; a, b := h(1); _, _ = a, b }",
+        "type C int; func f() { var c C = 1; _ = c + 2; _ = int(c) + 3 }",
+        "type S string; func f() { var s S = \"a\"; s += \"b\"; _ = s == \"ab\"; const c = \"x\"; s = c }",
+        "type B bool; func f() { var b B = 1 == 1; b = b && true; b = !b; if b { } }",
+        "type L []int; func f() { var l L = []int{1}; l = append(l, 2); var m []int = l; _ = m; for range l { } }",
+        "func f() { type T struct{ a int }; _ = T{1}.a }",
+        "func f() { type T struct{ next *T }; _ = T{} }",
+        "type T struct{ a int \"tag\" }; type U struct { a int }; func f() { _ = U(T{1}) }",
+        "func f() { if x := (struct{ a int }{1}); x.a == 1 { } }",
+        "type T struct{ a int }; func f() { if (T{1}) == (T{1}) { } }",
+        "type T struct{ a int }; func f() { for _, t := range []T{{1}} { _ = t } }",
+        "type T struct{ a int }; func f() { _ = []*T{{1}, nil}; _ = [...]T{{2}} }",
+        "func f() { var a [3]int; p := &a; _, _ = p[1], p[:2]; for i := range p { _ = i }; const n = len(p); _ = n }",
+        "func f() { p := new(int); *p++; (*p)--; p = nil; q := &p; **q = 1 }",
+        "type I = int; type T struct{ I; *S }; type S struct{ v int }; func f() { t := T{I: 1, S: &S{2}}; t.I++; t.v = 3; _ = t }",
+        "type T struct{ int }; func f() { t := T{int: 1}; t.int++ }",
+        "type T struct{}; func (T) m(int, string) {}; func (*T) n() {}; func (_ T) o() {}; func f() { T{}.m(1, \"\") }",
+        "type T struct{}; func (t T) _() {}; func (t T) _() {}",
+        "type T struct{ f func(int) int }; func f() { t := T{func(i int) int { return i }}; _ = t.f(1) }",
+        "type T struct{ f func(int) int }; func (t T) g() int { return t.f(2) }; var h = T.g",
+        "var a = g(); var b = 1; func g() int { return T{}.m() }; type T struct{}; func (T) m() int { return b }",
+        "const c = len([3]int{}); type T struct{ a [c]int; b [len(T2{}.x)]int }; type T2 struct{ x [2]int }",
+        "type T [N]int; const N = 3; func f() { var t T; t[2] = 1; _ = t == T{1: 2}; _ = [3]int(t) }",
+        "type T struct { a, b int; }; func f() { var t T; t.a, t.b = t.b, 1; p := &t.a; *p = 2 }",
+        "func f() { x := 1; { x := x + 1; _ = &x }; _ = x }",
+        "func f(a int, b ...string) { g := f; g(1); g(1, \"a\"); g(1, []string{\"b\"}...) }",
+        "func f() { func() {}() ; func(a int) { _ = a }(1) }",
+        "type F func(F) F; func f() { var g F; g = func(h F) F { return h }; _ = g(g) }",
+        "type T struct{ x int }; func (t T) set() { t.x = 1 }; func f() { a := []T{{}}; a[0].set(); a[0].x++; }",
+        "type T struct{ x int }; func g() *T { return &T{} }; func f() { g().x = 1; _ = g().x; *g() = T{} }",
+        "type T struct{ x int }; func (t *T) p() *T { return t }; func f() { var t T; t.p().p().x++ }",
+        "func f() { new := 1; _ = new }",
+        "func f() { var p *struct{ a, b int }; _ = p.a; p = &struct{ a, b int }{1, 2} }",
+        "type A struct{ B }; type B struct{ *A; n int }; func f() { var a A; _ = a.n; _ = a.A }",
+        "func f() (x int) { defer1 := func() { x++ }; defer1(); return }",
+        "func f() (x int) { func() { return }(); return x }",
+        "type T struct{ a int }; func f() { t := T{}; t.a = 1 }",
+        "type T struct{ a int }; func f() { var t *T; t.a = 1 }",
+        "type T int; func (t T) String() string { return \"\" }; func f() { var s string = T(1).String(); _ = s }",
+        "type T struct{ a int }; func f() { t := &T{}; pp := &t; (*pp).a = 1; (**pp).a = 2 }",
+        "type T struct{ x, y int }; func f() { switch (T{1, 2}) { case T{1, 2}: } }",
+        "type T struct{ A, B int; }; var t = T{A: 1}; var p = &t.B; func f() { *p = 2; t = T{}; q := &t; q.A = 2 }",
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        if let Err(error) = compile_file(&source) {
+            panic!("{declarations}: {error}");
+        }
+    }
+}
+
+/// Go's compiler rejects all of these, in other words.
+#[test]
+fn rejects_wrong_structures_pointers_and_functions() {
+    for (declarations, message) in [
+        (
+            "type T struct{ a int }; func f() { t := T{b: 1}; _ = t }",
+            "unknown field b in struct literal of type T",
+        ),
+        (
+            "type T struct{ a, b int }; func f() { _ = T{1} }",
+            "too few values in struct literal of type T",
+        ),
+        (
+            "type T struct{ a, b int }; func f() { _ = T{1, 2, 3} }",
+            "too many values in struct literal of type T",
+        ),
+        (
+            "type T struct{ a, b int }; func f() { _ = T{a: 1, 2} }",
+            "mixture of field:value and value elements in struct literal",
+        ),
+        (
+            "type T struct{ a, b int }; func f() { _ = T{a: 1, a: 2} }",
+            "duplicate field name a in struct literal",
+        ),
+        ("type T struct{ a int; a string }", "a redeclared"),
+        ("type T struct{ t T }", "invalid recursive type T"),
+        ("type T struct{ t [2]T }", "invalid recursive type T"),
+        (
+            "type A struct{ b B }; type B struct{ a A }",
+            "invalid recursive type A",
+        ),
+        ("type T T", "invalid recursive type T"),
+        ("type A B; type B A", "invalid recursive type A"),
+        ("type A = B; type B = A", "invalid recursive type A"),
+        (
+            "func f() { var x int; x.y = 1 }",
+            "y undefined (type int has no field or method y)",
+        ),
+        (
+            "type T struct{ a int }; func f() { var t T; t.c() }",
+            "c undefined (type T has no field or method c)",
+        ),
+        (
+            "type T struct{}; func (t T) m() {}; func (t *T) m() {}",
+            "method T.m already declared",
+        ),
+        (
+            "type T struct{ m int }; func (t T) m() {}",
+            "field and method with the same name m",
+        ),
+        ("func (i int) m() {}", "invalid receiver type int"),
+        (
+            "type P *int; func (p P) m() {}",
+            "invalid receiver type P (pointer type)",
+        ),
+        (
+            "type T struct{}; func (t *T) m() {}; func f() { T{}.m() }",
+            "cannot call a pointer method on a value of type T",
+        ),
+        (
+            "type T struct{}; func (t *T) m() {}; func f() { _ = T.m }",
+            "invalid method expression T.m (needs pointer receiver)",
+        ),
+        (
+            "type A struct{ x int }; type B struct{ x int }; type C struct { A; B }; func f() { var c C; _ = c.x }",
+            "ambiguous selector x of type C",
+        ),
+        (
+            "func f() { p := 1; _ = *p }",
+            "cannot indirect a value of type int",
+        ),
+        (
+            "func f() { _ = &1 }",
+            "cannot take address of a value of type untyped int",
+        ),
+        (
+            "func f() { _ = &f() }",
+            "a call without a value is used as value",
+        ),
+        (
+            "func g() int { return 1 }; func f() { _ = &g() }",
+            "cannot take address of a value of type int",
+        ),
+        ("func f() { x := 1; p := &x }", "declared and not used: p"),
+        (
+            "func f() { x := 1; func() { x = 2 }() }",
+            "declared and not used: x",
+        ),
+        (
+            "func f() { g := func() { return 1 }; g() }",
+            "too many return values",
+        ),
+        ("func f() { g := func() int { }; g() }", "missing return"),
+        (
+            "func f() { g := func() { y := 1 }; g() }",
+            "declared and not used: y",
+        ),
+        (
+            "func f() { for { func() { break }() } }",
+            "break is not in a loop or switch",
+        ),
+        (
+            "func f() { L: for { func() { break L }() } }",
+            "break label not defined: L",
+        ),
+        (
+            "func f() { var g func(); _ = g == g }",
+            "operator == not defined on values of type func()",
+        ),
+        ("func f() { g := f; g(1) }", "too many arguments in call"),
+        (
+            "func f() { var g func(int) = f; _ = g }",
+            "cannot use a value of type func() as func(int) in variable declaration",
+        ),
+        (
+            "type C int; func f() { var c C = 1; var i int = c; _ = i }",
+            "cannot use a value of type C as int in variable declaration",
+        ),
+        (
+            "type C int; func f() { var c C = 1; i := 2; _ = c + i }",
+            "mismatched types C and int for +",
+        ),
+        (
+            "type S string; func f() { var s S = \"a\"; s += \"b\"; _ = s == \"ab\"; var t string = s; _ = t }",
+            "cannot use a value of type S as string in variable declaration",
+        ),
+        (
+            "type S string; func f() { const c string = \"x\"; var s S = c; _ = s }",
+            "cannot use a value of type string as S in variable declaration",
+        ),
+        (
+            "type B bool; func f() { x := 1 == 1; var b B = x; _ = b }",
+            "cannot use a value of type bool as B in variable declaration",
+        ),
+        (
+            "type L []int; type M []int; func f() { var l L; var m M = l; _ = m }",
+            "cannot use a value of type L as M in variable declaration",
+        ),
+        (
+            "type T struct{ f []int }; func f() { _ = T{} == T{} }",
+            "operator == not defined on values of type T",
+        ),
+        (
+            "type T struct{ f func() }; func f() { var a, b T; _ = a == b }",
+            "operator == not defined on values of type T",
+        ),
+        (
+            "func f() { type T struct{ next T }; _ = T{} }",
+            "invalid recursive type T",
+        ),
+        (
+            "func f() { x := struct{ a int }{1}; x.a++; _ = struct{ b int }(x) }",
+            "cannot convert a value of type struct{a int} to struct{b int}",
+        ),
+        (
+            "type T struct{ a int \"tag\" }; type U struct { a int }; func f() { var u U = T{1}; _ = u }",
+            "cannot use a value of type T as U in variable declaration",
+        ),
+        (
+            "type T struct{ a int }; func f() { _ = [][]T{{{1}}}; _ = T{{1}} }",
+            "missing type in composite literal",
+        ),
+        (
+            "func f() { var a [3]int; p := &a; _ = p[5] }",
+            "index 5 out of bounds [0:3]",
+        ),
+        (
+            "func f() { p := new(int); p++ }",
+            "mismatched types *int and untyped int for +",
+        ),
+        (
+            "func f() { p := new(int); q := new(string); _ = p == q }",
+            "mismatched types *int and *string for ==",
+        ),
+        (
+            "type T struct{ *P }; type P *int",
+            "embedded field type cannot be a pointer",
+        ),
+        (
+            "type T struct{ _ int; _ string; a int }; func f() { t := T{a: 1}; _ = t._ }",
+            "ambiguous selector _ of type T",
+        ),
+        (
+            "var a = func() int { return b }(); var b = a",
+            "initialization cycle or refers to a",
+        ),
+        (
+            "var a = T.m; var b = 1; type T struct{}; func (T) m() int { _ = a; return b }",
+            "initialization cycle for a",
+        ),
+        (
+            "func f() { func() {} }",
+            "a value of type func() is not used",
+        ),
+        (
+            "type T struct{ x int }; func g() T { return T{} }; func f() { g().x = 1 }",
+            "cannot assign to a value of type int",
+        ),
+        (
+            "func f() { _ = new(1, 2) }",
+            "wrong number of arguments in call",
+        ),
+        (
+            "func f() { _ = new(); }",
+            "wrong number of arguments in call",
+        ),
+        (
+            "type T struct{}; func f() { var t T; t = nil }",
+            "cannot use a value of type untyped nil as T in assignment",
+        ),
+        (
+            "func f() { x := nil; _ = x }",
+            "use of untyped nil in assignment",
+        ),
+        (
+            "func f() { var p *int = 0; _ = p }",
+            "cannot use a value of type untyped int as *int in variable declaration",
+        ),
+        (
+            "type T [2][]int; func f() { var a, b T; _ = a == b }",
+            "operator == not defined on values of type T",
+        ),
+        (
+            "func f() { a := [2]int{}; b := a[:]; b[0] = 1; a.x = 1 }",
+            "x undefined (type [2]int has no field or method x)",
+        ),
+        (
+            "func f() { x := 5; p := &x; p.y = 1 }",
+            "y undefined (type *int has no field or method y)",
+        ),
+        (
+            "type T struct{ a int }; func f() { t := &T{}; pp := &t; pp.a = 1 }",
+            "a undefined (type **T has no field or method a)",
+        ),
+        (
+            "type P *T; type T struct{ a int }; func (T) m() {}; func f() { var p P; _ = p.a; p.m() }",
+            "m undefined (type P has no field or method m)",
+        ),
+        (
+            "func f() { a, b := 1, func() int { return a }; _ = b }",
+            "undefined: a",
+        ),
+        (
+            "func f() { var f2 = func(n int) int { return f2(n) }; _ = f2 }",
+            "undefined: f2",
+        ),
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        assert_rejected(compile_file(&source), &source, Semantic, message);
     }
 }

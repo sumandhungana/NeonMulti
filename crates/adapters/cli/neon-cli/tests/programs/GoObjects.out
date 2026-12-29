@@ -1,0 +1,37 @@
+3 {0 2.5} error: e false [0 0 0] 0 e
+5 [0 5] [0 6] 7 [0 7] [0 8] [1 8] [s]
+[42 0] 42 true false true
+77 true
+[[1 2] [3 4]] [[7 10] [15 22]] true
+cba 3
+8 [8 3] true true []
+{[[{false 0} {false 0} {false 0}] [{false 0} {true 2} {false 0}]]} {true 3}
+{2 1 [{x} {xy}]} [0 -1 6] 1 text new new
+3 0 0
+{[0 4 0] [3 0 0]}
+20 6
+2 [9 1 2]
+[9 8 2] {[]}
+f 0
+f 2
+true
+[2 77] [0 77]
+0 {true 1}
+1 {false 1}
+0 {true 1} 2 2
+1 {false 50} 2 2
+0
+1
+2
+3
+[{} {} {} {}] 4 true true
+1 1
+6 9
+11 18
+16 18
+[10 20] [11 22] [11 22] 5
+[{false 2} {true 3} {true 3}] {false 2}
+[{false 2} {false 2} {true 3}] {false 2}
+{false 4} {false 0} 1
+last
+true

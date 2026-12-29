@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use crate::ast::{
     BinaryOp, Clause, ConstantSource, ConstantSpec, Element, ElementValue, Expression,
-    ExpressionKind, File, For, Function, If, Import, Literal, Name, Parameter, Range, Statement,
-    StatementKind, Switch, Type, TypeKind, UnaryOp, VariableSpec,
+    ExpressionKind, Field, File, For, Function, If, Import, Literal, Name, Parameter, Range,
+    Signature, Statement, StatementKind, Switch, Type, TypeKind, TypeSpec, UnaryOp, VariableSpec,
 };
 use crate::error::{GoError, Position};
 use crate::lexer::{Token, TokenKind};
@@ -65,6 +65,8 @@ pub(crate) fn parse(tokens: Vec<Token>) -> Result<File> {
         tokens,
         next: 0,
         depth: 0,
+        is_header: false,
+        tallest: 0,
     }
     .file()
 }
@@ -74,6 +76,10 @@ struct Parser {
     tokens: Vec<Token>,
     next: usize,
     depth: usize,
+    /// Whether a brace after a name begins the body of a statement instead of a literal.
+    is_header: bool,
+    /// The greatest height of the expressions so far.
+    tallest: usize,
 }
 
 impl Parser {
@@ -144,9 +150,6 @@ impl Parser {
         if self.at(closing) {
             return Ok(());
         }
-        if self.at("{") {
-            return self.position().unsupported("composite literals");
-        }
         self.unexpected("the end of the statement")
     }
 
@@ -170,6 +173,18 @@ impl Parser {
         result
     }
 
+    /// Parses something in which braces after names begin the body of a statement, or not.
+    fn with_header<T>(
+        &mut self,
+        is_header: bool,
+        parse: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer = std::mem::replace(&mut self.is_header, is_header);
+        let result = parse(self);
+        self.is_header = outer;
+        result
+    }
+
     // Declarations
 
     fn file(&mut self) -> Result<File> {
@@ -185,6 +200,7 @@ impl Parser {
             imports: Vec::new(),
             constants: Vec::new(),
             variables: Vec::new(),
+            types: Vec::new(),
             functions: Vec::new(),
         };
         let mut may_import = true;
@@ -205,7 +221,7 @@ impl Parser {
                 "const" => file.constants.extend(self.constants()?),
                 "func" => file.functions.push(self.function()?),
                 "var" => file.variables.extend(self.variables()?),
-                "type" => return position.unsupported("type declarations"),
+                "type" => file.types.extend(self.types()?),
                 _ => {
                     return position.syntax("non-declaration statement outside function body");
                 }
@@ -312,32 +328,124 @@ impl Parser {
         })
     }
 
+    fn types(&mut self) -> Result<Vec<TypeSpec>> {
+        self.group(|parser, _| {
+            let name = parser.name()?;
+            let kind = |offset: usize| {
+                let token = parser.tokens.get(parser.next + offset);
+                token.map_or(&TokenKind::End, |token| &token.kind)
+            };
+            let has_parameters = matches!(kind(1), TokenKind::Identifier(_))
+                && matches!(
+                    kind(2),
+                    TokenKind::Identifier(_) | TokenKind::Keyword(_) | TokenKind::Symbol("," | "[")
+                );
+            if parser.at("[") && has_parameters {
+                return parser.position().unsupported("generic types");
+            }
+            let is_alias = parser.eat("=");
+            let ty = parser.ty()?;
+            Ok(TypeSpec { name, is_alias, ty })
+        })
+    }
+
+    /// Parses the parameters and results of a function.
+    fn signature(&mut self) -> Result<Signature> {
+        let (parameters, is_variadic) = self.parameters(true)?;
+        let results = if self.at("(") {
+            self.parameters(false)?.0
+        } else if self.at_type() {
+            let ty = self.ty()?;
+            vec![Parameter { name: None, ty }]
+        } else {
+            Vec::new()
+        };
+        Ok(Signature {
+            parameters,
+            is_variadic,
+            results,
+        })
+    }
+
+    fn at_type(&self) -> bool {
+        matches!(
+            self.token().kind,
+            TokenKind::Identifier(_)
+                | TokenKind::Symbol("*" | "[" | "<-")
+                | TokenKind::Keyword("func" | "struct" | "map" | "chan" | "interface")
+        )
+    }
+
+    /// Parses the fields of a structure.
+    fn fields(&mut self) -> Result<Vec<Field>> {
+        self.expect("{")?;
+        let mut fields = Vec::new();
+        while !self.eat("}") {
+            let position = self.position();
+            let is_pointer = self.eat("*");
+            let mut names = vec![self.name()?];
+            let is_literal = matches!(self.token().kind, TokenKind::Literal(_));
+            let is_embedded = is_pointer || is_literal || self.at("}") || self.at_statement_end();
+            let ty = if is_embedded {
+                let kind = TypeKind::Name(names[0].text.clone());
+                let ty = Type {
+                    position: names[0].position,
+                    kind,
+                };
+                if is_pointer {
+                    let kind = TypeKind::Pointer(Rc::new(ty));
+                    Type { position, kind }
+                } else {
+                    ty
+                }
+            } else {
+                if self.at(".") {
+                    return position.unsupported("types of packages");
+                }
+                while self.eat(",") {
+                    names.push(self.name()?);
+                }
+                self.ty()?
+            };
+            let mut tag = Vec::new();
+            if let TokenKind::Literal(Literal::Text(text)) = &self.token().kind {
+                tag.clone_from(text);
+                self.advance();
+            }
+            fields.push(Field {
+                names,
+                ty,
+                is_embedded,
+                tag,
+            });
+            self.end_statement("}")?;
+        }
+        Ok(fields)
+    }
+
     fn function(&mut self) -> Result<Function> {
+        let mut receiver = None;
         if self.at("(") {
-            return self.position().unsupported("methods");
+            let position = self.position();
+            let mut parameters = self.parameters(false)?.0;
+            receiver = parameters.pop();
+            if receiver.is_none() || !parameters.is_empty() {
+                return position.syntax("a method must have exactly one receiver");
+            }
         }
         let name = self.name()?;
         if self.at("[") {
             return self.position().unsupported("generic functions");
         }
-        let (parameters, is_variadic) = self.parameters(true)?;
-        let results = if self.at("(") {
-            self.parameters(false)?.0
-        } else if self.at("{") || self.at_statement_end() {
-            Vec::new()
-        } else {
-            let ty = self.ty()?;
-            vec![Parameter { name: None, ty }]
-        };
+        let signature = self.signature()?;
         if !self.at("{") {
             return name.position.syntax("missing function body");
         }
         let (body, end) = self.block()?;
         Ok(Function {
             name,
-            parameters,
-            is_variadic,
-            results,
+            receiver,
+            signature,
             body,
             end,
         })
@@ -452,13 +560,30 @@ impl Parser {
                 let kind = self.list_type()?;
                 return Ok(Type { position, kind });
             }
-            TokenKind::Symbol("*") => "pointers",
-            TokenKind::Symbol("(") => "types in parentheses",
+            TokenKind::Symbol("*") => {
+                self.advance();
+                let kind = TypeKind::Pointer(Rc::new(self.ty()?));
+                return Ok(Type { position, kind });
+            }
+            TokenKind::Symbol("(") => {
+                self.advance();
+                let ty = self.ty()?;
+                self.expect(")")?;
+                return Ok(ty);
+            }
             TokenKind::Symbol("<-") | TokenKind::Keyword("chan") => "channels",
-            TokenKind::Keyword("func") => "functions as values",
+            TokenKind::Keyword("func") => {
+                self.advance();
+                let kind = TypeKind::Function(Rc::new(self.signature()?));
+                return Ok(Type { position, kind });
+            }
             TokenKind::Keyword("interface") => "interfaces",
             TokenKind::Keyword("map") => "maps",
-            TokenKind::Keyword("struct") => "structures",
+            TokenKind::Keyword("struct") => {
+                self.advance();
+                let kind = TypeKind::Structure(Rc::new(self.fields()?));
+                return Ok(Type { position, kind });
+            }
             _ => return self.unexpected("a type"),
         };
         position.unsupported(what)
@@ -469,7 +594,7 @@ impl Parser {
     /// Parses statements in braces, and returns the position of the closing one as well.
     fn block(&mut self) -> Result<(Vec<Statement>, Position)> {
         self.expect("{")?;
-        let statements = self.nested(Self::statements)?;
+        let statements = self.nested(|parser| parser.with_header(false, Self::statements))?;
         let end = self.position();
         self.expect("}")?;
         Ok((statements, end))
@@ -528,7 +653,7 @@ impl Parser {
                 StatementKind::Return(Vec::new())
             }
             "return" => StatementKind::Return(self.expressions()?),
-            "type" => return position.unsupported("type declarations"),
+            "type" => StatementKind::Types(self.types()?),
             "go" => return position.unsupported("goroutines"),
             "defer" | "goto" | "select" => {
                 return position.unsupported(format!("`{keyword}`"));
@@ -654,7 +779,7 @@ impl Parser {
     }
 
     fn if_statement(&mut self, position: Position) -> Result<Statement> {
-        let (init, condition) = self.header()?;
+        let (init, condition) = self.with_header(true, Self::header)?;
         let Some(condition) = condition else {
             return self.position().syntax("missing condition in if statement");
         };
@@ -676,6 +801,13 @@ impl Parser {
     }
 
     fn for_statement(&mut self) -> Result<StatementKind> {
+        let mut statement = self.with_header(true, Self::for_header)?;
+        statement.body = self.block()?.0;
+        Ok(StatementKind::For(Box::new(statement)))
+    }
+
+    /// Parses what is between `for` and the body, which stays empty.
+    fn for_header(&mut self) -> Result<For> {
         let mut init = None;
         let mut condition = None;
         let mut post = None;
@@ -711,17 +843,16 @@ impl Parser {
                 post = Some(statement);
             }
         }
-        let (body, _) = self.block()?;
-        Ok(StatementKind::For(Box::new(For {
+        Ok(For {
             init,
             condition,
             post,
-            body,
-        })))
+            body: Vec::new(),
+        })
     }
 
     fn switch_statement(&mut self) -> Result<StatementKind> {
-        let (init, tag) = self.header()?;
+        let (init, tag) = self.with_header(true, Self::header)?;
         self.expect("{")?;
         let mut clauses = Vec::new();
         let mut has_default = false;
@@ -760,7 +891,9 @@ impl Parser {
     }
 
     fn expression(&mut self) -> Result<Expression> {
-        self.nested(|parser| parser.binary(0))
+        let expression = self.nested(|parser| parser.binary(0))?;
+        self.tallest = self.tallest.max(expression.height);
+        Ok(expression)
     }
 
     /// Parses operators that are at least as strong as those at `level`.
@@ -788,7 +921,17 @@ impl Parser {
             TokenKind::Symbol("-") => UnaryOp::Negate,
             TokenKind::Symbol("!") => UnaryOp::Not,
             TokenKind::Symbol("^") => UnaryOp::Complement,
-            TokenKind::Symbol("*" | "&") => return position.unsupported("pointers"),
+            TokenKind::Symbol(symbol @ ("*" | "&")) => {
+                self.advance();
+                let operand = self.nested(Self::unary)?;
+                let height = operand.height;
+                let kind = if symbol == "*" {
+                    ExpressionKind::Dereference(Box::new(operand))
+                } else {
+                    ExpressionKind::Address(Box::new(operand))
+                };
+                return expression(position, kind, height);
+            }
             TokenKind::Symbol("<-") => return position.unsupported("channels"),
             _ => return self.postfix(),
         };
@@ -815,23 +958,12 @@ impl Parser {
                 let name = self.name()?;
                 ExpressionKind::Select(Box::new(value), name.text)
             } else if self.eat("(") {
-                let mut arguments = Vec::new();
-                let mut is_spread = false;
-                while !self.eat(")") {
-                    let argument = self.expression()?;
-                    height = height.max(argument.height);
-                    arguments.push(argument);
-                    is_spread = self.eat("...");
-                    if !self.at(")") {
-                        self.expect(",")?;
-                        if is_spread && !self.at(")") {
-                            return self.unexpected("`)`");
-                        }
-                    }
-                }
+                let (arguments, is_spread) = self.with_header(false, Self::arguments)?;
+                let heights = arguments.iter().map(|argument| argument.height);
+                height = height.max(heights.max().unwrap_or(0));
                 ExpressionKind::Call(Box::new(value), arguments, is_spread)
             } else if self.eat("[") {
-                let kind = self.index(value)?;
+                let kind = self.with_header(false, |parser| parser.index(value))?;
                 height = height.max(match &kind {
                     ExpressionKind::Index(_, index) => index.height,
                     ExpressionKind::Slice(_, bounds) => {
@@ -846,6 +978,23 @@ impl Parser {
             };
             value = expression(start, kind, height)?;
         }
+    }
+
+    /// Parses what follows `(` in a call.
+    fn arguments(&mut self) -> Result<(Vec<Expression>, bool)> {
+        let mut arguments = Vec::new();
+        let mut is_spread = false;
+        while !self.eat(")") {
+            arguments.push(self.expression()?);
+            is_spread = self.eat("...");
+            if !self.at(")") {
+                self.expect(",")?;
+                if is_spread && !self.at(")") {
+                    return self.unexpected("`)`");
+                }
+            }
+        }
+        Ok((arguments, is_spread))
     }
 
     /// Parses what follows `[` after a value.
@@ -875,6 +1024,10 @@ impl Parser {
 
     /// Parses the elements of a composite literal in braces.
     fn elements(&mut self) -> Result<Vec<Element>> {
+        self.with_header(false, Self::element_list)
+    }
+
+    fn element_list(&mut self) -> Result<Vec<Element>> {
         self.expect("{")?;
         let mut elements = Vec::new();
         while !self.eat("}") {
@@ -908,11 +1061,19 @@ impl Parser {
     fn operand(&mut self) -> Result<Expression> {
         let position = self.position();
         let kind = match &self.token().kind {
-            TokenKind::Identifier(name) => ExpressionKind::Name(name.clone()),
+            TokenKind::Identifier(name) => {
+                let name = name.clone();
+                self.advance();
+                if self.at("{") && !self.is_header {
+                    let kind = TypeKind::Name(name);
+                    return self.composite(Type { position, kind });
+                }
+                return expression(position, ExpressionKind::Name(name), 0);
+            }
             TokenKind::Literal(literal) => ExpressionKind::Literal(literal.clone()),
             TokenKind::Symbol("(") => {
                 self.advance();
-                let inner = self.expression()?;
+                let inner = self.with_header(false, Self::expression)?;
                 self.expect(")")?;
                 let height = inner.height;
                 return expression(position, ExpressionKind::Group(Box::new(inner)), height);
@@ -922,9 +1083,10 @@ impl Parser {
                 // This reports the types that are not supported.
                 let ty = self.ty()?;
                 if self.at("{") {
-                    let elements = self.nested(Self::elements)?;
-                    let height = elements.iter().map(element_height).max().unwrap_or(0);
-                    return expression(position, ExpressionKind::Composite(ty, elements), height);
+                    if let TypeKind::Function(signature) = ty.kind {
+                        return self.literal(position, signature);
+                    }
+                    return self.composite(ty);
                 }
                 return expression(position, ExpressionKind::Type(ty), 0);
             }
@@ -932,6 +1094,38 @@ impl Parser {
         };
         self.advance();
         expression(position, kind, 0)
+    }
+
+    fn composite(&mut self, ty: Type) -> Result<Expression> {
+        let position = ty.position;
+        let elements = self.nested(Self::elements)?;
+        let height = elements.iter().map(element_height).max().unwrap_or(0);
+        expression(position, ExpressionKind::Composite(ty, elements), height)
+    }
+
+    /// Parses the body of a function literal.
+    fn literal(&mut self, position: Position, signature: Rc<Signature>) -> Result<Expression> {
+        let Ok(signature) = Rc::try_unwrap(signature) else {
+            return self.unexpected("an expression");
+        };
+        // Expressions in the body count as parts of this one.
+        let outer = std::mem::take(&mut self.tallest);
+        let (body, end) = self.block()?;
+        let height = self.tallest;
+        self.tallest = self.tallest.max(outer);
+        let text = "func".to_owned();
+        let function = Function {
+            name: Name { text, position },
+            receiver: None,
+            signature,
+            body,
+            end,
+        };
+        expression(
+            position,
+            ExpressionKind::Function(Box::new(function)),
+            height,
+        )
     }
 }
 
