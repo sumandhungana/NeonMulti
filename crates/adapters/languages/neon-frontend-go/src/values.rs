@@ -194,6 +194,10 @@ impl Checker<'_> {
         if self.types.methods(ty).is_some() {
             return self.interface_value(operand, ty, context);
         }
+        let is_constant = from != from.default() || from == GoType::Nil;
+        if matches!(ty, GoType::Parameter(_)) && is_constant && self.open_constant(&operand, ty) {
+            return Ok(self.open_result(operand.position, ty));
+        }
         convert(self, operand, ty, context)
     }
 
@@ -235,7 +239,14 @@ impl Checker<'_> {
             ast::ExpressionKind::Call(callee, arguments, is_spread) => {
                 self.call_value(position, callee, arguments, *is_spread)
             }
-            ast::ExpressionKind::Index(list, index) => self.index_expression(position, list, index),
+            ast::ExpressionKind::Index(list, index) => match self.generic_function(source)? {
+                Some(generic) => self.generic_value(position, generic),
+                None => self.index_expression(position, list, index),
+            },
+            ast::ExpressionKind::Instance(..) => match self.generic_function(source)? {
+                Some(generic) => self.generic_value(position, generic),
+                None => position.semantic("more than one index"),
+            },
             ast::ExpressionKind::Slice(list, bounds) => {
                 self.slice_expression(position, list, bounds)
             }
@@ -315,7 +326,10 @@ impl Checker<'_> {
                 GoType::Nil,
                 OperandKind::Parts(Vec::new()),
             )),
-            Some(Entity::Type(_) | Entity::PackageType(_)) => {
+            Some(Entity::GenericFunction(generic)) => {
+                self.generic_value(position, (generic, Vec::new()))
+            }
+            Some(Entity::Type(_) | Entity::PackageType(_) | Entity::GenericType(_)) => {
                 position.semantic(format!("{name} is not an expression"))
             }
             Some(Entity::Function(index)) => Ok(self.function_value(position, index)),
@@ -446,6 +460,15 @@ impl Checker<'_> {
             }
             if let ast::ExpressionKind::Assert(value, Some(ty)) = &value.kind {
                 return self.assertion(source.position, value, ty, true);
+            }
+            if let ast::ExpressionKind::Index(map, key) = &value.kind
+                && self.as_type(value)?.is_none()
+                && self.generic_function(value)?.is_none()
+            {
+                let map = self.expression(map)?;
+                if self.types.entry(map.ty).is_some() {
+                    return self.map_index(source.position, map, key);
+                }
             }
         }
         self.operands(sources)
@@ -659,6 +682,15 @@ impl Checker<'_> {
         if self.types.methods(ty).is_some() {
             return self.interface_value(operand, ty, "conversion");
         }
+        let is_open = |ty| matches!(ty, GoType::Parameter(_));
+        if is_open(from) || is_open(ty) {
+            if self.open_conversion(&operand, ty) {
+                return Ok(self.open_result(position, ty));
+            }
+            let (from, ty) = (self.types.name(from), self.types.name(ty));
+            let message = format!("cannot convert a value of type {from} to {ty}");
+            return position.semantic(message);
+        }
         if self.have_same_values(from, ty) {
             // Only the type changes.
             let kind = match operand.kind {
@@ -693,7 +725,7 @@ impl Checker<'_> {
     }
 
     /// Whether a conversion between two types changes nothing about the value.
-    fn have_same_values(&self, from: GoType, to: GoType) -> bool {
+    pub(crate) fn have_same_values(&self, from: GoType, to: GoType) -> bool {
         let same = |from, to| {
             let (from, to) = (self.types.underlying(from), self.types.underlying(to));
             let is_same = |fields: (&Field, &Field)| {
@@ -724,6 +756,16 @@ impl Checker<'_> {
 
     fn unary(&mut self, position: Position, op: UnaryOp, operand: Operand) -> Result<Operand> {
         let ty = operand.ty;
+        if let GoType::Parameter(_) = ty {
+            let is_defined = match op {
+                UnaryOp::Not => self.types.all(ty, |ty| ty.basic() == GoType::Bool),
+                UnaryOp::Complement => self.types.all(ty, GoType::is_integer),
+                _ => self.types.all(ty, GoType::is_numeric),
+            };
+            if is_defined {
+                return Ok(self.open_result(position, ty));
+            }
+        }
         let is_defined = match op {
             UnaryOp::Plus | UnaryOp::Negate => ty.is_numeric(),
             UnaryOp::Not => ty.basic() == GoType::Bool,
@@ -787,6 +829,9 @@ impl Checker<'_> {
     ) -> Result<Operand> {
         if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) {
             return self.shift(position, op, lhs, rhs);
+        }
+        if let Some(result) = self.open_binary(position, op, &lhs, &rhs)? {
+            return Ok(result);
         }
         let symbol = op.symbol();
         match (lhs.ty.is_untyped(), rhs.ty.is_untyped()) {
@@ -918,6 +963,19 @@ impl Checker<'_> {
         lhs: Operand,
         mut rhs: Operand,
     ) -> Result<Operand> {
+        if [lhs.ty, rhs.ty]
+            .iter()
+            .any(|ty| matches!(ty, GoType::Parameter(_)))
+        {
+            for operand in [&lhs, &rhs] {
+                if !self.types.all(operand.ty, GoType::is_integer) {
+                    let ty = self.types.name(operand.ty);
+                    let message = format!("shift of type {ty} must be integer");
+                    return operand.position.semantic(message);
+                }
+            }
+            return Ok(self.open_result(position, lhs.ty.default()));
+        }
         // A constant without a type can be an integer even if it is written like `1.0`.
         let is_integer = |operand: &Operand| {
             let ty = operand.ty;

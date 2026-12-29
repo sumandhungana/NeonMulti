@@ -1,7 +1,9 @@
 //! What only Go programs need.
 
 use std::fmt::LowerExp;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use neon_platform::exit;
 
@@ -63,6 +65,58 @@ pub unsafe extern "C" fn neon_go_format_float(
     // SAFETY: guaranteed by the caller.
     unsafe { crate::array::write(target, text.as_bytes()) };
     text.len() as i64
+}
+
+/// Mixes a number into a hash.
+fn mix(hash: u64, value: u64) -> u64 {
+    let mixed = (hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    mixed ^ mixed >> 32
+}
+
+/// Implements `neon_abi::runtime::GO_HASH_BYTES`.
+///
+/// # Safety
+///
+/// `array` must be an array of bytes with these, or null if there are none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neon_go_hash_bytes(array: Reference, start: i64, length: i64) -> i64 {
+    // SAFETY: guaranteed by the caller. Nothing changes the array in the meantime.
+    let bytes = unsafe { part(array, start, length) };
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    let mut hash = mix(7, bytes.len() as u64);
+    for chunk in chunks {
+        hash = mix(hash, u64::from_le_bytes(*chunk));
+    }
+    let last = rest
+        .iter()
+        .fold(0, |last, &byte| last << 8 | u64::from(byte));
+    mix(hash, last).cast_signed()
+}
+
+/// Implements `neon_abi::runtime::GO_HASH_FLOAT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_go_hash_float(value: f64) -> i64 {
+    // Both zeros are equal, while NaN is not even equal to itself.
+    let bits = if value == 0.0 {
+        0
+    } else if value.is_nan() {
+        neon_go_random().cast_unsigned()
+    } else {
+        value.to_bits()
+    };
+    mix(8, bits).cast_signed()
+}
+
+/// Implements `neon_abi::runtime::GO_RANDOM`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_go_random() -> i64 {
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    // Rust gives each of these other keys.
+    let seed = || RandomState::new().build_hasher().finish() | 1;
+    let old = STATE.load(Ordering::Relaxed);
+    let next = mix(if old == 0 { seed() } else { old }, 0x5555);
+    STATE.store(next | 1 << 63, Ordering::Relaxed);
+    next.cast_signed()
 }
 
 /// Implements `neon_abi::runtime::GO_IS_PRINTABLE`.

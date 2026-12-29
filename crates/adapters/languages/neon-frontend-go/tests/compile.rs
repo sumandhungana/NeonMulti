@@ -438,16 +438,18 @@ fn rejects_invalid_syntax() {
 #[test]
 fn reports_what_is_not_supported() {
     for (statements, feature) in [
-        ("var m map[int]int", "maps"),
+        (
+            "for range func(func() bool) {} { }",
+            "`range` over functions",
+        ),
         ("g := fmt.Scan", "`fmt.Scan`"),
         ("_ = error.Error", "methods of interfaces as functions"),
-        (
-            "type t interface{ int | string }",
-            "sets of types in interfaces",
-        ),
         ("panic := 1", "another meaning for `panic`"),
-        ("defer copy(l, l)", "`copy` with `defer`"),
-        ("type t[p any] int", "generic types"),
+        (
+            "defer copy(l, l)",
+            "`copy`, `delete` and `clear` with `defer`",
+        ),
+        ("type t[p any] int", "generic types in functions"),
         (
             "type t []t; var z t",
             "types that consist only of lists of themselves",
@@ -550,11 +552,6 @@ fn checks_declarations() {
             "package main; func (a, b int) f() {}",
             Syntax,
             "a method must have exactly one receiver",
-        ),
-        (
-            "package main; func f[T any]() {}",
-            Unsupported,
-            "generic functions",
         ),
         (
             "package main; func init() int { return 1 }",
@@ -667,6 +664,7 @@ fn deeply_nested_lists_compile() {
         format!("{}{}", "func() { x++; ".repeat(60), "}()".repeat(60)),
         format!("{}{}", "defer func() { x++; ".repeat(60), "}()".repeat(60)),
         format!("var z any = x; _ = z{}", ".(any)".repeat(180)),
+        format!("var z {}int; fmt.Println(z)", "map[int]".repeat(60)),
         format!(
             "var z any; {}{}",
             "switch z := z.(type) { default: _ = z; ".repeat(60),
@@ -723,6 +721,10 @@ fn hostile_input_ends_with_an_error() {
         (format!("_ = x{}", ".(any)".repeat(5000)), deep),
         (format!("var z {}", "interface{ m(".repeat(5000)), deep),
         (format!("defer {}", "func() { defer ".repeat(5000)), deep),
+        (format!("var z {}int", "map[int]".repeat(5000)), deep),
+        (format!("_ = map[int]int{}", "{1:".repeat(5000)), deep),
+        (format!("_ = x{}", "[int]".repeat(5000)), deep),
+        (format!("var z {}", "t[".repeat(5000)), deep),
         (format!("if b {{ }} {}", "else if b { }".repeat(5000)), deep),
         (
             (0..60).fold("const a0 = 1.1".to_owned(), |text, index| {
@@ -1288,6 +1290,392 @@ fn rejects_wrong_interfaces_and_deferred_calls() {
         (
             "func f() { defer func() { x := 1 }() }",
             "declared and not used: x",
+        ),
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        match compile_file(&source) {
+            Ok(_) => panic!("accepted {declarations}"),
+            Err(error) => assert_eq!(error.message, message, "{declarations}"),
+        }
+    }
+}
+
+/// Go's compiler agrees on all of these.
+#[test]
+fn accepts_maps_and_generic_code() {
+    for declarations in [
+        "func f() { var m map[string]int; m[\"a\"] = 1; m[\"a\"]++; _ = m[\"b\"]; delete(m, \"a\") }",
+        "type K struct{ s [2]string }; func f() { var m map[K]int; _ = m }",
+        "type P struct{ x int }; func f() { m := map[string]*P{}; m[\"a\"].x = 1; m[\"a\"] = &P{} }",
+        "func f() { m := map[string][]int{}; m[\"a\"][0] = 1; m[\"b\"] = append(m[\"b\"], 2) }",
+        "func f() { m := map[string]int{}; _ = m == nil; m = nil }",
+        "func f() { m := map[string]int{}; v, ok := m[\"a\"]; _, _ = v, ok; var b bool; v, b = m[\"b\"]; _ = b }",
+        "func f() { m := map[string]int{}; for k, v := range m { _, _ = k, v }; for k := range m { _ = k }; for range m { } }",
+        "func f() { var m map[any]int; m[1] = 2; m[\"a\"] = 3; m[nil] = 1 }",
+        "type M map[string]M; func f() { m := M{\"a\": {\"b\": nil}}; _ = m[\"a\"][\"b\"] }",
+        "func f() { m := map[string]struct{}{\"a\": {}}; _, ok := m[\"a\"]; _ = ok }",
+        "func f() { m := map[[2]int]string{{1, 2}: \"a\"}; _ = m; n := map[string]*[]int{\"a\": {1}}; _ = n }",
+        "func F[T any](x T) T { return x }; func f() { _ = F(1); _ = F(\"a\"); _ = F[int](2); var g = F[string]; _ = g }",
+        "func F[T any](a, b T) {}; func f() { F(1, 2.5); F(1, 'a') }",
+        "func F[T any](a, b T) {}; func f() { var x int8; F(x, 1); F(1, x) }",
+        "func F[T int | string](a T) T { return a + a }",
+        "func F[T ~int | ~float64](a T) T { return a*2 - 1 }",
+        "func F[T comparable](a T) bool { return a == a }",
+        "func F[T comparable](a T) {}; func f() { var x any; F(x) }",
+        "func F[T interface{ M() }](a T) { a.M() }; type A struct{}; func (A) M() {}; func f() { F(A{}) }",
+        "type L[T any] struct{ v T }; func (l L[T]) Get() T { return l.v }; func f() { l := L[int]{1}; var x int = l.Get(); _ = x }",
+        "type L[T any] struct{ next *L[T] }; func (l *L[T]) Len() int { if l == nil { return 0 }; return 1 + l.next.Len() }; func f() { var l *L[int]; _ = l.Len() }",
+        "type L[T any] []T; func f() { l := L[int]{1, 2}; l = append(l, 3); for _, v := range l { _ = v }; _ = l[0] }",
+        "type L[T any] []T; func Len[T any](l L[T]) int { return len(l) }; func f() { _ = Len(L[int]{}); _ = Len([]int{}) }",
+        "type P[A, B any] struct { a A; b B }; func Swap[A, B any](p P[A, B]) P[B, A] { return P[B, A]{p.b, p.a} }; func f() { q := Swap(P[int, string]{1, \"a\"}); var s string = q.a; _ = s }",
+        "func F[S ~[]E, E any](s S) E { return s[0] }; type I []int; func f() { var x int = F(I{1}); _ = x }",
+        "func F[M ~map[K]V, K comparable, V any](m M) (k K, v V) { return }; func f() { k, v := F(map[string]int{}); _ = k + \"a\"; _ = v + 1 }",
+        "func F[T any](f func(T) T) {}; func f() { F(func(i int) int { return i }) }",
+        "func F[T any](x T) { switch any(x).(type) { case int: case T: case string: } }; func f() { F(1); F(\"a\") }",
+        "func F[T string | []byte](x T) int { return len(x) }; func f() { _ = F(\"a\"); _ = F([]byte{}) }",
+        "func F[T int | float64, U int8 | int](x T) U { return U(x) }; func f() { _ = F[int, int8](3) }",
+        "func F[T *int | []int](x T) { x = nil; _ = x == nil }",
+        "func F[T any](x T) { type L struct { v T }; _ = L{x} }",
+        "func F[T int](x T) T { return x + 1 }; func f() { _ = F(2) }",
+        "type C interface{ comparable; M() }; func F[T C](x T) { x.M(); _ = x == x }",
+        "type A[T any] struct{ B[T] }; type B[T any] struct{ v T }; func (b *B[T]) Set(v T) { b.v = v }; func f() { var a A[int]; a.Set(1); _ = a.v; _ = a.B.v }",
+        "func F[T ~func(int) int](x T) int { return x(1) }; func f() { _ = F(func(i int) int { return i }) }",
+        "type S[T any] struct{}; func (s S[int]) M(x int) {}; func f() { S[string]{}.M(\"a\") }",
+        "type S[T any] struct{}; func (S[_]) M() {}; func f() { S[string]{}.M(); g := S[int].M; g(S[int]{}) }",
+        "var v = F(2); func F[T any](x T) T { _ = w; return x }; var w = 1",
+        "func F[K comparable, V any](m map[K]V) []K { var r []K; for k := range m { r = append(r, k) }; return r }; func f() { _ = F(map[string]int{}); _ = F(map[string]bool{\"a\": true})[0] + \"b\" }",
+        "type Q[T any] struct{ items []T }; func (q *Q[T]) Pop() (v T, ok bool) { if len(q.items) == 0 { return }; v = q.items[0]; q.items = q.items[1:]; return v, true }; func f() { q := &Q[string]{}; s, ok := q.Pop(); _ = s + \"a\"; _ = !ok }",
+        "type S[T any] struct{}; func (S[T]) _() {}; func (S[T]) _() {}",
+        "func F[T ~int](x T) { var a [3]int; _ = a[x]; _ = 1 << x; for range x { }; _ = make([]int, x) }",
+        "func F[T ~string](x T) { for i, r := range x { _, _ = i, r }; _ = x[0]; _ = x[1:]; _ = x + \"a\"; _ = []byte(x) }",
+        "func F[T ~bool](x T) { if x { }; _ = !x; _ = x && true }",
+        "func F[T float32 | float64](x T) T { return x / 2.5 }",
+        "func F[T int | uint](x T) T { x++; x <<= 2; x |= 1; return ^x }",
+        "func F[T any](x T) { defer func() { recover(); _ = x }() }",
+        "type T1[P any] struct{ f func(P) P; m map[string]P; c [2]P; p *P; a any }; func f() { x := T1[int]{f: func(i int) int { return i }}; _ = x.f(1) + x.m[\"a\"] + x.c[0] + *x.p }",
+        "type N[T any] interface{ Next() N[T]; Val() T }; type I struct{}; func (I) Next() N[int] { return nil }; func (I) Val() int { return 0 }; func f() { var n N[int] = I{}; _ = n.Next() }",
+        "func F[T any](x T) { G[T](x); G(x); H(&x) }; func G[U any](u U) {}; func H[U any](u *U) {}; func f() { F(1) }",
+        "func F[T any](x, y T) bool { return any(x) == any(y) }; func f() { _ = F(1, 2) }",
+        "func F[E comparable](s []E) map[E]int { m := make(map[E]int); for i, e := range s { m[e] = i }; return m }; func f() { _ = F([]string{\"a\"})[\"a\"] }",
+        "type Opt[T any] func(*T); func New[T any](opts ...Opt[T]) *T { t := new(T); for _, o := range opts { o(t) }; return t }; type C struct{ n int }; func W(n int) Opt[C] { return func(c *C) { c.n = n } }; func f() { _ = New(W(1)).n }",
+    ] {
+        let source = format!("package main\n{declarations}\nfunc main() {{}}");
+        if let Err(error) = compile_file(&source) {
+            panic!("{declarations}: {error}");
+        }
+    }
+}
+
+/// Go's compiler rejects all of these, in other words. Most are wrong even if nothing uses them.
+#[test]
+fn rejects_wrong_maps_and_generic_code() {
+    for (declarations, message) in [
+        (
+            "func f() { var m map[[]int]int; _ = m }",
+            "invalid map key type []int",
+        ),
+        (
+            "type K struct{ s []int }; func f() { var m map[K]int; _ = m }",
+            "invalid map key type K",
+        ),
+        (
+            "func f() { m := map[string]int{\"a\": 1, \"a\": 2}; _ = m }",
+            "duplicate key \"a\" in map literal",
+        ),
+        (
+            "func f() { m := map[string]int{\"a\"}; _ = m }",
+            "missing key in map literal",
+        ),
+        (
+            "func f() { m := map[string]int{1: 2}; _ = m }",
+            "cannot use a value of type untyped int as string in map literal",
+        ),
+        (
+            "func f() { m := map[string]int{}; _ = m[1] }",
+            "cannot use a value of type untyped int as string in map index",
+        ),
+        (
+            "func f() { m := map[string]int{}; _ = &m[\"a\"] }",
+            "cannot take address of a value of type int",
+        ),
+        (
+            "type P struct{ x int }; func f() { m := map[string]P{}; m[\"a\"].x = 1 }",
+            "cannot assign to a value of type int",
+        ),
+        (
+            "type P struct{ x int }; func (p *P) s() {}; func f() { m := map[string]P{}; m[\"a\"].s() }",
+            "cannot call a pointer method on a value of type P",
+        ),
+        (
+            "func f() { m := map[string][2]int{}; m[\"a\"][0] = 1 }",
+            "cannot assign to a value of type int",
+        ),
+        (
+            "func f() { m := map[string]int{}; _ = m == m }",
+            "operator == not defined on values of type map[string]int",
+        ),
+        (
+            "func f() { m := map[string]int{}; a, b, c := m[\"a\"]; _, _, _ = a, b, c }",
+            "assignment mismatch: 3 on the left but 1 on the right",
+        ),
+        (
+            "func f() { m := map[string]int{}; for a, b, c := range m { } }",
+            "range clause permits at most two iteration variables",
+        ),
+        (
+            "func f() { m := map[string]int{}; _ = cap(m) }",
+            "invalid argument of type map[string]int for len or cap",
+        ),
+        (
+            "func f() { m := map[string]int{}; _ = m[:] }",
+            "cannot slice a value of type map[string]int",
+        ),
+        (
+            "func f() { delete([]int{}, 1); }",
+            "cannot delete from a value of type []int",
+        ),
+        (
+            "func f() { m := map[string]int{}; delete(m) }",
+            "wrong number of arguments in call",
+        ),
+        (
+            "func f() { m := map[string]int{}; x := delete(m, \"a\"); _ = x }",
+            "a call without a value is used as value",
+        ),
+        (
+            "func f() { m := map[string]int{}; clear(m); clear([]int{}); clear(1) }",
+            "cannot clear a value of type untyped int",
+        ),
+        (
+            "func f() { _ = make(map[string]int, 1, 2) }",
+            "make of a map needs at most a size",
+        ),
+        (
+            "func f() { _ = make(map[string]int, \"a\") }",
+            "index of type untyped string must be integer",
+        ),
+        ("type M map[M]int", "invalid map key type M"),
+        (
+            "func F[T any](x T) T { return x }; func f() { g := F; _ = g }",
+            "cannot use generic function F without instantiation",
+        ),
+        (
+            "func F[T any]() {}; func f() { F() }",
+            "in call to F, cannot infer T",
+        ),
+        (
+            "func F[T any]() {}; func f() { F[int](); F[int, string]() }",
+            "too many type arguments for type F: have 2, want 1",
+        ),
+        (
+            "func F[T any](a, b T) {}; func f() { F(1, \"a\") }",
+            "cannot use a value of type untyped string as int in argument",
+        ),
+        (
+            "func F[T any](a, b T) {}; func f() { var x int8; F(x, 1000) }",
+            "constant 1000 overflows int8",
+        ),
+        (
+            "func F[T any](a T) { _ = a + a }",
+            "operator + not defined on values of type T",
+        ),
+        (
+            "func F[T int | string](a T) T { return a - a }",
+            "operator - not defined on values of type T",
+        ),
+        (
+            "func F[T ~int | ~float64](a T) T { return a % 2 }",
+            "operator % not defined on values of type T",
+        ),
+        (
+            "func F[T ~int8 | ~int](a T) T { return a + 1000 }",
+            "cannot use a value of type untyped int as T in operation",
+        ),
+        (
+            "func F[T any](a T) bool { return a == a }",
+            "operator == not defined on values of type T",
+        ),
+        (
+            "func F[T comparable](a T) bool { return a < a }",
+            "operator < not defined on values of type T",
+        ),
+        (
+            "func F[T comparable](a T) {}; func f() { F(1); F([]int{}) }",
+            "[]int does not satisfy any: == is not defined",
+        ),
+        (
+            "func F[T interface{ M() }](a T) { a.M() }; type A struct{}; func f() { F(A{}) }",
+            "A does not satisfy interface{M()}: missing method M",
+        ),
+        (
+            "func F[T interface{ M() }](a T) { a.N() }",
+            "N undefined (type T has no field or method N)",
+        ),
+        (
+            "func F[T any](a T) { a.N() }",
+            "N undefined (type T has no field or method N)",
+        ),
+        (
+            "func F[T any](a T) { var x any = a; _, _ = x.(T); _ = a.(int) }",
+            "a value of type T is not an interface",
+        ),
+        (
+            "type N interface{ ~int | ~string }; func f() { var n N; _ = n }",
+            "cannot use type N outside a type constraint: interface contains type constraints",
+        ),
+        (
+            "type N interface{ ~int | ~string }; func F[T N](a T) {}; type I int; func f() { F(I(1)); F(\"a\"); F(1.5) }",
+            "float64 does not satisfy N: it is not one of its types",
+        ),
+        (
+            "type N interface{ int }; func F[T N](a T) {}; type I int; func f() { F(I(1)) }",
+            "I does not satisfy N: it is not one of its types",
+        ),
+        (
+            "type L[T any] struct{ v T }; func f() { var l L; _ = l }",
+            "cannot use generic type L without instantiation",
+        ),
+        (
+            "type L[T any] struct{ v T }; func f() { l := L{1}; _ = l }",
+            "cannot use generic type L without instantiation",
+        ),
+        (
+            "type L[T any] struct{ v T }; func (l L) M() {}",
+            "cannot use generic type L without instantiation",
+        ),
+        (
+            "type L[T any] struct{ v T }; func f() { _ = L[int, int]{} }",
+            "too many type arguments for type L: have 2, want 1",
+        ),
+        (
+            "type L[T any] struct{ v T }; func f() { var a L[int]; var b L[string]; a = b; _ = a }",
+            "cannot use a value of type L[string] as L[int] in assignment",
+        ),
+        (
+            "type L[T any] struct{ v T }; func (l L[T]) M() { var s string = l.v; _ = s }",
+            "cannot use a value of type T as string in variable declaration",
+        ),
+        (
+            "type L[T any] struct{ next L[T] }",
+            "invalid recursive type L[T]",
+        ),
+        (
+            "type P[K comparable, V any] struct { k K; v V }; func f() { _ = P[string, int]{\"a\", 1}; _ = P[[]int, int]{} }",
+            "[]int does not satisfy any: == is not defined",
+        ),
+        (
+            "func F[T any](x []T) (r T) { for _, v := range x { r = v }; return }; func f() { _ = F([]int{1}); _ = F(1) }",
+            "in call to F, cannot infer T",
+        ),
+        (
+            "func F[S ~[]E, E comparable](s S, e E) {}; func f() { F([]string{\"a\"}, \"b\"); F([]string{\"a\"}, 1) }",
+            "cannot use a value of type untyped int as string in argument",
+        ),
+        (
+            "func F[T any](f func(T) string, x T) {}; func f() { F(func(i int) string { return \"\" }, 1); F(func(i int) string { return \"\" }, \"a\") }",
+            "cannot use a value of type untyped string as int in argument",
+        ),
+        (
+            "func F[T any](n int) { if n > 0 { F[[]T](n - 1) } }; func f() { F[int](3) }",
+            "instantiation cycle",
+        ),
+        (
+            "func F[T int | []int](x T) int { return len(x) }",
+            "invalid argument of type T for len or cap",
+        ),
+        (
+            "func F[T int | string](x T) { _ = float64(x) }",
+            "cannot convert a value of type T to float64",
+        ),
+        (
+            "func F[T any](x T) { var y T; y = x; _ = y; x = nil }",
+            "cannot use a value of type untyped nil as T in assignment",
+        ),
+        ("func F[T any, T any]() {}", "T redeclared in this block"),
+        (
+            "type N interface{ ~I }; type I int",
+            "invalid use of ~ (I is a defined type)",
+        ),
+        (
+            "type C interface{ comparable }; func f() { var c C; _ = c }",
+            "cannot use type C outside a type constraint: interface is (or embeds) comparable",
+        ),
+        (
+            "type E interface{ int; string }; func F[T E]() {}; func f() { F[int]() }",
+            "int does not satisfy E: it is not one of its types",
+        ),
+        (
+            "type A[T any] interface{ Get() T }; type B struct{}; func (B) Get() int { return 1 }; func f() { var a A[int] = B{}; _ = a.Get() + 1; var s A[string] = B{}; _ = s }",
+            "cannot use a value of type B as A[string] in variable declaration: missing method Get",
+        ),
+        (
+            "func F[T interface{ *int | *string }](x T) { _ = *x }",
+            "cannot indirect a value of type T",
+        ),
+        (
+            "func F[T ~[]int | ~map[int]int](x T) { _ = x[0]; _ = len(x) }",
+            "cannot index a value of type T",
+        ),
+        (
+            "func F[T ~struct{ a int }](x T) { _ = x.a }",
+            "a undefined (type T has no field or method a)",
+        ),
+        (
+            "type S[T any] struct{}; func (S[T]) M() {}; func (*S[T]) M() {}",
+            "method S.M already declared",
+        ),
+        (
+            "type S[T any] struct{ M int }; func (S[T]) M() {}",
+            "field and method with the same name M",
+        ),
+        (
+            "func main[T any]() {}",
+            "func main must have no type parameters",
+        ),
+        (
+            "func F[T any](x ...T) int { return len(x) }; func f() { _ = F[int](); _ = F(1, 2); _ = F([]string{}...); _ = F() }",
+            "in call to F, cannot infer T",
+        ),
+        (
+            "func F[T any](x T) { unused := 1 }",
+            "declared and not used: unused",
+        ),
+        ("func F[T any](x T) int { }", "missing return"),
+        (
+            "func F[T any](x T) { G(x) }; func G[T fmtLike](x T) {}; type fmtLike interface{ String() string }",
+            "T does not satisfy fmtLike: missing method String",
+        ),
+        (
+            "func F[T any](x T) { var m map[T]int; _ = m }",
+            "invalid map key type T",
+        ),
+        (
+            "func F[T any](p *T) { *p = *new(T) }; func f() { x := 1; F(&x); F(x) }",
+            "type int does not match *T",
+        ),
+        (
+            "func f() { x := []int{}; _ = x[int](1) }",
+            "int is not an expression",
+        ),
+        (
+            "func F[T int8 | float64](x T) T { return x / 2.5 }",
+            "cannot use a value of type untyped float as T in operation",
+        ),
+        (
+            "func F[T any, U any](x T) (u U) { return }; func f() { var s string = F[int, string](1); _ = s; _ = F[int](1) }",
+            "in call to F, cannot infer U",
+        ),
+        (
+            "func F[T, U any](x T, u U) {}; func f() { F[int](1, \"a\"); F[string](1, \"a\") }",
+            "cannot use a value of type untyped int as string in argument",
+        ),
+        (
+            "type T2[P any] struct{}; func (t T2[P]) m() T2[[]P] { return T2[[]P]{} }; func f() { T2[int]{}.m() }",
+            "instantiation cycle",
+        ),
+        (
+            "type T3[P any] struct{ x *T3[[]P] }; func f() { _ = T3[int]{} }",
+            "instantiation cycle",
         ),
     ] {
         let source = format!("package main\n{declarations}\nfunc main() {{}}");

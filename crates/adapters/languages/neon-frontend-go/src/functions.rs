@@ -76,7 +76,7 @@ impl Checker<'_> {
             return Some(entity.clone());
         }
         if !frame.is_literal {
-            return None;
+            return frame.types.get(name).map(|&ty| Entity::Type(ty));
         }
         let entity = self.find_local(level - 1, name)?;
         let (outer, ty, is_boxed) = match entity {
@@ -150,7 +150,23 @@ impl Checker<'_> {
         Ok(match &source.kind {
             ast::ExpressionKind::Group(inner) => self.as_type(inner)?,
             ast::ExpressionKind::Type(ty) => Some(self.ty(ty)?),
+            ast::ExpressionKind::Index(base, _) | ast::ExpressionKind::Instance(base, _) => {
+                let ast::ExpressionKind::Name(name) = &base.kind else {
+                    return Ok(None);
+                };
+                if !matches!(self.lookup(name), Some(Entity::GenericType(_))) {
+                    return Ok(None);
+                }
+                match crate::parser::as_type(source) {
+                    Some(ty) => Some(self.ty(&ty)?),
+                    None => return source.position.semantic("a type argument must be a type"),
+                }
+            }
             ast::ExpressionKind::Name(name) => match self.lookup(name) {
+                Some(Entity::GenericType(_)) => {
+                    let message = format!("cannot use generic type {name} without instantiation");
+                    return source.position.semantic(message);
+                }
                 Some(Entity::Type(ty)) => Some(ty),
                 Some(Entity::PackageType(index)) => {
                     Some(self.package_type(index, source.position)?)
@@ -319,6 +335,23 @@ impl Checker<'_> {
         arguments: &[ast::Expression],
         is_spread: bool,
     ) -> Result<Option<Prepared>> {
+        if let Some((generic, explicit)) = self.generic_function(callee)? {
+            let arguments = if arguments.is_empty() {
+                Vec::new()
+            } else {
+                self.operands(arguments)?
+            };
+            let types = self.infer(position, generic, &explicit, &arguments, is_spread)?;
+            let function = self.function_instance(callee.position, generic, types)?;
+            self.refer_to(position, function);
+            let signature = self.functions[function].clone();
+            let parts = self.arguments_of(position, &signature, arguments, is_spread)?;
+            return Ok(Some(Prepared {
+                function,
+                results: signature.results,
+                parts,
+            }));
+        }
         let Some((callee, signature, mut parts)) = self.callee(callee)? else {
             return Ok(None);
         };
@@ -460,14 +493,15 @@ impl Checker<'_> {
         let signature = self.signature(&function.signature)?;
         let ty = self.types.function(signature.clone());
         // The function around it can be checked more than once.
-        let index = match self.literals.get(&position) {
+        let key = (self.frame.function, position);
+        let index = match self.literals.get(&key) {
             Some(&index) => {
                 self.functions[index] = signature;
                 index
             }
             None => {
                 let index = self.new_function(signature);
-                self.literals.insert(position, index);
+                self.literals.insert(key, index);
                 index
             }
         };
@@ -482,7 +516,7 @@ impl Checker<'_> {
         };
         self.outer.push(std::mem::replace(&mut self.frame, frame));
         let own = self.temporary(object_type);
-        let name = format!("main.func.{}.{}", position.line, position.column);
+        let name = format!("main.func.{}.{}.{index}", position.line, position.column);
         self.function_code(index, function, name)?;
         let captures = std::mem::take(&mut self.frame.captures);
         self.frame = self.outer.pop().unwrap_or_default();

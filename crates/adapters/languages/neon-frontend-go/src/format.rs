@@ -55,7 +55,7 @@ impl Checker<'_> {
     }
 
     /// A number for an object, like an address.
-    fn address_number(&mut self, object: hir::Expression) -> hir::Expression {
+    pub(crate) fn address_number(&mut self, object: hir::Expression) -> hir::Expression {
         let root = Type::Ref(self.types.root());
         let object = make(root, ExpressionKind::Cast(Box::new(object)));
         let call = ExpressionKind::RuntimeCall(&runtime::GO_ADDRESS, vec![object]);
@@ -99,6 +99,10 @@ impl Checker<'_> {
         let call = match self.types.underlying(ty) {
             GoType::Slice(_) | GoType::Array(_) => {
                 self.write_list(ty, is_visible, &context, &parts, &mut output)?;
+                return Ok((count, output));
+            }
+            GoType::Map(_) => {
+                self.write_map(ty, is_visible, &context, &parts, &mut output)?;
                 return Ok((count, output));
             }
             GoType::Structure(_) => {
@@ -216,7 +220,8 @@ impl Checker<'_> {
         let Some(target) = self.types.target(ty) else {
             return Ok(());
         };
-        let is_list = self.types.element(target).is_some() && target.basic() != GoType::String;
+        let is_list = self.types.entry(target).is_some()
+            || self.types.element(target).is_some() && target.basic() != GoType::String;
         if !is_list && self.types.fields(target).is_none() {
             return Ok(());
         }
@@ -309,22 +314,83 @@ impl Checker<'_> {
             then_body: vec![hir::Statement::Return(None)],
             else_body: Vec::new(),
         });
-        let mut result = Ok(());
-        self.count_up(
+        self.try_count_up(
             length,
             |checker, index, output| {
-                match checker.write_call("separate", context, vec![index.clone()]) {
-                    Ok(write) => output.push(hir::Statement::Expression(write)),
-                    Err(error) => result = Err(error),
-                }
+                let write = checker.write_call("separate", context, vec![index.clone()])?;
+                output.push(hir::Statement::Expression(write));
                 let parts = checker.element(array, add(start, index), element, output);
                 let parts = checker.settle(parts, output);
                 let write = checker.write_inner(element, is_visible, context, parts);
                 output.push(write);
+                Ok(())
             },
             output,
-        );
-        result?;
+        )?;
+        let end = self.write_call("endList", context, Vec::new())?;
+        output.push(hir::Statement::Expression(end));
+        Ok(())
+    }
+
+    fn write_map(
+        &mut self,
+        ty: GoType,
+        is_visible: bool,
+        context: &Context,
+        parts: &[hir::Expression],
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<()> {
+        let Some((key, value)) = self.types.entry(ty) else {
+            return Ok(());
+        };
+        let name = self.types.full_name(ty);
+        let nil = null(parts[0].ty.unwrap_or(Type::Ptr));
+        let mut arguments = vec![self.address_number(parts[0].clone())];
+        arguments.extend(self.text(&name));
+        let write = self.write_call("formatPointer", context, arguments)?;
+        output.push(hir::Statement::If {
+            condition: self.write_call("isPointerVerb", context, Vec::new())?,
+            then_body: vec![
+                hir::Statement::Expression(write),
+                hir::Statement::Return(None),
+            ],
+            else_body: Vec::new(),
+        });
+        let mut arguments = self.text(&name);
+        arguments.push(compare(IntPredicate::Eq, parts[0].clone(), nil));
+        output.push(hir::Statement::If {
+            condition: self.write_call("beginMap", context, arguments)?,
+            then_body: vec![hir::Statement::Return(None)],
+            else_body: Vec::new(),
+        });
+        let position = Position::LIBRARY;
+        let types = [key, value];
+        let (function, call) = self.call_instance(position, "mapSorted", &types, parts.to_vec())?;
+        let results = self.functions[function].results.clone();
+        let results = self.results(position, &results, call).into_iter();
+        let lists: Vec<_> = results.map(|list| self.detach(list, output)).collect();
+        let length = lists[0][2].clone();
+        self.try_count_up(
+            length,
+            |checker, index, output| {
+                let write = checker.write_call("separate", context, vec![index.clone()])?;
+                output.push(hir::Statement::Expression(write));
+                for (position, (list, ty)) in lists.iter().zip(types).enumerate() {
+                    if position == 1 {
+                        let colon = checker.text(":");
+                        let write = checker.write_call("write", context, colon)?;
+                        output.push(hir::Statement::Expression(write));
+                    }
+                    let index = add(list[1].clone(), index.clone());
+                    let parts = checker.element(list[0].clone(), index, ty, output);
+                    let parts = checker.settle(parts, output);
+                    let write = checker.write_inner(ty, is_visible, context, parts);
+                    output.push(write);
+                }
+                Ok(())
+            },
+            output,
+        )?;
         let end = self.write_call("endList", context, Vec::new())?;
         output.push(hir::Statement::Expression(end));
         Ok(())

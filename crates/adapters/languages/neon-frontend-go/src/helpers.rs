@@ -27,6 +27,16 @@ pub(crate) enum Helper {
     Missing(GoType),
     /// Compares two interfaces.
     SameInterface,
+    /// Computes the hash of a value of a type, and whether that is for a map without entries.
+    Hash(GoType, bool),
+    /// The same for what an interface holds.
+    HashAny(bool),
+    /// The same for a pointer to a value that is neither a structure nor an array.
+    HashPointer(GoType),
+    /// Decides which of two values of a type `fmt` writes first in a map.
+    Order(GoType),
+    /// The same for what interfaces hold.
+    OrderAny,
     /// What the library declares without a body.
     Intrinsic(Intrinsic),
     /// Compares two arrays or structures of a type.
@@ -62,6 +72,10 @@ pub(crate) enum Intrinsic {
     FormatNumber,
     IsPrintable,
     PrintText,
+    HashOf,
+    OrderOf,
+    CheckKey,
+    RandomNumber,
 }
 
 impl Intrinsic {
@@ -78,6 +92,10 @@ impl Intrinsic {
             "formatNumber" => Self::FormatNumber,
             "isPrintable" => Self::IsPrintable,
             "printText" => Self::PrintText,
+            "hashOf" => Self::HashOf,
+            "orderOf" => Self::OrderOf,
+            "checkKey" => Self::CheckKey,
+            "randomNumber" => Self::RandomNumber,
             _ => return None,
         })
     }
@@ -97,6 +115,9 @@ impl Helper {
                 | Self::Implements(_)
                 | Self::Missing(_)
                 | Self::SameInterface
+                | Self::HashAny(_)
+                | Self::HashPointer(_)
+                | Self::OrderAny
                 | Self::Intrinsic(Intrinsic::TypeName | Intrinsic::IsText | Intrinsic::FormatPanic)
         )
     }
@@ -125,6 +146,17 @@ impl Checker<'_> {
                 Some(Type::Bool),
                 self.compare_interfaces(),
             ),
+            Helper::Hash(ty, is_empty) => {
+                let (count, body) = self.hash_code(ty, is_empty)?;
+                ("hash", count, Some(Type::I64), body)
+            }
+            Helper::HashAny(is_empty) => ("hash any", 1, Some(Type::I64), self.hash_any(is_empty)?),
+            Helper::HashPointer(ty) => ("hash pointer", 1, Some(Type::I64), self.hash_pointer(ty)?),
+            Helper::Order(ty) => {
+                let (count, body) = self.order_code(ty)?;
+                ("order", count, Some(Type::I64), body)
+            }
+            Helper::OrderAny => ("order any", 2, Some(Type::I64), self.order_any()),
             Helper::Intrinsic(intrinsic) => {
                 let (count, result, body) = self.intrinsic_code(intrinsic)?;
                 ("library", count, result, body)
@@ -238,7 +270,34 @@ impl Checker<'_> {
             Intrinsic::FormatPanic => (2, None, self.format_panic()?),
             Intrinsic::FormatNumber => (4, Some(bytes), self.format_number()),
             Intrinsic::IsPrintable => (1, Some(Type::Bool), self.is_printable()),
+            Intrinsic::RandomNumber => {
+                let number = ExpressionKind::RuntimeCall(&runtime::GO_RANDOM, Vec::new());
+                let number = make(Type::I64, number);
+                (
+                    0,
+                    Some(Type::I64),
+                    vec![hir::Statement::Return(Some(number))],
+                )
+            }
+            // These are created for each type.
+            Intrinsic::HashOf | Intrinsic::OrderOf | Intrinsic::CheckKey => (0, None, Vec::new()),
         })
+    }
+
+    /// Like [`count_up`](Self::count_up), for statements that can fail to be created.
+    pub(crate) fn try_count_up(
+        &mut self,
+        length: hir::Expression,
+        body: impl FnOnce(&mut Self, hir::Expression, &mut Vec<hir::Statement>) -> Result<()>,
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<()> {
+        let mut result = Ok(());
+        self.count_up(
+            length,
+            |checker, index, output| result = body(checker, index, output),
+            output,
+        );
+        result
     }
 
     /// Counts a new variable from 0 up to a length.

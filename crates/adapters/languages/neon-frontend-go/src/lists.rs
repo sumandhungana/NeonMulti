@@ -421,7 +421,7 @@ impl Checker<'_> {
             operand = convert(self, operand, GoType::Int, "index")?;
         }
         let ty = operand.ty;
-        if !ty.is_integer() {
+        if !self.types.all(ty, GoType::is_integer) {
             let ty = self.types.name(ty);
             return position.semantic(format!("index of type {ty} must be integer"));
         }
@@ -493,6 +493,9 @@ impl Checker<'_> {
         index: &ast::Expression,
     ) -> Result<Operand> {
         let ty = list.ty;
+        if self.types.entry(ty).is_some() {
+            return Ok(self.map_index(position, list, index)?.swap_remove(0));
+        }
         let Some(element) = self.types.element(ty) else {
             let ty = self.types.name(ty);
             return position.semantic(format!("cannot index a value of type {ty}"));
@@ -666,7 +669,7 @@ impl Checker<'_> {
             let mut index = 0;
             for source in elements {
                 if let Some(key) = &source.key {
-                    index = self.array_length(key)?;
+                    index = self.literal_index(key)?;
                 }
                 index += 1;
                 length = length.max(index);
@@ -678,6 +681,40 @@ impl Checker<'_> {
         self.composite_value(position, ty, elements)
     }
 
+    /// The index in front of an element.
+    fn literal_index(&mut self, key: &ElementValue) -> Result<i64> {
+        match key {
+            ElementValue::Expression(key) => self.array_length(key),
+            ElementValue::Elements(position, _) => {
+                position.semantic("index must be a constant integer")
+            }
+        }
+    }
+
+    /// Checks an element of a composite literal. Its type can be left out if it is one itself.
+    pub(crate) fn literal_value(
+        &mut self,
+        source: &ElementValue,
+        ty: GoType,
+        context: &str,
+    ) -> Result<Operand> {
+        match source {
+            ElementValue::Expression(value) => {
+                let value = self.expression(value)?;
+                self.assignable(value, ty, context)
+            }
+            ElementValue::Elements(position, elements) => self.nested(*position, |checker| {
+                // `&` can be left out along with the type.
+                let Some(target) = checker.types.target(ty) else {
+                    return checker.composite_value(*position, ty, elements);
+                };
+                let value = checker.composite_value(*position, target, elements)?;
+                let pointer = checker.new_pointer(*position, value);
+                Ok(Operand { ty, ..pointer })
+            }),
+        }
+    }
+
     fn composite_value(
         &mut self,
         position: Position,
@@ -686,6 +723,9 @@ impl Checker<'_> {
     ) -> Result<Operand> {
         if self.types.fields(ty).is_some() {
             return self.structure_literal(position, ty, elements);
+        }
+        if self.types.entry(ty).is_some() {
+            return self.map_literal(position, ty, elements);
         }
         let element = self.types.element(ty);
         let Some(element) = element.filter(|_| ty.basic() != GoType::String) else {
@@ -700,32 +740,9 @@ impl Checker<'_> {
         let mut length = 0;
         for source in elements {
             if let Some(key) = &source.key {
-                next = self.array_length(key)?;
+                next = self.literal_index(key)?;
             }
-            let value = match &source.value {
-                ElementValue::Expression(value) => {
-                    let value = self.expression(value)?;
-                    self.assignable(value, element, "array or slice literal")?
-                }
-                ElementValue::Elements(position, elements) => {
-                    self.nested(*position, |checker| {
-                        // `&` can be left out along with the type.
-                        let target = checker.types.target(element);
-                        let ty = target.unwrap_or(element);
-                        let value = checker.composite_value(*position, ty, elements)?;
-                        Ok(match target {
-                            Some(_) => {
-                                let pointer = checker.new_pointer(*position, value);
-                                Operand {
-                                    ty: element,
-                                    ..pointer
-                                }
-                            }
-                            None => value,
-                        })
-                    })?
-                }
-            };
+            let value = self.literal_value(&source.value, element, "array or slice literal")?;
             let position = value.position;
             if limit.is_some_and(|limit| next >= limit) {
                 return position.semantic(format!("index {next} out of bounds"));
@@ -771,6 +788,9 @@ impl Checker<'_> {
             let index = match &element.key {
                 None => index,
                 Some(key) => {
+                    let ElementValue::Expression(key) = key else {
+                        return position.semantic("invalid field name in struct literal");
+                    };
                     let ast::ExpressionKind::Name(name) = &key.kind else {
                         return key
                             .position
@@ -884,6 +904,9 @@ impl Checker<'_> {
                 Ok(self.new_pointer(position, value))
             }
             (Builtin::Recover, []) => self.recover(position),
+            (Builtin::Delete | Builtin::Clear, _) => {
+                position.semantic("a call without a value is used as value")
+            }
             (Builtin::Panic, _) => position.semantic("a call without a value is used as value"),
             _ => position.semantic("wrong number of arguments in call"),
         }
@@ -900,6 +923,19 @@ impl Checker<'_> {
         let target = self.types.target(list.ty);
         let target = target.filter(|&target| self.types.length(target).is_some());
         let ty = target.unwrap_or(list.ty);
+        if self.types.entry(ty).is_some() && builtin == Builtin::Length {
+            return self.map_length(position, list);
+        }
+        if matches!(ty, GoType::Parameter(_)) && self.types.element(ty).is_none() {
+            let has_length = |ty: GoType| {
+                let is_text = ty.basic() == GoType::String;
+                self.types.element(ty).is_some() && !(is_text && builtin == Builtin::Capacity)
+                    || self.types.entry(ty).is_some() && builtin == Builtin::Length
+            };
+            if self.types.all(ty, has_length) {
+                return Ok(self.open_result(position, GoType::Int));
+            }
+        }
         let is_defined = match ty.basic() {
             GoType::String => builtin == Builtin::Length,
             _ => self.types.element(ty).is_some(),
@@ -934,8 +970,8 @@ impl Checker<'_> {
     /// Whether evaluating an expression calls functions, so that its length is not constant.
     fn has_calls(&mut self, source: &ast::Expression) -> bool {
         use ast::ExpressionKind::{
-            Address, Assert, Binary, Call, Composite, Dereference, Function, Group, Index, Literal,
-            Name, Select, Slice, Type, Unary,
+            Address, Assert, Binary, Call, Composite, Dereference, Function, Group, Index,
+            Instance, Literal, Name, Select, Slice, Type, Unary,
         };
         match &source.kind {
             Name(_) | Literal(_) | Type(_) | Function(_) => false,
@@ -944,7 +980,8 @@ impl Checker<'_> {
             | Select(inner, _)
             | Address(inner)
             | Assert(inner, _)
-            | Dereference(inner) => self.has_calls(inner),
+            | Dereference(inner)
+            | Instance(inner, _) => self.has_calls(inner),
             Binary(_, lhs, rhs) | Index(lhs, rhs) => self.has_calls(lhs) || self.has_calls(rhs),
             Slice(list, bounds) => {
                 self.has_calls(list) || bounds.iter().flatten().any(|bound| self.has_calls(bound))
@@ -998,6 +1035,15 @@ impl Checker<'_> {
                     .semantic("the first argument of make must be a type");
             }
         };
+        if self.types.entry(ty).is_some() {
+            let size = match sizes {
+                [] => int(0),
+                [size] => self.bound(size)?.value,
+                _ => return position.semantic("make of a map needs at most a size"),
+            };
+            let parts = self.new_map(position, ty, size)?;
+            return Ok(self.operand_at(position, ty, parts));
+        }
         let (GoType::Slice(_), Some(element)) = (self.types.underlying(ty), self.types.element(ty))
         else {
             let ty = self.types.name(ty);

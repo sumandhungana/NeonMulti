@@ -102,12 +102,18 @@ impl Checker<'_> {
                 {
                     add(candidate.path.clone(), Found::Method(method));
                 }
-                let methods = self.types.methods(ty).filter(|_| target.is_none());
+                let methods = match candidate.ty {
+                    GoType::Parameter(_) => self.types.method_set(candidate.ty),
+                    _ => self.types.method_set(ty).filter(|_| target.is_none()),
+                };
                 let methods = methods.unwrap_or_default();
                 if let Some(method) = methods.iter().position(|method| method.name == name) {
                     add(candidate.path.clone(), Found::Dynamic(method));
                 }
-                let fields = self.types.fields(ty).unwrap_or_default();
+                // Generic code cannot use the fields of types that it leaves open.
+                let is_open = matches!(candidate.ty, GoType::Parameter(_));
+                let fields = self.types.fields(ty).filter(|_| !is_open);
+                let fields = fields.unwrap_or_default();
                 for (index, field) in fields.iter().enumerate() {
                     let mut path = candidate.path.clone();
                     path.push(Step { field: index });
@@ -146,7 +152,7 @@ impl Checker<'_> {
         let signature = match selection.found {
             Found::Method(method) => &self.functions[method],
             Found::Dynamic(method) => {
-                &self.types.methods(self.holder(ty, &selection))?[method].signature
+                &self.types.method_set(self.holder(ty, &selection))?[method].signature
             }
             Found::Field => return None,
         };

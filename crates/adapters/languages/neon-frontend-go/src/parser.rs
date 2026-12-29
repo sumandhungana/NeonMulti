@@ -5,8 +5,8 @@ use std::rc::Rc;
 use crate::ast::{
     BinaryOp, Clause, ConstantSource, ConstantSpec, Element, ElementValue, Expression,
     ExpressionKind, Field, File, For, Function, If, Import, InterfaceElement, Literal, Name,
-    Parameter, Range, Signature, Statement, StatementKind, Switch, Type, TypeKind, TypeSpec,
-    TypeSwitch, UnaryOp, VariableSpec,
+    Parameter, Range, Signature, Statement, StatementKind, Switch, Type, TypeKind, TypeParameter,
+    TypeSpec, TypeSwitch, UnaryOp, VariableSpec,
 };
 use crate::error::{GoError, Position};
 use crate::lexer::{Token, TokenKind};
@@ -346,15 +346,107 @@ impl Parser {
             let has_parameters = matches!(kind(1), TokenKind::Identifier(_))
                 && matches!(
                     kind(2),
-                    TokenKind::Identifier(_) | TokenKind::Keyword(_) | TokenKind::Symbol("," | "[")
+                    TokenKind::Identifier(_)
+                        | TokenKind::Keyword(_)
+                        | TokenKind::Symbol("," | "[" | "~")
                 );
-            if parser.at("[") && has_parameters {
-                return parser.position().unsupported("generic types");
-            }
+            let parameters = if parser.at("[") && has_parameters {
+                parser.type_parameters()?
+            } else {
+                Vec::new()
+            };
             let is_alias = parser.eat("=");
+            if is_alias && !parameters.is_empty() {
+                return name.position.unsupported("generic aliases");
+            }
             let ty = parser.ty()?;
-            Ok(TypeSpec { name, is_alias, ty })
+            Ok(TypeSpec {
+                name,
+                parameters,
+                is_alias,
+                ty,
+            })
         })
+    }
+
+    /// Parses `[name, name constraint]`.
+    fn type_parameters(&mut self) -> Result<Vec<TypeParameter>> {
+        self.expect("[")?;
+        let mut parameters = Vec::new();
+        while !self.eat("]") {
+            let names = self.names()?;
+            let constraint = self.constraint()?;
+            for name in names {
+                let constraint = constraint.clone();
+                parameters.push(TypeParameter { name, constraint });
+            }
+            if !self.at("]") {
+                self.expect(",")?;
+            }
+        }
+        if parameters.is_empty() {
+            return self.position().syntax("empty type parameter list");
+        }
+        Ok(parameters)
+    }
+
+    /// Parses an interface, or types that stand for one.
+    fn constraint(&mut self) -> Result<Type> {
+        let position = self.position();
+        let types = self.union()?;
+        if let [(false, ty)] = &types[..]
+            && matches!(
+                ty.kind,
+                TypeKind::Name(_) | TypeKind::Generic(..) | TypeKind::Interface(_)
+            )
+        {
+            return Ok(ty.clone());
+        }
+        let kind = TypeKind::Interface(Rc::new(vec![InterfaceElement::Union(types)]));
+        Ok(Type { position, kind })
+    }
+
+    /// Parses `type | ~type`.
+    fn union(&mut self) -> Result<Vec<(bool, Type)>> {
+        let mut types = Vec::new();
+        loop {
+            let is_wide = self.eat("~");
+            types.push((is_wide, self.ty()?));
+            if !self.eat("|") {
+                return Ok(types);
+            }
+        }
+    }
+
+    /// Whether the brackets after a name belong to it, so that it is a generic type. Otherwise,
+    /// the type of a list follows the name of a variable.
+    fn at_generic_type(&self) -> bool {
+        let kind = |offset: usize| self.tokens.get(self.next + offset).map(|token| &token.kind);
+        if kind(1) != Some(&TokenKind::Symbol("[")) || kind(2) == Some(&TokenKind::Symbol("]")) {
+            return false;
+        }
+        let mut depth = 0;
+        let mut offset = 1;
+        loop {
+            match kind(offset) {
+                Some(TokenKind::Symbol("[")) => depth += 1,
+                Some(TokenKind::Symbol("]")) => depth -= 1,
+                None | Some(TokenKind::End) => return false,
+                _ => {}
+            }
+            offset += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        matches!(
+            kind(offset),
+            Some(
+                TokenKind::Symbol("," | ")" | "}" | ";")
+                    | TokenKind::LineEnd
+                    | TokenKind::Literal(_)
+            )
+        )
     }
 
     /// Parses the parameters and results of a function.
@@ -389,21 +481,21 @@ impl Parser {
         self.expect("{")?;
         let mut elements = Vec::new();
         while !self.eat("}") {
-            let position = self.position();
             let is_method = matches!(self.token().kind, TokenKind::Identifier(_))
                 && self.tokens.get(self.next + 1).map(|token| &token.kind)
                     == Some(&TokenKind::Symbol("("));
             elements.push(if is_method {
                 let name = self.name()?;
                 InterfaceElement::Method(name, self.signature()?)
-            } else if self.at("~") {
-                return position.unsupported("sets of types in interfaces");
             } else {
-                let ty = self.ty()?;
-                if self.at("|") {
-                    return position.unsupported("sets of types in interfaces");
+                let mut types = self.union()?;
+                match (types.pop(), types.is_empty()) {
+                    (Some((false, ty)), true) => InterfaceElement::Embedded(ty),
+                    (last, _) => {
+                        types.extend(last);
+                        InterfaceElement::Union(types)
+                    }
                 }
-                InterfaceElement::Embedded(ty)
             });
             self.end_statement("}")?;
         }
@@ -417,11 +509,17 @@ impl Parser {
         while !self.eat("}") {
             let position = self.position();
             let is_pointer = self.eat("*");
+            let is_generic = self.at_generic_type();
             let mut names = vec![self.name()?];
             let is_literal = matches!(self.token().kind, TokenKind::Literal(_));
-            let is_embedded = is_pointer || is_literal || self.at("}") || self.at_statement_end();
+            let is_embedded =
+                is_pointer || is_literal || is_generic || self.at("}") || self.at_statement_end();
             let ty = if is_embedded {
-                let kind = TypeKind::Name(names[0].text.clone());
+                let kind = if self.at("[") {
+                    TypeKind::Generic(names[0].text.clone(), Rc::new(self.type_arguments()?))
+                } else {
+                    TypeKind::Name(names[0].text.clone())
+                };
                 let ty = Type {
                     position: names[0].position,
                     kind,
@@ -468,9 +566,14 @@ impl Parser {
             }
         }
         let name = self.name()?;
-        if self.at("[") {
-            return self.position().unsupported("generic functions");
-        }
+        let type_parameters = if self.at("[") {
+            if receiver.is_some() {
+                return self.position().unsupported("methods with type parameters");
+            }
+            self.type_parameters()?
+        } else {
+            Vec::new()
+        };
         let signature = self.signature()?;
         let has_body = self.at("{");
         if !has_body && !name.position.is_library {
@@ -485,6 +588,7 @@ impl Parser {
         Ok(Function {
             name,
             receiver,
+            type_parameters,
             signature,
             body,
             has_body,
@@ -510,7 +614,11 @@ impl Parser {
             let ty = if self.at(",") || self.at(")") {
                 None
             } else {
-                Some(self.parameter_type(&mut is_variadic)?)
+                Some(if self.at("...") {
+                    self.parameter_type(&mut is_variadic)?
+                } else {
+                    self.ty()?
+                })
             };
             if is_variadic && !may_be_variadic {
                 let position = first.position;
@@ -554,6 +662,7 @@ impl Parser {
             // This may be a name, which an array or slice can follow.
             if let TokenKind::Identifier(_) = self.token().kind
                 && following == Some(&TokenKind::Symbol("["))
+                && !self.at_generic_type()
             {
                 let kind = TypeKind::Name(self.name()?.text);
                 return Ok(Type { position, kind });
@@ -563,6 +672,19 @@ impl Parser {
         *is_variadic = true;
         let kind = TypeKind::Slice(Rc::new(self.ty()?));
         Ok(Type { position, kind })
+    }
+
+    /// Parses `[type, type]`.
+    fn type_arguments(&mut self) -> Result<Vec<Type>> {
+        self.expect("[")?;
+        let mut types = Vec::new();
+        while !self.eat("]") {
+            types.push(self.ty()?);
+            if !self.at("]") {
+                self.expect(",")?;
+            }
+        }
+        Ok(types)
     }
 
     fn ty(&mut self) -> Result<Type> {
@@ -592,10 +714,11 @@ impl Parser {
                 if self.at(".") {
                     return position.unsupported("types of packages");
                 }
-                if self.at("[") {
-                    return position.unsupported("generic types");
-                }
-                let kind = TypeKind::Name(name.text);
+                let kind = if self.at("[") {
+                    TypeKind::Generic(name.text, Rc::new(self.type_arguments()?))
+                } else {
+                    TypeKind::Name(name.text)
+                };
                 return Ok(Type { position, kind });
             }
             TokenKind::Symbol("[") => {
@@ -624,7 +747,14 @@ impl Parser {
                 let kind = TypeKind::Interface(Rc::new(self.interface()?));
                 return Ok(Type { position, kind });
             }
-            TokenKind::Keyword("map") => "maps",
+            TokenKind::Keyword("map") => {
+                self.advance();
+                self.expect("[")?;
+                let key = Rc::new(self.ty()?);
+                self.expect("]")?;
+                let kind = TypeKind::Map(key, Rc::new(self.ty()?));
+                return Ok(Type { position, kind });
+            }
             TokenKind::Keyword("struct") => {
                 self.advance();
                 let kind = TypeKind::Structure(Rc::new(self.fields()?));
@@ -1088,6 +1218,9 @@ impl Parser {
                 let kind = self.with_header(false, |parser| parser.index(value))?;
                 height = height.max(match &kind {
                     ExpressionKind::Index(_, index) => index.height,
+                    ExpressionKind::Instance(_, types) => {
+                        types.iter().map(|ty| ty.height).max().unwrap_or(0)
+                    }
                     ExpressionKind::Slice(_, bounds) => {
                         let heights = bounds.iter().flatten().map(|bound| bound.height);
                         heights.max().unwrap_or(0)
@@ -1099,6 +1232,16 @@ impl Parser {
                 return Ok(value);
             };
             value = expression(start, kind, height)?;
+            if self.at("{")
+                && !self.is_header
+                && matches!(
+                    value.kind,
+                    ExpressionKind::Index(..) | ExpressionKind::Instance(..)
+                )
+                && let Some(ty) = as_type(&value)
+            {
+                value = self.composite(ty)?;
+            }
         }
     }
 
@@ -1126,6 +1269,14 @@ impl Parser {
         loop {
             if !self.at(":") && !self.at("]") {
                 bounds[colons] = Some(Box::new(self.expression()?));
+            }
+            if let (0, Some(_), true) = (colons, &bounds[0], self.at(",")) {
+                let mut types: Vec<Expression> = bounds[0].take().map(|b| *b).into_iter().collect();
+                while self.eat(",") && !self.at("]") {
+                    types.push(self.expression()?);
+                }
+                self.expect("]")?;
+                return Ok(ExpressionKind::Instance(Box::new(value), types));
             }
             if colons == 2 || !self.eat(":") {
                 break;
@@ -1156,11 +1307,8 @@ impl Parser {
             let mut key = None;
             let mut value = self.element_value()?;
             if self.at(":") {
-                let ElementValue::Expression(index) = value else {
-                    return self.unexpected("`,` or `}`");
-                };
                 self.advance();
-                key = Some(index);
+                key = Some(value);
                 value = self.element_value()?;
             }
             elements.push(Element { key, value });
@@ -1241,6 +1389,7 @@ impl Parser {
         let function = Function {
             name: Name { text, position },
             receiver: None,
+            type_parameters: Vec::new(),
             signature,
             body,
             has_body: true,
@@ -1256,14 +1405,14 @@ impl Parser {
 }
 
 fn element_height(element: &Element) -> usize {
-    let key = element.key.as_ref().map_or(0, |key| key.height);
-    let value = match &element.value {
+    let height = |value: &ElementValue| match value {
         ElementValue::Expression(value) => value.height,
         ElementValue::Elements(_, elements) => {
             1 + elements.iter().map(element_height).max().unwrap_or(0)
         }
     };
-    key.max(value)
+    let key = element.key.as_ref().map_or(0, height);
+    key.max(height(&element.value))
 }
 
 /// Creates an expression, given the greatest height of its parts.
@@ -1276,6 +1425,36 @@ fn expression(position: Position, kind: ExpressionKind, height: usize) -> Result
         kind,
         height: height + 1,
     })
+}
+
+/// Turns the expression for a generic type into a type.
+pub(crate) fn as_type(value: &Expression) -> Option<Type> {
+    let position = value.position;
+    let kind = match &value.kind {
+        ExpressionKind::Name(name) => TypeKind::Name(name.clone()),
+        ExpressionKind::Type(ty) => return Some(ty.clone()),
+        ExpressionKind::Group(inner) => return as_type(inner),
+        ExpressionKind::Dereference(inner) => TypeKind::Pointer(Rc::new(as_type(inner)?)),
+        ExpressionKind::Index(base, argument) => generic(base, std::slice::from_ref(argument))?,
+        ExpressionKind::Instance(base, arguments) => {
+            let arguments: Vec<_> = arguments.iter().collect();
+            generic(base, &arguments)?
+        }
+        _ => return None,
+    };
+    Some(Type { position, kind })
+}
+
+fn generic<E: std::borrow::Borrow<Expression>>(
+    base: &Expression,
+    arguments: &[E],
+) -> Option<TypeKind> {
+    let ExpressionKind::Name(name) = &base.kind else {
+        return None;
+    };
+    let types = arguments.iter().map(|argument| as_type(argument.borrow()));
+    let types = types.collect::<Option<Vec<_>>>()?;
+    Some(TypeKind::Generic(name.clone(), Rc::new(types)))
 }
 
 fn too_deep<T>(position: Position) -> Result<T> {

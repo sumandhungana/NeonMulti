@@ -16,7 +16,7 @@ neon languages                        # list the languages
 | Language | State |
 |---|---|
 | Java | A growing subset: classes, interfaces, enums, records, generics and lambdas, collections, exceptions, input, strings and formatting, arrays, primitive types, control flow, `Math`, `StringBuilder`, programs of several packages, libraries in source form, also from their `-sources.jar` |
-| Go | The first four steps: functions, also as values, numbers, `bool`, strings, arrays, slices, structures, pointers, methods, interfaces, errors, `defer`, `panic` and `recover`, constants, control flow, printing with `fmt` |
+| Go | The first five steps: functions, also as values, numbers, `bool`, strings, arrays, slices, maps, structures, pointers, methods, interfaces, generic code, errors, `defer`, `panic` and `recover`, constants, control flow, printing with `fmt` |
 | Rust, Python, JavaScript | Planned |
 
 ## Documentation

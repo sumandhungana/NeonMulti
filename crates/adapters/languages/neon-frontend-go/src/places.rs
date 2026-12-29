@@ -33,6 +33,8 @@ pub(crate) enum Place {
     Pointee(Position, hir::Expression, GoType),
     /// A variable in an object of its own.
     Boxed(hir::Expression, GoType),
+    /// An entry of a map: the type of the map, the map, and the parts of the key. None has effects.
+    Entry(Position, GoType, hir::Expression, Vec<hir::Expression>),
 }
 
 #[derive(Clone)]
@@ -90,6 +92,7 @@ impl Checker<'_> {
             | Place::Pointee(_, _, ty)
             | Place::Boxed(_, ty) => Some(*ty),
             Place::Element(element) => Some(element.ty),
+            Place::Entry(_, ty, ..) => self.types.entry(*ty).map(|(_, value)| value),
             Place::Object(object) => {
                 let mut ty = object.ty;
                 for &field in &object.path {
@@ -138,6 +141,15 @@ impl Checker<'_> {
                 Some(_) => position.semantic(format!("cannot assign to {name}")),
                 None => self.unknown(name, position),
             },
+            ast::ExpressionKind::Index(list, key)
+                if {
+                    let list = self.expression(list)?;
+                    self.types.entry(list.ty).is_some()
+                } =>
+            {
+                let map = self.expression(list)?;
+                self.entry_place(position, map, key, output)
+            }
             _ => match self.located(target, output)? {
                 Located::Place(place) => Ok(place),
                 Located::Value(value) => {
@@ -201,10 +213,14 @@ impl Checker<'_> {
                     return self.place(source, true, output).map(Located::Place);
                 }
             }
-            ast::ExpressionKind::Index(list, index) => {
+            ast::ExpressionKind::Index(list, index) if self.generic_function(source)?.is_none() => {
                 let list = self.expression(list)?;
                 let list = self.follow_array(list, output);
                 let ty = list.ty;
+                if self.types.entry(ty).is_some() {
+                    let value = self.map_index(position, list, index)?.swap_remove(0);
+                    return Ok(Located::Value(value));
+                }
                 let is_place = match self.types.underlying(ty) {
                     GoType::Slice(_) => true,
                     GoType::Array(_) => list.is_addressable,
@@ -444,6 +460,12 @@ impl Checker<'_> {
                 }
             }
             Place::Boxed(object, _) => self.read_fields(object, 0, ty, output),
+            Place::Entry(position, ty, map, key) => {
+                return match self.load_entry(*position, *ty, map, key) {
+                    Ok(value) => value,
+                    Err(_) => self.open_result(*position, *ty),
+                };
+            }
         };
         Operand {
             is_addressable: true,
@@ -545,6 +567,11 @@ impl Checker<'_> {
             Place::Boxed(object, _) => {
                 let parts = self.settle(parts, output);
                 Self::write_fields(&object, 0, parts, output);
+            }
+            Place::Entry(position, ty, map, key) => {
+                let parts = self.settle(parts, output);
+                // The library has the function, since the type exists.
+                let _ = self.store_entry(position, ty, (map, key), parts, output);
             }
         }
     }
@@ -761,7 +788,8 @@ impl Checker<'_> {
         let pointer_type = self.types.pointer_type(ty);
         let is_compound = self.types.is_compound(ty);
         let object = match place {
-            Place::Blank => return null(pointer_type),
+            // Entries of maps have no address, which is reported before.
+            Place::Blank | Place::Entry(..) => return null(pointer_type),
             Place::Variable(id, _) => {
                 if self.types.length(ty).is_some() {
                     return local(*id, pointer_type);

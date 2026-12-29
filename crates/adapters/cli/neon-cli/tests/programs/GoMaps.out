@@ -1,0 +1,31 @@
+map[four:4 new:1 one:11 three:3] 4 0 false 11 true 0
+found
+map[a:3 b:2 c:1]
+bob 41
+2500 6250000 2500 1 0
+7143 0 -1
+map[{1 2}:a! {3 4}:b] b true
+2 2 2
+x y element true 3
+2 2
+int string float int8 nil 1 {2 1} <nil> 8
+map[-1:minus 0:zero 0.5:half 1e+100:big] zero
+map[false:[9] true:[1 2]] map[97:false 98:true] map[3:2 200:1]
+map[a:[b c] b:[c]] map[w:map[v:1] x:map[y:1 z:2]] 0 0
+1 100 {0 0}
+{2 2} true
+map[a:[1 2 3]] [9 2 3] 2
+8 5 true
+true 0 0 map[]
+recovered: assignment to entry in nil map
+recovered: runtime error: hash of unhashable type []int
+recovered: runtime error: hash of unhashable type map[string]int
+recovered: hash of unhashable type: []int
+1 5
+map[after:1] map[after:1] 1
+[0 0 0]
+0
+4 5
+map[ann:30 bob:41 cid:41] map[p:{X:1 Y:2}] main.Ages{"ann":30, "bob":41, "cid":41} map[%!d(string=n):7] map[string]map[string]int
+map[string]int(nil) map[a:[1] b:<nil>] &map[1:2]
+true

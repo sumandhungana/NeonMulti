@@ -31,7 +31,7 @@ impl Checker<'_> {
             Found::Method(method) => Some(self.functions[method].clone()),
             Found::Dynamic(method) => {
                 let holder = self.holder(ty, selection);
-                let methods = self.types.methods(holder)?;
+                let methods = self.types.method_set(holder)?;
                 Some(methods[method].signature.clone())
             }
         }
@@ -320,7 +320,8 @@ impl Checker<'_> {
                 if let Some(ty) = ty {
                     self.check_assertion(&value, source.position, ty)?;
                 }
-                if seen.contains(&ty) {
+                // Different types in generic code can be the same one here.
+                if seen.contains(&ty) && !self.is_in_instance() {
                     let name = ty.map_or("nil".to_owned(), |ty| self.types.name(ty));
                     let message = format!("duplicate case {name} in type switch");
                     return source.position.semantic(message);
@@ -628,7 +629,7 @@ impl Checker<'_> {
             Found::Dynamic(method) => {
                 let holder = self.follow(position, base, &selection.path, output)?;
                 let value = self.located_value(holder, output);
-                let methods = self.types.methods(value.ty).unwrap_or_default();
+                let methods = self.types.method_set(value.ty).unwrap_or_default();
                 let method = methods[method].clone();
                 let function = self.method_helper(&method);
                 Ok((function, self.parts_of(value)))

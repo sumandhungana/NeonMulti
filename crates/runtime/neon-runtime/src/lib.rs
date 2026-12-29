@@ -248,6 +248,9 @@ mod tests {
         let _: unsafe extern "C" fn(f64, i32, i64, i64, Reference) -> i64 =
             go::neon_go_format_float;
         let _: extern "C" fn(i32) -> i32 = go::neon_go_is_printable;
+        let _: unsafe extern "C" fn(Reference, i64, i64) -> i64 = go::neon_go_hash_bytes;
+        let _: extern "C" fn(f64) -> i64 = go::neon_go_hash_float;
+        let _: extern "C" fn() -> i64 = go::neon_go_random;
         let _: extern "C" fn(i64, i64, i64) = go::neon_go_check_make;
         let _: unsafe extern "C" fn(Reference, i64, i64) -> i64 = go::neon_go_decode;
         let _: unsafe extern "C" fn(Reference, i64, i64) = neon_print_bytes;
@@ -370,6 +373,9 @@ mod tests {
                     &[F64, I32, I64, I64, Ref],
                     Some(I64),
                 ),
+                ("neon_go_hash_bytes", &[Ref, I64, I64], Some(I64)),
+                ("neon_go_hash_float", &[F64], Some(I64)),
+                ("neon_go_random", &[], Some(I64)),
                 ("neon_go_is_printable", &[I32], Some(I32)),
                 ("neon_go_bounds", &[I32, I64, I64, I32], None),
                 ("neon_go_grow", &[I64, I64, I64, I32], Some(I64)),

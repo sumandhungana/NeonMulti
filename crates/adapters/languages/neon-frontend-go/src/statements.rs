@@ -334,6 +334,12 @@ impl Checker<'_> {
                     Some(Entity::Builtin(Builtin::Panic)) => {
                         return self.panic_statement(call.position, arguments, output);
                     }
+                    Some(Entity::Builtin(Builtin::Delete)) => {
+                        return self.delete(call.position, arguments, output);
+                    }
+                    Some(Entity::Builtin(Builtin::Clear)) => {
+                        return self.clear(call.position, arguments, output);
+                    }
                     Some(Entity::Builtin(Builtin::Recover)) if arguments.is_empty() => {
                         let value = self.recover(call.position)?;
                         let parts = self.parts_of(value).into_iter();
@@ -497,7 +503,7 @@ impl Checker<'_> {
 
     fn condition(&mut self, condition: &ast::Expression) -> Result<hir::Expression> {
         let value = self.expression(condition)?;
-        if value.ty.basic() != GoType::Bool {
+        if self.types.underlying(value.ty) != GoType::Bool {
             let message = format!(
                 "a condition of type {} must be boolean",
                 self.types.name(value.ty)
@@ -623,6 +629,19 @@ impl Checker<'_> {
     ) -> Result<()> {
         let position = range.value.position;
         let mut value = self.expression(&range.value)?;
+        if let (GoType::Parameter(_), Some(core)) = (value.ty, self.types.core(value.ty)) {
+            value = if core.is_scalar() {
+                self.open_result(position, core)
+            } else {
+                Operand { ty: core, ..value }
+            };
+        }
+        if range.targets.len() <= 2 && self.types.entry(value.ty).is_some() {
+            return self.range_map(range, value, body, label, output);
+        }
+        if self.types.signature(value.ty).is_some() {
+            return position.unsupported("`range` over functions");
+        }
         let mut ty = value.ty;
         if let Some(target) = self.types.target(ty)
             && self.types.length(target).is_some()
@@ -724,38 +743,7 @@ impl Checker<'_> {
                 ..self.operand(element, parts)
             });
         }
-        let mut new = Vec::new();
-        for (target, value) in [key_target, value_target].into_iter().zip(current) {
-            let Some(target) = target else {
-                continue;
-            };
-            if !range.is_definition {
-                let place = self.place(target, false, &mut statements)?;
-                let ty = self.place_type(&place).unwrap_or(value.ty.default());
-                let value = self.assignable(value, ty, "range clause")?;
-                let parts = self.by_value(value);
-                self.store(place, parts, &mut statements);
-                continue;
-            }
-            let ast::ExpressionKind::Name(text) = &target.kind else {
-                return target.position.semantic("non-name on left side of :=");
-            };
-            let name = ast::Name {
-                text: text.clone(),
-                position: target.position,
-            };
-            if new.contains(&name.text) {
-                let message = format!("{text} repeated on left side of :=");
-                return target.position.semantic(message);
-            }
-            new.push(name.text.clone());
-            let ty = value.ty;
-            let parts = self.by_value(value);
-            self.declare_variable(&name, ty, parts, &mut statements)?;
-        }
-        if range.is_definition && new.is_empty() {
-            return position.semantic("no new variables on left side of :=");
-        }
+        self.bind_range(range, current, &mut statements)?;
         statements.push(hir::Statement::Block(self.block(body)?));
         self.frame.scopes.pop();
         self.frame.targets.pop();
@@ -786,6 +774,57 @@ impl Checker<'_> {
             id,
             label: label.map(str::to_owned),
             is_loop: false,
+        });
+    }
+
+    /// Gives the current values to the variables of a `range` clause.
+    pub(crate) fn bind_range(
+        &mut self,
+        range: &ast::Range,
+        values: Vec<Operand>,
+        output: &mut Vec<hir::Statement>,
+    ) -> Result<()> {
+        let position = range.value.position;
+        let mut new = Vec::new();
+        for (target, value) in range.targets.iter().zip(values) {
+            if matches!(&target.kind, ast::ExpressionKind::Name(name) if name == "_") {
+                continue;
+            }
+            if !range.is_definition {
+                let place = self.place(target, false, output)?;
+                let ty = self.place_type(&place).unwrap_or(value.ty.default());
+                let value = self.assignable(value, ty, "range clause")?;
+                let parts = self.by_value(value);
+                self.store(place, parts, output);
+                continue;
+            }
+            let ast::ExpressionKind::Name(text) = &target.kind else {
+                return target.position.semantic("non-name on left side of :=");
+            };
+            let name = ast::Name {
+                text: text.clone(),
+                position: target.position,
+            };
+            if new.contains(&name.text) {
+                let message = format!("{text} repeated on left side of :=");
+                return target.position.semantic(message);
+            }
+            new.push(name.text.clone());
+            let ty = value.ty;
+            let parts = self.by_value(value);
+            self.declare_variable(&name, ty, parts, output)?;
+        }
+        if range.is_definition && new.is_empty() {
+            return position.semantic("no new variables on left side of :=");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_loop(&mut self, id: LoopId, label: Option<&str>) {
+        self.frame.targets.push(Target {
+            id,
+            label: label.map(str::to_owned),
+            is_loop: true,
         });
     }
 

@@ -97,6 +97,15 @@ pub const GO_FAIL: RuntimeFunction = procedure("neon_go_fail", &[Ref, I64, I64])
 pub const GO_FORMAT_FLOAT: RuntimeFunction =
     java("neon_go_format_float", &[F64, I32, I64, I64, Ref], I64);
 
+/// Returns a hash of bytes of an array (the array, a start and a length).
+pub const GO_HASH_BYTES: RuntimeFunction = java("neon_go_hash_bytes", &[Ref, I64, I64], I64);
+
+/// Returns a hash of a floating-point number, which is the same for equal ones.
+pub const GO_HASH_FLOAT: RuntimeFunction = java("neon_go_hash_float", &[F64], I64);
+
+/// Returns another number each time.
+pub const GO_RANDOM: RuntimeFunction = java("neon_go_random", &[], I64);
+
 /// Whether Go shows a character as it is in quotes, as 0 or 1.
 pub const GO_IS_PRINTABLE: RuntimeFunction = java("neon_go_is_printable", &[I32], I32);
 
@@ -437,6 +446,9 @@ pub const ALL: &[RuntimeFunction] = &[
     GO_ADDRESS,
     GO_FAIL,
     GO_FORMAT_FLOAT,
+    GO_HASH_BYTES,
+    GO_HASH_FLOAT,
+    GO_RANDOM,
     GO_IS_PRINTABLE,
     GO_BOUNDS,
     GO_GROW,

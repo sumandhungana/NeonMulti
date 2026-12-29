@@ -26,6 +26,10 @@ pub(crate) enum GoType {
     Function(usize),
     /// An interface, by its position in [`Types`].
     Interface(usize),
+    /// A map, by its position in [`Types`].
+    Map(usize),
+    /// A type that generic code leaves open, by its position in [`Types`].
+    Parameter(usize),
     /// A type that a program defines, by its position in [`Types`].
     Named(usize),
     /// The same for a type whose values are numbers, strings or `bool`, with their type.
@@ -135,6 +139,7 @@ impl GoType {
                 | Self::Structure(_)
                 | Self::Function(_)
                 | Self::Interface(_)
+                | Self::Map(_)
         )
     }
 
@@ -169,6 +174,8 @@ impl GoType {
                 | Self::Structure(_)
                 | Self::Function(_)
                 | Self::Interface(_)
+                | Self::Map(_)
+                | Self::Parameter(_)
                 | Self::Named(_)
         )
     }
@@ -325,6 +332,8 @@ impl fmt::Display for GoType {
             Self::Structure(_) => "struct",
             Self::Function(_) => "func",
             Self::Interface(_) => "interface",
+            Self::Map(_) => "map",
+            Self::Parameter(_) => "type parameter",
             Self::Named(_) => "type",
             Self::Basic(_, basic) => return basic.fmt(f),
             Self::Int => "int",
@@ -382,6 +391,21 @@ pub(crate) struct Method {
     pub(crate) signature: Signature,
 }
 
+/// An interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Interface {
+    /// Sorted by their names.
+    pub(crate) methods: Vec<Method>,
+    /// The types that it is limited to if it is a constraint. Those with `true` stand for all
+    /// types that are defined as this one.
+    pub(crate) set: Option<Vec<(bool, GoType)>>,
+    /// Whether all types must have `==`.
+    pub(crate) is_comparable: bool,
+}
+
+/// A generic type or function, and the types that it is used with.
+pub(crate) type Origin = (usize, Vec<GoType>);
+
 /// A type that a program defines.
 #[derive(Debug)]
 struct Definition {
@@ -390,6 +414,21 @@ struct Definition {
     is_library: bool,
     /// What it is defined as, which can be another defined type, once that is known.
     ty: Option<GoType>,
+    /// What it was created from if it is a generic type.
+    origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Map {
+    key: GoType,
+    value: GoType,
+}
+
+/// A type that generic code leaves open.
+#[derive(Debug)]
+struct Parameter {
+    name: String,
+    constraint: Option<GoType>,
 }
 
 /// What a pointer refers to, if that is neither a structure nor an array.
@@ -448,6 +487,7 @@ pub(crate) const BOX_FIELDS: [&str; 4] = ["array", "start", "length", "capacity"
 /// - Pointers to structures and arrays are references to those objects. Others are objects that
 ///   know where the value is; see [`Target`]. Null is `nil`.
 /// - Interfaces are objects with the parts of a value, whose type says which type the value has.
+/// - Maps are references to a structure of the library, or null for `nil`.
 /// - Functions are objects with what they need from the functions around them, or null for `nil`.
 #[derive(Debug, Default)]
 pub(crate) struct Types {
@@ -456,8 +496,11 @@ pub(crate) struct Types {
     pointers: Vec<GoType>,
     structures: Vec<Vec<Field>>,
     signatures: Vec<Signature>,
-    /// The methods of each interface, sorted by their names.
-    interfaces: Vec<Vec<Method>>,
+    interfaces: Vec<Interface>,
+    maps: Vec<Map>,
+    /// The pointers of the library that maps are, by the positions of these.
+    map_pointers: HashMap<usize, GoType>,
+    parameters: Vec<Parameter>,
     /// The supertype of the objects for values in interfaces.
     any: Option<HeapTypeId>,
     /// These objects by the type of the value.
@@ -522,22 +565,225 @@ impl Types {
         GoType::Function(position_of(&mut self.signatures, signature))
     }
 
-    /// Returns an interface, or `None` if it has different methods of the same name.
-    pub(crate) fn interface(&mut self, mut methods: Vec<Method>) -> Option<GoType> {
-        methods.sort_by(|a, b| a.name.cmp(&b.name));
-        methods.dedup();
-        if methods.windows(2).any(|pair| pair[0].name == pair[1].name) {
-            return None;
+    pub(crate) fn map(&mut self, key: GoType, value: GoType) -> GoType {
+        GoType::Map(position_of(&mut self.maps, Map { key, value }))
+    }
+
+    /// The types of the keys and values of a map.
+    pub(crate) fn entry(&self, ty: GoType) -> Option<(GoType, GoType)> {
+        match self.underlying(ty) {
+            GoType::Map(index) => Some((self.maps[index].key, self.maps[index].value)),
+            _ => None,
         }
-        Some(GoType::Interface(position_of(
-            &mut self.interfaces,
-            methods,
-        )))
+    }
+
+    /// The pointer of the library that a map is.
+    pub(crate) fn map_pointer(&self, ty: GoType) -> Option<GoType> {
+        match self.underlying(ty) {
+            GoType::Map(index) => self.map_pointers.get(&index).copied(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_map_pointer(&mut self, ty: GoType, pointer: GoType) {
+        if let GoType::Map(index) = ty {
+            self.map_pointers.insert(index, pointer);
+        }
+    }
+
+    /// Adds a type that generic code leaves open.
+    pub(crate) fn parameter(&mut self, name: &str) -> GoType {
+        self.parameters.push(Parameter {
+            name: name.to_owned(),
+            constraint: None,
+        });
+        GoType::Parameter(self.parameters.len() - 1)
+    }
+
+    pub(crate) fn constrain(&mut self, parameter: GoType, constraint: GoType) {
+        if let GoType::Parameter(index) = parameter {
+            self.parameters[index].constraint = Some(constraint);
+        }
+    }
+
+    /// The interface that limits a type which generic code leaves open.
+    pub(crate) fn constraint(&self, ty: GoType) -> Option<&Interface> {
+        match ty {
+            GoType::Parameter(index) => self.interface_of(self.parameters[index].constraint?),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn interface_of(&self, ty: GoType) -> Option<&Interface> {
+        match self.underlying(ty) {
+            GoType::Interface(index) => Some(&self.interfaces[index]),
+            _ => None,
+        }
+    }
+
+    /// The type that all types of a constraint are defined as, if there is only one.
+    pub(crate) fn core(&self, ty: GoType) -> Option<GoType> {
+        let mut set = self.constraint(ty)?.set.as_ref()?.iter();
+        let first = self.underlying(set.next()?.1);
+        set.all(|&(_, ty)| self.underlying(ty) == first)
+            .then_some(first)
+    }
+
+    /// Whether something is true for a type, or all that can take its place in generic code.
+    pub(crate) fn all(&self, ty: GoType, is_true: impl Fn(GoType) -> bool) -> bool {
+        match (ty, self.constraint(ty)) {
+            (GoType::Parameter(_), Some(Interface { set: Some(set), .. })) => {
+                !set.is_empty() && set.iter().all(|&(_, ty)| is_true(ty))
+            }
+            (GoType::Parameter(_), _) => false,
+            _ => is_true(ty),
+        }
+    }
+
+    /// Gives a type that generic code leaves open another name.
+    pub(crate) fn rename(&mut self, ty: GoType, name: &str) {
+        if let GoType::Parameter(index) = ty {
+            name.clone_into(&mut self.parameters[index].name);
+        }
+    }
+
+    /// Finds out which types make a pattern with open types equal to another type. Returns whether
+    /// that is possible. A pattern without open types suits everything, since that is checked
+    /// later.
+    pub(crate) fn unify(
+        &self,
+        pattern: GoType,
+        ty: GoType,
+        known: &mut HashMap<GoType, GoType>,
+    ) -> bool {
+        if let GoType::Parameter(_) = pattern {
+            return match known.get(&pattern).copied() {
+                None => {
+                    known.insert(pattern, ty);
+                    true
+                }
+                Some(known_ty) if known_ty == ty => true,
+                // One of them can be a defined type, which then decides.
+                Some(known_ty) => {
+                    let is_same = self.underlying(known_ty) == self.underlying(ty);
+                    if is_same && !known_ty.has_name() {
+                        known.insert(pattern, ty);
+                    }
+                    is_same && !(known_ty.has_name() && ty.has_name())
+                }
+            };
+        }
+        if !self.is_open(pattern) {
+            return true;
+        }
+        if let Some((generic, types)) = self.origin(pattern) {
+            let Some((other, others)) = self.origin(ty) else {
+                // Interfaces accept other types, and types without a name suit others that are
+                // defined in the same way.
+                return self.interface_of(pattern).is_some()
+                    || !ty.has_name() && self.unify(self.underlying(pattern), ty, known);
+            };
+            let mut pairs = types.iter().zip(others);
+            return generic == other && pairs.all(|(&a, &b)| self.unify(a, b, known));
+        }
+        let ty = if ty.has_name() {
+            self.underlying(ty)
+        } else {
+            ty
+        };
+        match (pattern, ty) {
+            (GoType::Slice(a), GoType::Slice(b)) => {
+                self.unify(self.lists[a].element, self.lists[b].element, known)
+            }
+            (GoType::Array(a), GoType::Array(b)) => {
+                self.lists[a].length == self.lists[b].length
+                    && self.unify(self.lists[a].element, self.lists[b].element, known)
+            }
+            (GoType::Pointer(a), GoType::Pointer(b)) => {
+                self.unify(self.pointers[a], self.pointers[b], known)
+            }
+            (GoType::Map(a), GoType::Map(b)) => {
+                self.unify(self.maps[a].key, self.maps[b].key, known)
+                    && self.unify(self.maps[a].value, self.maps[b].value, known)
+            }
+            (GoType::Function(a), GoType::Function(b)) => {
+                let (a, b) = (&self.signatures[a], &self.signatures[b]);
+                let mut all = |a: &[GoType], b: &[GoType]| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| self.unify(a, b, known))
+                };
+                a.is_variadic == b.is_variadic
+                    && all(&a.parameters, &b.parameters)
+                    && all(&a.results, &b.results)
+            }
+            (GoType::Structure(a), GoType::Structure(b)) => {
+                let (a, b) = (&self.structures[a], &self.structures[b]);
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(a, b)| a.name == b.name && self.unify(a.ty, b.ty, known))
+            }
+            (GoType::Interface(_), _) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a type contains one that generic code leaves open.
+    pub(crate) fn is_open(&self, ty: GoType) -> bool {
+        self.is_open_within(ty, &mut HashSet::new())
+    }
+
+    fn is_open_within(&self, ty: GoType, seen: &mut HashSet<GoType>) -> bool {
+        if !seen.insert(ty) {
+            return false;
+        }
+        let mut any = |types: &[GoType]| types.iter().any(|&ty| self.is_open_within(ty, seen));
+        let mut signature =
+            |signature: &Signature| any(&signature.parameters) || any(&signature.results);
+        match ty {
+            GoType::Parameter(_) => true,
+            GoType::Slice(index) | GoType::Array(index) => any(&[self.lists[index].element]),
+            GoType::Pointer(index) => any(&[self.pointers[index]]),
+            GoType::Map(index) => any(&[self.maps[index].key, self.maps[index].value]),
+            GoType::Function(index) => signature(&self.signatures[index]),
+            GoType::Structure(index) => {
+                let fields = self.structures[index].iter();
+                any(&fields.map(|field| field.ty).collect::<Vec<_>>())
+            }
+            GoType::Interface(index) => {
+                let mut methods = self.interfaces[index].methods.iter();
+                methods.any(|method| signature(&method.signature))
+            }
+            GoType::Named(index) | GoType::Basic(index, _) => {
+                let origin = &self.definitions[index].origin;
+                origin.as_ref().is_some_and(|(_, types)| any(types))
+            }
+            _ => false,
+        }
+    }
+
+    /// What a type was created from if it is a generic one.
+    pub(crate) fn origin(&self, ty: GoType) -> Option<&Origin> {
+        self.definitions[ty.defined_index()?].origin.as_ref()
+    }
+
+    pub(crate) fn set_origin(&mut self, index: usize, origin: Origin) {
+        self.definitions[index].origin = Some(origin);
+    }
+
+    /// Returns an interface that limits types.
+    pub(crate) fn constraint_interface(&mut self, interface: Interface) -> GoType {
+        GoType::Interface(position_of(&mut self.interfaces, interface))
+    }
+
+    /// Returns the methods of an interface or constraint.
+    pub(crate) fn method_set(&self, ty: GoType) -> Option<&[Method]> {
+        let constraint = self.constraint(ty).map(|interface| &interface.methods[..]);
+        constraint.or_else(|| self.methods(ty))
     }
 
     /// The type `any`.
     pub(crate) fn any(&mut self) -> GoType {
-        GoType::Interface(position_of(&mut self.interfaces, Vec::new()))
+        self.constraint_interface(Interface::default())
     }
 
     /// The type `error`.
@@ -550,15 +796,18 @@ impl Types {
             ..Signature::default()
         };
         let name = "Error".to_owned();
-        let interface = position_of(&mut self.interfaces, vec![Method { name, signature }]);
+        let interface = self.constraint_interface(Interface {
+            methods: vec![Method { name, signature }],
+            ..Interface::default()
+        });
         let index = self.define("error", true);
-        self.complete(index, GoType::Interface(interface));
+        self.complete(index, interface);
         *self.error.insert(GoType::Named(index))
     }
 
     pub(crate) fn methods(&self, ty: GoType) -> Option<&[Method]> {
         match self.underlying(ty) {
-            GoType::Interface(index) => Some(&self.interfaces[index]),
+            GoType::Interface(index) => Some(&self.interfaces[index].methods),
             _ => None,
         }
     }
@@ -606,6 +855,7 @@ impl Types {
             is_library,
             name: name.to_owned(),
             ty: None,
+            origin: None,
         });
         self.definitions.len() - 1
     }
@@ -623,7 +873,11 @@ impl Types {
     /// The type that decides on the values and operations of a type. It is a defined one only if
     /// that is not known yet or defined as itself.
     pub(crate) fn underlying(&self, ty: GoType) -> GoType {
-        let mut ty = ty.basic();
+        let mut ty = match ty {
+            // Generic code can use it like that type.
+            GoType::Parameter(_) => return self.core(ty).unwrap_or(ty),
+            _ => ty.basic(),
+        };
         for _ in 0..=self.definitions.len() {
             let GoType::Named(index) = ty else {
                 return ty;
@@ -662,7 +916,11 @@ impl Types {
     pub(crate) fn has_nil(&self, ty: GoType) -> bool {
         matches!(
             self.underlying(ty),
-            GoType::Slice(_) | GoType::Pointer(_) | GoType::Function(_) | GoType::Interface(_)
+            GoType::Slice(_)
+                | GoType::Pointer(_)
+                | GoType::Function(_)
+                | GoType::Interface(_)
+                | GoType::Map(_)
         )
     }
 
@@ -771,8 +1029,20 @@ impl Types {
             GoType::Slice(index) | GoType::Array(index) => index,
             GoType::Pointer(index) => return format!("*{}", self.name(self.pointers[index])),
             GoType::Named(index) | GoType::Basic(index, _) => {
-                return self.definitions[index].name.clone();
+                let definition = &self.definitions[index];
+                return match &definition.origin {
+                    None => definition.name.clone(),
+                    Some((_, types)) => {
+                        let types: Vec<_> = types.iter().map(|&ty| self.name(ty)).collect();
+                        format!("{}[{}]", definition.name, types.join(","))
+                    }
+                };
             }
+            GoType::Map(index) => {
+                let map = self.maps[index];
+                return format!("map[{}]{}", self.name(map.key), self.name(map.value));
+            }
+            GoType::Parameter(index) => return self.parameters[index].name.clone(),
             GoType::Structure(index) => {
                 let fields = self.structures[index].iter().map(|field| {
                     let ty = self.name(field.ty);
@@ -786,7 +1056,7 @@ impl Types {
             }
             GoType::Function(index) => return self.signature_name(&self.signatures[index]),
             GoType::Interface(index) => {
-                let methods = self.interfaces[index].iter().map(|method| {
+                let methods = self.interfaces[index].methods.iter().map(|method| {
                     let signature = self.signature_name(&method.signature);
                     format!("{}{}", method.name, &signature["func".len()..])
                 });
@@ -818,12 +1088,27 @@ impl Types {
                 format!("[{}]{element}", length.unwrap_or_default())
             }
             GoType::Pointer(index) => format!("*{}", self.full_name(self.pointers[index])),
+            GoType::Map(index) => {
+                let map = self.maps[index];
+                format!(
+                    "map[{}]{}",
+                    self.full_name(map.key),
+                    self.full_name(map.value)
+                )
+            }
             GoType::Named(index) | GoType::Basic(index, _) => {
                 let definition = &self.definitions[index];
-                if definition.is_library {
+                let name = if definition.is_library {
                     definition.name.replacen('_', ".", 1)
                 } else {
                     format!("main.{}", definition.name)
+                };
+                match &definition.origin {
+                    None => name,
+                    Some((_, types)) => {
+                        let types: Vec<_> = types.iter().map(|&ty| self.full_name(ty)).collect();
+                        format!("{name}[{}]", types.join(","))
+                    }
                 }
             }
             GoType::Structure(index) => {
@@ -851,7 +1136,7 @@ impl Types {
                 self.signature_with(&self.signatures[index], &|ty| self.full_name(ty))
             }
             GoType::Interface(index) => {
-                let methods = self.interfaces[index].iter().map(|method| {
+                let methods = self.interfaces[index].methods.iter().map(|method| {
                     let signature =
                         self.signature_with(&method.signature, &|ty| self.full_name(ty));
                     format!("{}{}", method.name, &signature["func".len()..])
@@ -890,7 +1175,14 @@ impl Types {
     /// Whether `==` is defined on the values of a type.
     pub(crate) fn is_comparable(&mut self, ty: GoType) -> bool {
         match self.underlying(ty) {
-            GoType::Slice(_) | GoType::Nil | GoType::Function(_) => false,
+            GoType::Slice(_) | GoType::Nil | GoType::Function(_) | GoType::Map(_) => false,
+            GoType::Parameter(_) => match self.constraint(ty).cloned() {
+                Some(Interface { set: Some(set), .. }) => {
+                    set.into_iter().all(|(_, ty)| self.is_comparable(ty))
+                }
+                Some(constraint) => constraint.is_comparable,
+                None => false,
+            },
             GoType::Array(index) => self.is_comparable(self.lists[index].element),
             GoType::Structure(index) => {
                 if let Some(&known) = self.comparable.get(&index) {
@@ -1127,7 +1419,14 @@ impl Types {
                 GoType::Nil => Vec::new(),
                 GoType::Pointer(index) => vec![self.pointer_type(self.pointers[index])],
                 GoType::Function(index) => vec![Type::Ref(self.function_object(index))],
-                GoType::Interface(_) => vec![Type::Ref(self.any_object())],
+                GoType::Interface(_) | GoType::Parameter(_) => {
+                    vec![Type::Ref(self.any_object())]
+                }
+                GoType::Map(index) => match self.map_pointers.get(&index) {
+                    Some(&pointer) => self.parts(pointer),
+                    // Only generic code that is not compiled has others.
+                    None => vec![Type::Ref(self.any_object())],
+                },
                 GoType::Structure(_) => {
                     let leaves = self.leaves(ty).into_iter();
                     leaves.flat_map(|leaf| self.parts(leaf)).collect()
@@ -1154,7 +1453,11 @@ impl Types {
     /// The number of bytes that a value has in Go, on which the capacity of slices depends.
     pub(crate) fn go_size(&mut self, ty: GoType) -> i64 {
         match self.underlying(ty) {
-            GoType::Pointer(_) | GoType::Function(_) | GoType::Named(_) => 8,
+            GoType::Pointer(_)
+            | GoType::Function(_)
+            | GoType::Named(_)
+            | GoType::Map(_)
+            | GoType::Parameter(_) => 8,
             GoType::Structure(index) => self.layout(index).0,
             GoType::String | GoType::Interface(_) => 16,
             GoType::Slice(_) => 24,
@@ -1211,6 +1514,7 @@ impl Types {
             .any(|leaf| match self.underlying(leaf) {
                 GoType::String
                 | GoType::Interface(_)
+                | GoType::Map(_)
                 | GoType::Slice(_)
                 | GoType::Pointer(_)
                 | GoType::Function(_) => true,

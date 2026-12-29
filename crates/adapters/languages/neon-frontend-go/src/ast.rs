@@ -27,9 +27,19 @@ pub(crate) struct File {
 #[derive(Debug)]
 pub(crate) struct TypeSpec {
     pub(crate) name: Name,
+    /// What a generic type depends on.
+    pub(crate) parameters: Vec<TypeParameter>,
     /// Whether it is another name for the same type.
     pub(crate) is_alias: bool,
     pub(crate) ty: Type,
+}
+
+/// A type that a generic type or function leaves open.
+#[derive(Debug)]
+pub(crate) struct TypeParameter {
+    pub(crate) name: Name,
+    /// An interface.
+    pub(crate) constraint: Type,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +60,10 @@ pub(crate) enum TypeKind {
     Function(Rc<Signature>),
     Structure(Rc<Vec<Field>>),
     Interface(Rc<Vec<InterfaceElement>>),
+    /// `map[key]value`
+    Map(Rc<Type>, Rc<Type>),
+    /// `name[types]`
+    Generic(String, Rc<Vec<Type>>),
 }
 
 #[derive(Debug)]
@@ -57,6 +71,8 @@ pub(crate) enum InterfaceElement {
     Method(Name, Signature),
     /// Another interface whose methods belong to this one.
     Embedded(Type),
+    /// Types, some of them written with `~`, which stands for all types defined as this one.
+    Union(Vec<(bool, Type)>),
 }
 
 /// Fields that are declared together.
@@ -92,6 +108,8 @@ pub(crate) struct Function {
     /// `func` for a literal.
     pub(crate) name: Name,
     pub(crate) receiver: Option<Parameter>,
+    /// What a generic function depends on.
+    pub(crate) type_parameters: Vec<TypeParameter>,
     pub(crate) signature: Signature,
     pub(crate) body: Vec<Statement>,
     /// Functions of the library without one are created by the compiler.
@@ -236,8 +254,10 @@ pub(crate) enum ExpressionKind {
     Binary(BinaryOp, Box<Expression>, Box<Expression>),
     /// A call, and whether the last argument stands for several, as in `f(a...)`
     Call(Box<Expression>, Vec<Expression>, bool),
-    /// `list[index]`
+    /// `list[index]`, or `name[type]`
     Index(Box<Expression>, Box<Expression>),
+    /// `name[type, type]`
+    Instance(Box<Expression>, Vec<Expression>),
     /// `list[low:high:limit]`
     Slice(Box<Expression>, [Option<Box<Expression>>; 3]),
     /// `type{elements}`
@@ -258,7 +278,7 @@ pub(crate) enum ExpressionKind {
 /// `key: value` in a composite literal
 #[derive(Debug)]
 pub(crate) struct Element {
-    pub(crate) key: Option<Expression>,
+    pub(crate) key: Option<ElementValue>,
     pub(crate) value: ElementValue,
 }
 

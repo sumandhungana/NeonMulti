@@ -219,7 +219,9 @@ impl Checker<'_> {
             }
             // It is not called by a deferred function, so it does nothing.
             Some(Builtin::Recover) if arguments.is_empty() => return Ok(()),
-            Some(Builtin::Copy) => return position.unsupported("`copy` with `defer`"),
+            Some(Builtin::Copy | Builtin::Delete | Builtin::Clear) => {
+                return position.unsupported("`copy`, `delete` and `clear` with `defer`");
+            }
             Some(_) => return position.semantic("defer discards the result of this function"),
             None => {
                 let prepared = self.prepare_call(position, callee, arguments, *is_spread)?;

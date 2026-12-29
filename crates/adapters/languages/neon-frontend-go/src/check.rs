@@ -10,11 +10,12 @@ use neon_nir::{Constant, HeapTypeId, SourceFileId, SourceLocation, Type};
 use crate::ast::{self, InterfaceElement, TypeKind};
 use crate::error::{GoError, Position};
 use crate::functions::{Callable, Capture, Captured};
+use crate::generics::{self, Generic, GenericKind, Instance, receiver_names};
 use crate::helpers::{Helper, Intrinsic};
 use crate::lists::zero_constant;
 use crate::panics::{Deferring, Panics};
 use crate::statements::Target;
-use crate::types::{Field, GoType, Method, Signature, Types, Unusable, Value};
+use crate::types::{Field, GoType, Interface, Method, Origin, Signature, Types, Unusable, Value};
 use crate::{lexer, parser};
 
 pub(crate) type Result<T> = std::result::Result<T, GoError>;
@@ -25,18 +26,16 @@ const MAXIMUM_DEPTH: usize = 400;
 /// Functions written in Go that are added to programs which need them.
 const LIBRARY: &str = concat!(
     include_str!("../library/text.go"),
-    include_str!("../library/fmt.go")
+    include_str!("../library/fmt.go"),
+    include_str!("../library/map.go")
 );
 
 /// Names that Go declares but that mean something not supported yet.
 const UNSUPPORTED: &[&str] = &[
-    "clear",
     "close",
-    "comparable",
     "complex",
     "complex128",
     "complex64",
-    "delete",
     "imag",
     "max",
     "min",
@@ -52,6 +51,9 @@ pub(crate) enum Entity {
     /// A type of the package, by its position in [`Checker::package_types`].
     PackageType(usize),
     Constant(GoType, Value),
+    /// By their positions in [`Checker::generics`].
+    GenericType(usize),
+    GenericFunction(usize),
     /// A constant of the package, by its position in [`Checker::constants`].
     PackageConstant(usize),
     Iota,
@@ -81,6 +83,8 @@ pub(crate) enum Builtin {
     New,
     Panic,
     Recover,
+    Delete,
+    Clear,
 }
 
 struct PackageType<'a> {
@@ -148,9 +152,10 @@ pub(crate) enum Reference {
 }
 
 /// A function that is only created when something needs it.
-enum Pending<'a> {
+pub(crate) enum Pending<'a> {
     Library(&'a ast::Function),
     Helper(Helper),
+    Instance(Instance<'a>),
 }
 
 /// The function being checked.
@@ -162,6 +167,8 @@ pub(crate) struct Frame {
     /// Variables that nothing has used so far.
     pub(crate) unused: BTreeMap<LocalId, ast::Name>,
     pub(crate) results: Vec<GoType>,
+    /// The types that names of generic code mean.
+    pub(crate) types: HashMap<String, GoType>,
     /// The results, if they have names.
     pub(crate) result_variables: Vec<(String, Entity)>,
     /// Where the variables were declared.
@@ -193,7 +200,25 @@ pub(crate) struct Checker<'a> {
     package: HashMap<&'a str, Entity>,
     package_types: Vec<PackageType<'a>>,
     /// How many types are being found out.
-    unknown_types: usize,
+    pub(crate) unknown_types: usize,
+    pub(crate) generics: Vec<Generic<'a>>,
+    pub(crate) library_generics: HashMap<String, usize>,
+    /// Generic types and functions for certain types.
+    pub(crate) type_instances: HashMap<Origin, GoType>,
+    pub(crate) function_instances: HashMap<Origin, usize>,
+    /// The types among them whose methods are not declared yet, and how many others led to them.
+    pub(crate) new_instances: Vec<(Position, GoType, Origin, usize)>,
+    /// How many instances led to the code that is being checked.
+    pub(crate) instance_depth: usize,
+    /// Types for generic code and maps that are checked once all methods are known.
+    pub(crate) unchecked: Vec<(Position, usize, Vec<GoType>)>,
+    pub(crate) unchecked_keys: Vec<(Position, GoType)>,
+    /// Whether everything in the package is declared.
+    pub(crate) is_declared: bool,
+    /// Whether only generic code is checked, and nothing is created.
+    pub(crate) is_only_checking: bool,
+    /// Whether the next type may be an interface that only limits other types.
+    pub(crate) allows_constraints: bool,
     constants: Vec<PackageConstant<'a>>,
     variables: Vec<PackageVariable>,
     initializers: Vec<Initializer<'a>>,
@@ -210,13 +235,13 @@ pub(crate) struct Checker<'a> {
     pub(crate) code: Vec<Option<hir::Function>>,
     /// The functions that are used as values, by their signatures, and the types of the objects.
     pub(crate) callables: BTreeMap<usize, BTreeMap<Callable, HeapTypeId>>,
-    /// Function literals by where they are.
-    pub(crate) literals: HashMap<Position, usize>,
+    /// Function literals by the function around them and where they are.
+    pub(crate) literals: HashMap<(usize, Position), usize>,
     /// Those of the declaration that is being checked.
     pub(crate) new_literals: HashSet<usize>,
     /// Where variables are declared that need an object, because something refers to them.
     pub(crate) boxed: HashSet<Position>,
-    library: &'a ast::File,
+    pub(crate) library: &'a ast::File,
     library_types: HashMap<String, GoType>,
     /// The methods that are called through interfaces.
     pub(crate) dynamic_methods: Vec<Method>,
@@ -227,7 +252,7 @@ pub(crate) struct Checker<'a> {
     /// What panics need if they are exceptions.
     pub(crate) panics: Option<Panics>,
     helpers: HashMap<Helper, usize>,
-    pending: Vec<(usize, Pending<'a>)>,
+    pub(crate) pending: Vec<(usize, Pending<'a>)>,
     /// Whether each import was used.
     pub(crate) used_imports: Vec<bool>,
     pub(crate) iota: Option<usize>,
@@ -239,14 +264,33 @@ pub(crate) struct Checker<'a> {
     pub(crate) frame: Frame,
 }
 
-/// Checks a program and turns it into HIR.
-pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
-    let library = parser::parse(lexer::tokenize(LIBRARY, true)?)?;
-    let mut checker = Checker {
+/// Whether a function is only compiled for certain types.
+fn is_generic(function: &ast::Function) -> bool {
+    let receiver = function.receiver.as_ref().and_then(receiver_names);
+    !function.type_parameters.is_empty() || receiver.is_some()
+}
+
+fn new_checker<'a>(
+    file: &ast::File,
+    library: &'a ast::File,
+    is_only_checking: bool,
+) -> Checker<'a> {
+    Checker {
         types: Types::default(),
         package: HashMap::new(),
         package_types: Vec::new(),
         unknown_types: 0,
+        generics: Vec::new(),
+        library_generics: HashMap::new(),
+        type_instances: HashMap::new(),
+        function_instances: HashMap::new(),
+        new_instances: Vec::new(),
+        instance_depth: 0,
+        unchecked: Vec::new(),
+        unchecked_keys: Vec::new(),
+        is_declared: false,
+        is_only_checking,
+        allows_constraints: false,
         constants: Vec::new(),
         variables: Vec::new(),
         initializers: Vec::new(),
@@ -260,7 +304,7 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         literals: HashMap::new(),
         new_literals: HashSet::new(),
         boxed: HashSet::new(),
-        library: &library,
+        library,
         library_types: HashMap::new(),
         dynamic_methods: Vec::new(),
         deferred: Vec::new(),
@@ -274,7 +318,28 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         depth: 0,
         outer: Vec::new(),
         frame: Frame::default(),
-    };
+    }
+}
+
+/// Checks a program and turns it into HIR.
+pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
+    let library = parser::parse(lexer::tokenize(LIBRARY, true)?)?;
+    let mut used_imports = Vec::new();
+    if file.functions.iter().any(is_generic)
+        || file.types.iter().any(|spec| !spec.parameters.is_empty())
+    {
+        let mut checker = new_checker(file, &library, true);
+        checker.declare_package(file)?;
+        if file.has_defer {
+            checker.enable_panics()?;
+        }
+        checker.check_generics(file)?;
+        used_imports = checker.used_imports;
+    }
+    let mut checker = new_checker(file, &library, false);
+    for (is_used, other) in checker.used_imports.iter_mut().zip(used_imports) {
+        *is_used |= other;
+    }
     checker.declare_package(file)?;
     if file.has_defer {
         checker.enable_panics()?;
@@ -290,8 +355,11 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
 
     let mut functions = Vec::new();
     let mut main = None;
-    let mut references = Vec::new();
+    let mut references = HashMap::new();
     for (index, function) in file.functions.iter().enumerate() {
+        if is_generic(function) {
+            continue;
+        }
         match &*function.name.text {
             _ if function.receiver.is_some() => {}
             "init" => functions.push(FunctionIndex(index)),
@@ -299,9 +367,10 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
             _ => {}
         }
         checker.references.clear();
-        checker.function(index, function, false)?;
-        references.push(mem::take(&mut checker.references));
+        checker.function(index, function, false, &generics::Types::new())?;
+        references.insert(index, mem::take(&mut checker.references));
     }
+    checker.run_instances(&mut references)?;
     for (import, is_used) in file.imports.iter().zip(&checker.used_imports) {
         if !is_used && import.name.as_ref().is_none_or(|name| name.text != "_") {
             let message = format!("{:?} imported and not used", import.path);
@@ -326,7 +395,7 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
     // Some code depends on everything else.
     let is_early = |(_, pending): &(usize, Pending<'_>)| match pending {
         Pending::Helper(helper) => !helper.is_late(),
-        Pending::Library(_) => true,
+        Pending::Library(_) | Pending::Instance(_) => true,
     };
     loop {
         let Some(last) = checker.pending.len().checked_sub(1) else {
@@ -342,7 +411,10 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
         let next = checker.pending.iter().rposition(is_early).unwrap_or(last);
         let (index, pending) = checker.pending.remove(next);
         match pending {
-            Pending::Library(function) => checker.function(index, function, true)?,
+            Pending::Library(function) => {
+                checker.function(index, function, true, &generics::Types::new())?;
+            }
+            Pending::Instance(instance) => checker.run_instance(index, &instance)?,
             Pending::Helper(helper) => {
                 if helper.is_late() {
                     late.push((index, Pending::Helper(helper)));
@@ -353,6 +425,9 @@ pub(crate) fn check(path: &str, file: &ast::File) -> Result<hir::Program> {
                 checker.code[index] = Some(code);
             }
         }
+    }
+    for (index, code) in checker.code.iter_mut().enumerate() {
+        code.get_or_insert_with(|| Checker::empty_function(index));
     }
     Ok(hir::Program {
         name: "main".to_owned(),
@@ -386,6 +461,19 @@ impl<'a> Checker<'a> {
         }
         for spec in &file.types {
             check_name(&spec.name)?;
+            if !spec.parameters.is_empty() {
+                let entity = Entity::GenericType(self.generics.len());
+                let name = &*spec.name.text;
+                let methods = file.functions.iter().filter(|function| {
+                    let receiver = function.receiver.as_ref().and_then(receiver_names);
+                    receiver.is_some_and(|(base, _)| base == name)
+                });
+                let kind = GenericKind::Type(spec, methods.collect());
+                let generic = Generic::new(name, &spec.parameters, kind, false);
+                self.generics.push(generic);
+                self.declare_in_package(name, spec.name.position, entity)?;
+                continue;
+            }
             let entity = Entity::PackageType(self.package_types.len());
             self.package_types.push(PackageType {
                 spec,
@@ -422,6 +510,18 @@ impl<'a> Checker<'a> {
                 let message = format!("func {name} must have no arguments and no return values");
                 return function.name.position.semantic(message);
             }
+            if matches!(name, "init" | "main") && !function.type_parameters.is_empty() {
+                let message = format!("func {name} must have no type parameters");
+                return function.name.position.semantic(message);
+            }
+            if !function.type_parameters.is_empty() {
+                let entity = Entity::GenericFunction(self.generics.len());
+                let kind = GenericKind::Function(function);
+                let generic = Generic::new(name, &function.type_parameters, kind, false);
+                self.generics.push(generic);
+                self.declare_in_package(name, function.name.position, entity)?;
+                continue;
+            }
             if name != "init" {
                 let entity = Entity::Function(index);
                 self.declare_in_package(name, function.name.position, entity)?;
@@ -441,12 +541,21 @@ impl<'a> Checker<'a> {
             self.check_type(position, ty)?;
         }
         for (index, function) in file.functions.iter().enumerate() {
+            if is_generic(function) {
+                if let Some((name, _)) = function.receiver.as_ref().and_then(receiver_names)
+                    && !matches!(self.lookup(name), Some(Entity::GenericType(_)))
+                {
+                    let message = format!("{name} is not a generic type");
+                    return function.name.position.semantic(message);
+                }
+                continue;
+            }
             self.functions[index] = self.signature(&function.signature)?;
             if let Some(receiver) = &function.receiver {
                 self.declare_method(index, &function.name, receiver)?;
             }
         }
-        Ok(())
+        self.finish_declarations()
     }
 
     fn declare_method(
@@ -505,6 +614,7 @@ impl<'a> Checker<'a> {
         // It does not see the names of the function that uses it.
         let frame = mem::take(&mut self.frame);
         self.unknown_types += 1;
+        self.allows_constraints = true;
         let ty = self.nested(position, |checker| checker.ty(&spec.ty))?;
         self.unknown_types -= 1;
         self.frame = frame;
@@ -522,6 +632,9 @@ impl<'a> Checker<'a> {
     /// Declares a type within a function.
     pub(crate) fn local_type(&mut self, spec: &ast::TypeSpec) -> Result<()> {
         let position = spec.name.position;
+        if !spec.parameters.is_empty() {
+            return position.unsupported("generic types in functions");
+        }
         if spec.is_alias {
             let ty = self.ty(&spec.ty)?;
             return self.declare(&spec.name, Entity::Type(ty));
@@ -544,7 +657,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Reports a type that has no values.
-    fn check_type(&mut self, position: Position, ty: GoType) -> Result<()> {
+    pub(crate) fn check_type(&mut self, position: Position, ty: GoType) -> Result<()> {
         match self.types.check(ty) {
             Ok(()) => Ok(()),
             Err(Unusable::Recursive(ty)) => {
@@ -559,7 +672,7 @@ impl<'a> Checker<'a> {
     }
 
     fn interface(&mut self, elements: &[InterfaceElement]) -> Result<GoType> {
-        let mut methods: Vec<Method> = Vec::new();
+        let mut result = Interface::default();
         let mut own: Vec<&str> = Vec::new();
         for element in elements {
             match element {
@@ -576,31 +689,96 @@ impl<'a> Checker<'a> {
                     own.push(&name.text);
                     let signature = self.signature(signature)?;
                     let name = name.text.clone();
-                    methods.push(Method { name, signature });
+                    result.methods.push(Method { name, signature });
                 }
                 InterfaceElement::Embedded(ty) => {
                     let position = ty.position;
+                    self.allows_constraints = true;
                     let ty = self.type_kind(ty)?;
-                    let Some(more) = self.types.methods(ty) else {
-                        if matches!(self.types.underlying(ty), GoType::Named(_)) {
-                            return position.unsupported("interfaces that refer to each other");
-                        }
-                        return position.unsupported("sets of types in interfaces");
+                    if matches!(self.types.underlying(ty), GoType::Named(_)) {
+                        return position.unsupported("interfaces that refer to each other");
+                    }
+                    let Some(other) = self.types.interface_of(ty).cloned() else {
+                        self.limit(&mut result, vec![(false, ty)]);
+                        continue;
                     };
-                    methods.extend(more.iter().cloned());
+                    result.methods.extend(other.methods);
+                    result.is_comparable |= other.is_comparable;
+                    if let Some(set) = other.set {
+                        self.limit(&mut result, set);
+                    }
+                }
+                InterfaceElement::Union(types) => {
+                    let mut set = Vec::new();
+                    for (is_wide, source) in types {
+                        self.allows_constraints = true;
+                        let ty = self.type_kind(source)?;
+                        let position = source.position;
+                        match self.types.interface_of(ty) {
+                            Some(Interface {
+                                methods,
+                                set: Some(other),
+                                ..
+                            }) if methods.is_empty() && !is_wide => set.extend(other),
+                            Some(_) => {
+                                return position.unsupported("this interface as part of a union");
+                            }
+                            None if *is_wide && self.types.underlying(ty) != ty => {
+                                let name = self.types.name(ty);
+                                let message =
+                                    format!("invalid use of ~ ({name} is a defined type)");
+                                return position.semantic(message);
+                            }
+                            None => set.push((*is_wide, ty)),
+                        }
+                    }
+                    self.limit(&mut result, set);
                 }
             }
         }
-        match (self.types.interface(methods), elements) {
-            (Some(interface), _) => Ok(interface),
-            (None, [InterfaceElement::Method(name, _), ..]) => name
-                .position
-                .semantic("duplicate method with another signature"),
-            (None, [InterfaceElement::Embedded(ty), ..]) => ty
-                .position
-                .semantic("duplicate method with another signature"),
-            (None, []) => Ok(self.types.any()),
+        result.methods.sort_by(|a, b| a.name.cmp(&b.name));
+        result.methods.dedup();
+        if result
+            .methods
+            .windows(2)
+            .any(|pair| pair[0].name == pair[1].name)
+        {
+            let position = match &elements[0] {
+                InterfaceElement::Method(name, _) => name.position,
+                InterfaceElement::Embedded(ty) => ty.position,
+                InterfaceElement::Union(types) => types[0].1.position,
+            };
+            return position.semantic("duplicate method with another signature");
         }
+        Ok(self.types.constraint_interface(result))
+    }
+
+    /// Limits an interface to types that are in another set as well.
+    fn limit(&self, interface: &mut Interface, set: Vec<(bool, GoType)>) {
+        let Some(known) = interface.set.take() else {
+            interface.set = Some(set);
+            return;
+        };
+        let contains = |set: &[(bool, GoType)], (is_wide, ty): (bool, GoType)| {
+            set.iter().any(|&(accepts_wide, member)| {
+                if accepts_wide {
+                    self.types.underlying(ty) == self.types.underlying(member)
+                } else {
+                    !is_wide && ty == member
+                }
+            })
+        };
+        let mut both: Vec<_> = known
+            .iter()
+            .copied()
+            .filter(|&ty| contains(&set, ty))
+            .collect();
+        for &ty in &set {
+            if contains(&known, ty) && !both.contains(&ty) {
+                both.push(ty);
+            }
+        }
+        interface.set = Some(both);
     }
 
     fn structure(&mut self, fields: &[ast::Field]) -> Result<GoType> {
@@ -837,6 +1015,7 @@ impl<'a> Checker<'a> {
         let (variables, declared) = (initializer.variables.clone(), initializer.ty);
         self.frame = Frame {
             scopes: vec![HashMap::new()],
+            function,
             ..Frame::default()
         };
         let declared = declared.map(|ty| self.ty(ty)).transpose()?;
@@ -910,7 +1089,7 @@ impl<'a> Checker<'a> {
     /// program whose variables depend on nothing that is not initialized.
     fn initialization_order(
         &self,
-        functions: &[BTreeSet<Reference>],
+        functions: &HashMap<usize, BTreeSet<Reference>>,
     ) -> Result<Vec<FunctionIndex>> {
         // What each depends on, directly or through functions.
         let mut waiting: Vec<(usize, HashSet<usize>)> = Vec::new();
@@ -928,7 +1107,7 @@ impl<'a> Checker<'a> {
                 match reference {
                     // Calls through interfaces do not count, since any method can be meant.
                     Reference::Function(function) => {
-                        open.extend(functions.get(function).into_iter().flatten());
+                        open.extend(functions.get(&function).into_iter().flatten());
                     }
                     Reference::Variable(variable) => {
                         let other = self.variables[variable].initializer;
@@ -983,13 +1162,25 @@ impl<'a> Checker<'a> {
             "new" => Entity::Builtin(Builtin::New),
             "panic" => Entity::Builtin(Builtin::Panic),
             "recover" => Entity::Builtin(Builtin::Recover),
+            "delete" => Entity::Builtin(Builtin::Delete),
+            "clear" => Entity::Builtin(Builtin::Clear),
+            "comparable" => Entity::Type(self.types.constraint_interface(Interface {
+                is_comparable: true,
+                ..Interface::default()
+            })),
             "any" => Entity::Type(self.types.any()),
             "error" => Entity::Type(self.types.error()),
             _ => match GoType::from_name(name) {
                 Some(ty) => Entity::Type(ty),
                 None if self.frame.is_library => {
                     let types = &self.library.types;
-                    if types.iter().any(|spec| spec.name.text == name) {
+                    if self.is_generic_in_library(name) {
+                        let generic = self.library_generic(name).ok()?;
+                        match self.generics[generic].kind {
+                            GenericKind::Type(..) => Entity::GenericType(generic),
+                            GenericKind::Function(_) => Entity::GenericFunction(generic),
+                        }
+                    } else if types.iter().any(|spec| spec.name.text == name) {
                         Entity::Type(self.library_type(name).ok()?)
                     } else if self.is_in_library(name) {
                         Entity::Function(self.library_function(name).ok()?)
@@ -1023,7 +1214,48 @@ impl<'a> Checker<'a> {
     }
 
     fn type_kind(&mut self, ty: &ast::Type) -> Result<GoType> {
+        let allows_constraints = mem::take(&mut self.allows_constraints);
+        let result = self.any_type(ty)?;
+        if !allows_constraints && let Some(interface) = self.types.interface_of(result) {
+            let reason = if interface.set.is_some() {
+                "contains type constraints"
+            } else {
+                "is (or embeds) comparable"
+            };
+            if interface.set.is_some() || interface.is_comparable {
+                let name = self.types.name(result);
+                let message =
+                    format!("cannot use type {name} outside a type constraint: interface {reason}");
+                return ty.position.semantic(message);
+            }
+        }
+        Ok(result)
+    }
+
+    fn any_type(&mut self, ty: &ast::Type) -> Result<GoType> {
         match &ty.kind {
+            TypeKind::Map(key, value) => {
+                let position = key.position;
+                let key = self.type_kind(key)?;
+                let value = self.type_kind(value)?;
+                self.map_type(position, key, value)
+            }
+            TypeKind::Generic(name, arguments) => {
+                let generic = match self.lookup(name) {
+                    Some(Entity::GenericType(generic)) => generic,
+                    Some(_) => {
+                        return ty
+                            .position
+                            .semantic(format!("{name} is not a generic type"));
+                    }
+                    None => return self.unknown(name, ty.position),
+                };
+                let mut types = Vec::new();
+                for argument in arguments.iter() {
+                    types.push(self.type_kind(argument)?);
+                }
+                self.generic_type(ty.position, generic, types)
+            }
             TypeKind::Pointer(target) => {
                 let target = self.type_kind(target)?;
                 Ok(self.types.pointer(target))
@@ -1037,6 +1269,10 @@ impl<'a> Checker<'a> {
             TypeKind::Name(name) => match self.lookup(name) {
                 Some(Entity::PackageType(index)) => self.package_type(index, ty.position),
                 Some(Entity::Type(ty)) => Ok(ty),
+                Some(Entity::GenericType(_)) => {
+                    let message = format!("cannot use generic type {name} without instantiation");
+                    ty.position.semantic(message)
+                }
                 Some(_) => ty.position.semantic(format!("{name} is not a type")),
                 None => self.unknown(name, ty.position),
             },
@@ -1315,13 +1551,21 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn function(&mut self, index: usize, function: &ast::Function, is_library: bool) -> Result<()> {
+    pub(crate) fn function(
+        &mut self,
+        index: usize,
+        function: &ast::Function,
+        is_library: bool,
+        types: &generics::Types,
+    ) -> Result<()> {
         // There can be several functions with these names.
         let name = match &*function.name.text {
             name if is_library && function.receiver.is_some() => {
                 format!("<library>.{name}.{index}")
             }
+            name if is_library && !types.is_empty() => format!("<library>.{name}.{index}"),
             name if is_library => format!("<library>.{name}"),
+            name if !types.is_empty() => format!("main.{name}.{index}"),
             name if function.receiver.is_some() => format!("main.{name}.{index}"),
             name @ ("init" | "_") => format!("main.{name}.{index}"),
             name => format!("main.{name}"),
@@ -1330,6 +1574,7 @@ impl<'a> Checker<'a> {
             checker.frame = Frame {
                 is_library,
                 function: index,
+                types: types.iter().cloned().collect(),
                 ..Frame::default()
             };
             checker.function_code(index, function, name.clone())

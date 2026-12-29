@@ -1,6 +1,6 @@
 # Go
 
-`neon run main.go` compiles Go source to a native executable and runs it. The first four
+`neon run main.go` compiles Go source to a native executable and runs it. The first five
 steps of the plan work. [ADR 19](adr/0019-go.md) has the decisions behind the others and the
 measurements.
 
@@ -29,6 +29,9 @@ used to test.
 - Variables of the package, initialized in the order in which they depend on each other.
 - `if`, `for`, also with `range` over numbers, strings, arrays and slices, `switch` with
   `fallthrough`, `break` and `continue` with labels.
+- Maps with all types of keys that Go permits, `delete` and `clear`.
+- Generic functions and types with constraints and sets of types. Types that a call leaves out are
+  inferred from the arguments and constraints.
 - Interfaces, also embedded ones, `any` and `error`; type assertions and type switches.
 - `defer`, `panic` and `recover`. An uncaught panic is reported like in Go, without the lines about
   goroutines.
@@ -58,7 +61,11 @@ is reported, and the messages are not always those of Go.
   `GoString` and `Format` are not used.
 - `panic` cannot be given another meaning, and `error.Error` or other methods of interfaces are not
   supported as functions with the interface as an argument.
-- Interfaces with sets of types, as in `int | string`, have to wait for GO5.
+- Methods with type parameters, which Go 1.27 has, are not supported. Neither are generic aliases,
+  generic types in functions, generic functions as values without their types, and `range` over
+  functions.
+- A map prints and behaves like in Go, but the order of `range` is less random: it starts anywhere
+  and then follows the order in which entries were added.
 - Go ends a program that calls functions too deeply with a message once they need 1 GB. Here,
   the stack is smaller, and the program crashes.
 - Constants whose numerator or denominator has more than 4096 bits are not supported. Go
@@ -79,7 +86,7 @@ programs that both reject. Everything else is reported as "not supported yet".
 | GO2 (done) | Strings, arrays, slices, `append`, `copy`, `range`, several results, package variables | - |
 | GO3 (done) | Structures, pointers, methods, embedding, functions as values | GO2 |
 | GO4 (done) | Interfaces, `any`, type switches, `error`, `defer`, `panic`, `recover`, `fmt.Printf` | GO3 |
-| GO5 | Maps, generic functions and types | GO4 |
+| GO5 (done) | Maps, generic functions and types | GO4 |
 | GO6 | Goroutines, channels, `select`, `sync`, recognizing deadlocks | GO4; fibers, after an ADR of their own |
 | GO7 | The library: `strings`, `strconv`, `sort`, `slices`, `maps`, `errors`, `math`, `os`, `bufio`, `time` | GO5 |
 | GO8 | Programs of several files and packages | The port for files, which exists since step L1 of [ADR 20](adr/0020-libraries-from-source.md) |
