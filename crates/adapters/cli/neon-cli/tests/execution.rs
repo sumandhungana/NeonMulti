@@ -786,6 +786,41 @@ fn archives_with_compiled_classes_run() {
     }
 }
 
+/// The programs of the other tests do the same if they are compiled to bytecode first. The archives
+/// have those that need nothing unsupported.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn programs_do_the_same_from_bytecode() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let folder = tests.join("projects/bytecode/programs");
+    let archives: Vec<PathBuf> = fs::read_dir(&folder)
+        .expect("archives exist")
+        .map(|entry| entry.expect("entry is readable").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "jar"))
+        .collect();
+    assert!(archives.len() >= 20, "{}", archives.len());
+    let read = |folder: &Path, name: &str, extension: &str| {
+        let bytes = fs::read(folder.join(name).with_extension(extension)).ok();
+        bytes.map(|bytes| text(&bytes))
+    };
+    thread::scope(|scope| {
+        for archive in &archives {
+            let (tests, folder) = (&tests, &folder);
+            scope.spawn(move || {
+                let name = archive.file_stem().and_then(|name| name.to_str());
+                let name = name.expect("names are Unicode");
+                let output = neon(&["run", archive.to_str().expect("path is Unicode")]);
+                let errors = read(&tests.join("failures"), name, "err");
+                assert_eq!(text(&output.stderr), errors.unwrap_or_default(), "{name}");
+                let expected = read(&tests.join("programs"), name, "out");
+                if let Some(expected) = expected.or_else(|| read(folder, name, "out")) {
+                    assert_eq!(text(&output.stdout), expected, "{name}");
+                }
+            });
+        }
+    });
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn division_by_zero_traps_in_nir() {

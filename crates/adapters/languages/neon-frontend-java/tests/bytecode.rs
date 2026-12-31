@@ -89,18 +89,29 @@ fn only_what_runs_is_compiled() {
 }
 
 #[test]
+fn objects_have_their_methods_and_constructors() {
+    let module = Archive::new("Main-Class: Objects\n", &["Objects"]).compile();
+    let module = module.unwrap_or_else(|error| panic!("{error}"));
+    for name in ["Objects.<init>(String, int)", "Objects.get(Object, int)"] {
+        let mut functions = module.functions().iter();
+        assert!(functions.any(|function| function.name == name), "{name}");
+    }
+}
+
+#[test]
 fn unsupported_code_that_the_program_needs_is_an_error() {
     let creates = Archive::new("Main-Class: Creates\n", &["Creates"]);
     assert_eq!(
         creates.error(),
-        "app.jar/Creates.class:45:1: not supported yet: creating objects in bytecode"
+        "app.jar/Creates.class:45:1: not supported yet: `invokedynamic` (lambda expressions \
+         and joined text) in bytecode"
     );
     // Without anything that it can do, a method of another class is no better.
     let relies = Archive::new("Main-Class: Relies\n", &["Relies", "Never"]);
     assert_eq!(
         relies.error(),
-        "app.jar/Never.class:57:1: not supported yet: creating objects in bytecode (needed by \
-         app.jar/Relies.class:51)"
+        "app.jar/Never.class:57:1: not supported yet: `invokedynamic` (lambda expressions and \
+         joined text) in bytecode (needed by app.jar/Relies.class:51)"
     );
 }
 
@@ -148,8 +159,18 @@ fn archives_can_have_code_for_newer_versions() {
 /// how many files to try instead of a few.
 #[test]
 fn damaged_class_files_are_no_danger() {
-    let original = Archive::new("Main-Class: Small\n", &["Small", "Partly"]);
-    let bytes = &original.0["Small.class"];
+    for (name, classes) in [
+        ("Small", &["Small", "Partly"][..]),
+        ("Objects", &["Objects"]),
+    ] {
+        damage(name, classes);
+    }
+}
+
+fn damage(name: &str, classes: &[&str]) {
+    let original = Archive::new(&format!("Main-Class: {name}\n"), classes);
+    let file = &format!("{name}.class");
+    let bytes = &original.0[file];
     let count = std::env::var("NEON_DAMAGES");
     let count = count.map_or(240, |count| count.parse().expect("a number"));
     let threads = thread::available_parallelism().map_or(1, usize::from);
@@ -174,7 +195,7 @@ fn damaged_class_files_are_no_danger() {
             scope.spawn(move || {
                 for number in (first..count).step_by(threads) {
                     let mut archive = original.clone();
-                    archive.0.insert("Small.class".to_owned(), damage(number));
+                    archive.0.insert(file.clone(), damage(number));
                     // An invalid module or a panic fails the test.
                     let _ = archive.compile();
                 }

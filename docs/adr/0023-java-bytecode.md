@@ -109,7 +109,7 @@ of OpenJDK 21, for comparison. This counts what the code contains, not what runs
 | Step | Adds | Finished when |
 |---|---|---|
 | B1 (done) | Bytes in the ports; reading class files; static methods, numbers, strings, branches and loops; `neon run app.jar` | An archive with a program that calculates and prints runs like with `java` |
-| B2 | Objects, arrays, fields, virtual calls, exceptions, `synchronized`, initialization of classes | The programs in `tests/programs` that need no `invokedynamic` print the same from bytecode |
+| B2 (done) | Objects, arrays, fields, virtual calls, exceptions, `synchronized`, initialization of classes | The programs in `tests/programs` that need no `invokedynamic` print the same from bytecode |
 | B3 | The known forms of `invokedynamic` | All other programs in `tests/programs` do so as well |
 | B4 | Archives in `libs`, mixed with source code; `neon fetch` for libraries without sources | A program in source form uses a library that exists only as bytecode |
 | B5 | Measurements of time and size with a large archive; fixes for the worst | A plain Java project with Lombok runs from its archive |
@@ -140,6 +140,25 @@ changed before B2 begins.
   stops at `Application.class` in its `main`, as expected.
 - Text is printed through the class `PrintStream` of our library, not directly as in source code.
   This is slower.
+
+### Notes on B2
+
+- Every block with handlers gets a `try` of its own in HIR, whose handler jumps to where the code
+  continues. So ranges of handlers never have to be put into each other.
+- An object whose constructor has not run is tracked separately from others, so nothing else can use
+  it. A string is only created when its constructor runs, since ours cannot change.
+- A handler for a class that does not exist is left out, because nothing can throw it. `javac` relies
+  on this for `switch` with enums.
+- `javac` adds methods that only call another one with the same name and parameters, for other result
+  types. These are dropped, since our methods are not told apart by their results.
+- Where Java has a method for each number of arguments and our library one for any number, as for
+  `List.of`, the call collects its arguments in an array.
+- Enums keep their meaning for the library, such as for `EnumMap`. Records are classes like others.
+- All 18 programs of the tests that need no `invokedynamic` print the same as from source code, and
+  two more end with the same stack traces. `java` also agrees with 300 random methods with nested
+  `try`, objects, arrays and locks. 6,000 damaged class files led to errors or to valid NIR.
+- The archive of the backend now becomes an executable that starts. It ends in the initialization of
+  `io.micronaut.runtime.Micronaut`, because the class `InheritableThreadLocal` is missing.
 
 ### What the backend needs afterwards
 

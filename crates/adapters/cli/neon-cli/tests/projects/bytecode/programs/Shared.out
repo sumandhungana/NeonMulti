@@ -1,0 +1,7 @@
+619800
+400
+19800
+negative
+free
+800
+java.lang.IllegalMonitorStateException: current thread is not owner

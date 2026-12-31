@@ -1593,7 +1593,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Finds a field of the library's class `Enum`.
-    fn enum_field(&self, name: &str) -> (FieldIndex, JavaType) {
+    pub(crate) fn enum_field(&self, name: &str) -> (FieldIndex, JavaType) {
         let class = self.classes.in_library("Enum");
         class
             .and_then(|class| self.classes.find_field(class, name))

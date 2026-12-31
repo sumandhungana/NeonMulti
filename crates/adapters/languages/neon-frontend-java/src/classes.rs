@@ -644,10 +644,11 @@ impl<'a> Classes<'a> {
             let class = find(name)?;
             let info = self.list[class.0].source;
             let is_implicit = [self.in_library("Enum"), self.in_library("Record")];
+            // The compiler that created bytecode has checked the rest.
+            let is_compiled = matches!(name.base, ast::BaseType::Compiled(_));
             if info.is_interface
                 || info.is_final
-                || info.is_enum()
-                || is_implicit.contains(&Some(class))
+                || !is_compiled && (info.is_enum() || is_implicit.contains(&Some(class)))
             {
                 return name.position.semantic(format!(
                     "`{}` is not a class that can be extended",
@@ -1743,6 +1744,13 @@ impl<'a> Classes<'a> {
                         method.name, ty, self.list[declaring.0].name
                     ));
                 }
+                // Without all of its supertypes, a class seems to be unrelated to them.
+                if !widens
+                    && let Some(JavaType::Class(class)) = method.result
+                    && let Some(problem) = &self.list[class.index as usize].problem
+                {
+                    return Err(problem.clone());
+                }
                 let problem = if inherited.is_static != method.is_static {
                     "one of them is static"
                 } else if inherited.is_final {
@@ -1866,7 +1874,10 @@ impl<'a> Classes<'a> {
         classes
             .filter(|class| {
                 let has_constants = |(index, other): (usize, &Class<'_>)| {
-                    created[index] && other.outer == Some(*class) && other.source.is_constant_body()
+                    // In bytecode, those with a body are classes like others.
+                    created[index]
+                        && (other.superclass == Some(*class)
+                            || other.outer == Some(*class) && other.source.is_constant_body())
                 };
                 let info = &self.list[class.0];
                 info.source.is_enum()

@@ -15,6 +15,8 @@ use super::instructions::{Instruction, Operation};
 #[derive(Debug, Default)]
 pub(super) struct Block {
     pub(super) instructions: Range<usize>,
+    /// The handlers for exceptions here, by their numbers.
+    pub(super) handlers: Vec<usize>,
     /// Whether jumps back lead here.
     pub(super) is_loop: bool,
     /// Whether it follows a labelled statement, instead of being part of another block.
@@ -29,17 +31,31 @@ pub(super) struct Block {
     pub(super) order: usize,
 }
 
+/// Instructions whose exceptions lead to another one.
+#[derive(Debug)]
+pub(super) struct Protected {
+    pub(super) instructions: Range<usize>,
+    pub(super) target: usize,
+}
+
 #[derive(Debug)]
 pub(super) struct Flow {
     pub(super) blocks: Vec<Block>,
     /// The block that begins with each instruction.
     starts: Vec<Option<usize>>,
+    /// The first block of each handler.
+    handlers: Vec<usize>,
 }
 
 impl Flow {
     /// The block that a jump to an instruction leads to.
     pub(super) fn block_at(&self, instruction: usize) -> usize {
         self.starts[instruction].expect("jumps lead to the start of a block")
+    }
+
+    /// The block that a handler begins with.
+    pub(super) fn handler_block(&self, handler: usize) -> usize {
+        self.handlers[handler]
     }
 
     /// Whether going from one block to another is a jump back.
@@ -49,8 +65,8 @@ impl Flow {
 
     /// Analyzes instructions whose jumps are valid. `None` if there is a loop that begins in
     /// several places, which compilers for Java do not create.
-    pub(super) fn new(instructions: &mut [Instruction]) -> Option<Self> {
-        let (mut blocks, starts, successors) = split(instructions);
+    pub(super) fn new(instructions: &mut [Instruction], handlers: &[Protected]) -> Option<Self> {
+        let (mut blocks, starts, successors) = split(instructions, handlers);
         let count = blocks.len();
         let reversed = finishing_order(&successors);
         for (order, &block) in reversed.iter().rev().enumerate() {
@@ -122,13 +138,21 @@ impl Flow {
             block.followers = followers;
             block.after_loop = after_loop;
         }
-        Some(Self { blocks, starts })
+        let handlers = handlers.iter().filter_map(|handler| starts[handler.target]);
+        Some(Self {
+            handlers: handlers.collect(),
+            blocks,
+            starts,
+        })
     }
 }
 
 /// Splits instructions into blocks. Also returns the block that begins with each instruction, and
 /// the blocks that follow each one, without repetitions.
-fn split(instructions: &mut [Instruction]) -> (Vec<Block>, Vec<Option<usize>>, Vec<Vec<usize>>) {
+fn split(
+    instructions: &mut [Instruction],
+    protected: &[Protected],
+) -> (Vec<Block>, Vec<Option<usize>>, Vec<Vec<usize>>) {
     let mut is_start = vec![false; instructions.len()];
     is_start[0] = true;
     for (index, instruction) in instructions.iter_mut().enumerate() {
@@ -139,6 +163,15 @@ fn split(instructions: &mut [Instruction]) -> (Vec<Block>, Vec<Option<usize>>, V
         let is_end = is_jump(operation) || !operation.continues();
         if is_end && let Some(next) = is_start.get_mut(index + 1) {
             *next = true;
+        }
+    }
+    // All instructions of a block have the same handlers.
+    for handler in protected {
+        let range = &handler.instructions;
+        for index in [range.start, range.end, handler.target] {
+            if let Some(is_start) = is_start.get_mut(index) {
+                *is_start = true;
+            }
         }
     }
     let mut blocks: Vec<Block> = Vec::new();
@@ -157,6 +190,12 @@ fn split(instructions: &mut [Instruction]) -> (Vec<Block>, Vec<Option<usize>>, V
             ..Block::default()
         });
     }
+    for block in &mut blocks {
+        let first = block.instructions.start;
+        let handlers = protected.iter().enumerate();
+        let handlers = handlers.filter(|(_, handler)| handler.instructions.contains(&first));
+        block.handlers = handlers.map(|(number, _)| number).collect();
+    }
     let successors = blocks.iter().map(|block| {
         let last = &mut instructions[block.instructions.end - 1].operation;
         let mut next = Vec::new();
@@ -166,6 +205,8 @@ fn split(instructions: &mut [Instruction]) -> (Vec<Block>, Vec<Option<usize>>, V
         if last.continues() {
             next.extend(starts.get(block.instructions.end).copied().flatten());
         }
+        let handlers = block.handlers.iter();
+        next.extend(handlers.filter_map(|&handler| starts[protected[handler].target]));
         next.sort_unstable();
         next.dedup();
         next

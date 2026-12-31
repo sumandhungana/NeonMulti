@@ -604,7 +604,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Creates a statement that throws if an array cannot hold a value, because it was created
     /// for a subclass of its static element type `ty`.
-    fn check_store(
+    pub(crate) fn check_store(
         &self,
         array: &hir::Expression,
         value: &hir::Expression,

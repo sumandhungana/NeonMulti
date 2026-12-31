@@ -1,7 +1,7 @@
 //! Decodes the instructions of a method.
 
 use crate::ast::BinaryOp;
-use crate::types::JavaType;
+use crate::types::{JavaType, OBJECT};
 
 use super::class_file::{Bytes, Problem};
 
@@ -73,6 +73,25 @@ pub(super) enum Operation {
     InvokeStatic(u16),
     /// Calls a method of an object, through its class or an interface.
     InvokeVirtual(u16),
+    /// Calls a constructor, a method of the superclass, or a private method.
+    InvokeSpecial(u16),
+    GetField(u16),
+    PutField(u16),
+    New(u16),
+    /// Creates an array of numbers or `boolean`.
+    NewArray(JavaType),
+    NewReferenceArray(u16),
+    /// Creates an array of arrays, given how many of its dimensions have a length.
+    NewArrays(u16, usize),
+    Length,
+    /// Reads an element. `byte` stands for `boolean` as well, and `Object` for all references.
+    LoadElement(JavaType),
+    StoreElement(JavaType),
+    Cast(u16),
+    InstanceOf(u16),
+    /// Takes a lock, or gives it back.
+    Lock(bool),
+    Throw,
     /// Ends the program, since there is no support for what this does.
     Unsupported(&'static str),
 }
@@ -82,7 +101,11 @@ impl Operation {
     pub(super) const fn continues(&self) -> bool {
         !matches!(
             self,
-            Self::Jump(_) | Self::Switch { .. } | Self::Return(_) | Self::Unsupported(_)
+            Self::Jump(_)
+                | Self::Switch { .. }
+                | Self::Return(_)
+                | Self::Throw
+                | Self::Unsupported(_)
         )
     }
 
@@ -113,6 +136,18 @@ const KINDS: [Kind; 5] = [
     Kind::Float,
     Kind::Double,
     Kind::Reference,
+];
+
+/// The types of elements in the order in which instructions have them.
+const ELEMENTS: [JavaType; 8] = [
+    JavaType::Int,
+    JavaType::Long,
+    JavaType::Float,
+    JavaType::Double,
+    OBJECT,
+    JavaType::Byte,
+    JavaType::Char,
+    JavaType::Short,
 ];
 
 /// Decodes all instructions. Jumps then lead to positions in the result.
@@ -252,15 +287,42 @@ fn operation(bytes: &mut Bytes<'_>, offset: usize) -> Result<Operation, Problem>
         0xaa | 0xab => switch(bytes, offset, code == 0xaa)?,
         0xac..=0xb0 => Op::Return(Some(kind(code - 0xac))),
         0xb1 => Op::Return(None),
+        0x2e..=0x35 => Op::LoadElement(ELEMENTS[usize::from(code - 0x2e)]),
+        0x4f..=0x56 => Op::StoreElement(ELEMENTS[usize::from(code - 0x4f)]),
         0xb2 => Op::GetStatic(bytes.u16()?),
         0xb3 => Op::PutStatic(bytes.u16()?),
+        0xb4 => Op::GetField(bytes.u16()?),
+        0xb5 => Op::PutField(bytes.u16()?),
         0xb6 => Op::InvokeVirtual(bytes.u16()?),
+        0xb7 => Op::InvokeSpecial(bytes.u16()?),
         0xb8 => Op::InvokeStatic(bytes.u16()?),
         0xb9 => {
             let method = bytes.u16()?;
             bytes.take(2)?;
             Op::InvokeVirtual(method)
         }
+        0xbb => Op::New(bytes.u16()?),
+        0xbc => Op::NewArray(match bytes.u8()? {
+            4 => JavaType::Boolean,
+            5 => JavaType::Char,
+            6 => JavaType::Float,
+            7 => JavaType::Double,
+            8 => JavaType::Byte,
+            9 => JavaType::Short,
+            10 => JavaType::Int,
+            11 => JavaType::Long,
+            _ => return Err(Problem::Damaged("an array has elements of an unknown type")),
+        }),
+        0xbd => Op::NewReferenceArray(bytes.u16()?),
+        0xbe => Op::Length,
+        0xbf => Op::Throw,
+        0xc0 => Op::Cast(bytes.u16()?),
+        0xc1 => Op::InstanceOf(bytes.u16()?),
+        0xc2 | 0xc3 => Op::Lock(code == 0xc2),
+        0xc5 => match (bytes.u16()?, bytes.u8()?) {
+            (_, 0) => return Err(Problem::Damaged("an array has no dimensions")),
+            (class, count) => Op::NewArrays(class, count.into()),
+        },
         0xc4 => {
             let code = bytes.u8()?;
             let local = usize::from(bytes.u16()?);
@@ -276,22 +338,13 @@ fn operation(bytes: &mut Bytes<'_>, offset: usize) -> Result<Operation, Problem>
         0xc8 => Op::Jump(jump(offset, bytes.i32()?)),
         _ => {
             let (length, feature) = match code {
-                0x2e..=0x35 | 0x4f..=0x56 | 0xbe => (0, "arrays in bytecode"),
-                0xbc => (1, "arrays in bytecode"),
-                0xbd => (2, "arrays in bytecode"),
-                0xc5 => (3, "arrays in bytecode"),
                 0xa8 => (2, "subroutines in bytecode"),
                 0xc9 => (4, "subroutines in bytecode"),
                 0xa9 => (1, "subroutines in bytecode"),
-                0xb4 | 0xb5 => (2, "fields of objects in bytecode"),
-                0xb7 | 0xbb => (2, "creating objects in bytecode"),
                 0xba => (
                     4,
                     "`invokedynamic` (lambda expressions and joined text) in bytecode",
                 ),
-                0xbf => (0, "`throw` in bytecode"),
-                0xc0 | 0xc1 => (2, "casts and `instanceof` in bytecode"),
-                0xc2 | 0xc3 => (0, "`synchronized` in bytecode"),
                 _ => return Err(UNKNOWN),
             };
             bytes.take(length)?;

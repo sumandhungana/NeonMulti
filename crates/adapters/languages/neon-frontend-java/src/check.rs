@@ -891,7 +891,10 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Checks `Name.class`, or without a name what stands for the class of this code.
-    fn class_literal(&self, name: Option<&ast::TypeName>) -> Result<(JavaType, hir::Expression)> {
+    pub(crate) fn class_literal(
+        &self,
+        name: Option<&ast::TypeName>,
+    ) -> Result<(JavaType, hir::Expression)> {
         let ty = match name {
             Some(name) => {
                 let ty = self.resolve(name)?;
@@ -955,6 +958,27 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         let parameter_count = self.locals.len();
         if let Some(problem) = source.and_then(|source| source.problem.as_ref()) {
             return Err(problem.clone());
+        }
+        // Bytecode says everything itself, also how fields get their first values.
+        if let Some(source) = source
+            && let [
+                ast::Statement {
+                    kind: StatementKind::Compiled(_),
+                    ..
+                },
+            ] = &source.body[..]
+        {
+            let body = self.block(&source.body)?;
+            self.finish();
+            return Ok(hir::Function {
+                name: format!("{}.<init>({types})", class.name),
+                parameter_count,
+                locals: self.hir_locals,
+                result: None,
+                is_traced: false,
+                is_uninterrupted: false,
+                body,
+            });
         }
 
         let position = source.map_or(class.source.position, |source| source.position);
@@ -1272,7 +1296,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     /// Creates an array whose length is an `int`.
     /// Throws an exception if an array cannot have a length, or there is no memory for it. The
     /// latter is only noticed for large arrays.
-    fn check_length(&self, array: JavaType, length: &hir::Expression) -> hir::Statement {
+    pub(crate) fn check_length(&self, array: JavaType, length: &hir::Expression) -> hir::Statement {
         let size = match array.element().map(JavaType::nir) {
             Some(Type::Bool | Type::I8) => 1,
             Some(Type::I16) => 2,

@@ -1,0 +1,36 @@
+{MERCURY=hot, VENUS=other, EARTH=home}
+[MERCURY, VENUS, EARTH] [VENUS, EARTH]
+-2 30
+class Kinds$Planet$1 class Kinds$Planet
+-1 1
+No enum constant Kinds.Planet.PLUTO
+[b=1, a=3] true b
+[b, x]
+java.lang.IllegalArgumentException: first
+NAMED!7
+square 0.0
+9.0 1
+10
+5 20 null 2
+java.lang.NegativeArraySizeException: -2
+java.lang.ArrayStoreException: java.lang.Integer
+cast
+null
+true 44 iii
+[I Pair interface Kinds$Named
+42
+open a
+open b
+body
+close b
+close a
+body closing
+finally 0
+finally 0
+finally 1
+finally 0
+finally 1
+finally 2
+0 1 -1
+outer true
+true 256

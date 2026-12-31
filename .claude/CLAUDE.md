@@ -44,7 +44,8 @@ The first objective is to implement:
    `docs/adr/0018-threads.md`, T1 to T3 done;
    several files and libraries follow `docs/adr/0020-libraries-from-source.md`,
    L1 to L4 done; whole projects and Java 8 to 21 follow `docs/adr/0022-java-projects.md`,
-   J8a to J8c done; compiled classes follow `docs/adr/0023-java-bytecode.md`, B1 done)
+   J8a to J8c done; compiled classes follow `docs/adr/0023-java-bytecode.md`,
+   B1 and B2 done)
 9. Go, in the steps planned in `docs/go.md`. (GO1 to GO6b done, goroutines follow
    `docs/adr/0021-goroutines.md`)
 

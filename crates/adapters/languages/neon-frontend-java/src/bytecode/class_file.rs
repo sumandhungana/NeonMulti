@@ -141,6 +141,16 @@ pub(super) struct Method {
     pub(super) code: Option<Code>,
 }
 
+/// What happens with exceptions in a part of a method. The numbers are positions in its code.
+#[derive(Debug)]
+pub(super) struct Handler {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) target: usize,
+    /// The position of the class of exceptions among the constants, or 0 for any.
+    pub(super) class: u16,
+}
+
 /// The instructions of a method.
 #[derive(Debug)]
 pub(crate) struct Code {
@@ -150,9 +160,14 @@ pub(crate) struct Code {
     pub(super) bytes: Vec<u8>,
     /// The positions of instructions with the lines that begin there, in order.
     pub(super) lines: Vec<(usize, u32)>,
-    pub(super) has_handlers: bool,
+    /// The places that handle exceptions, in the order in which they are tried.
+    pub(super) handlers: Vec<Handler>,
     /// Whether this initializes a class.
     pub(super) is_initializer: bool,
+    /// Whether this initializes an object.
+    pub(super) is_constructor: bool,
+    /// Whether the method holds a lock while it runs.
+    pub(super) is_synchronized: bool,
 }
 
 impl Code {
@@ -311,15 +326,22 @@ fn attributes<'a>(
     Ok(())
 }
 
-fn code(bytes: &mut Bytes<'_>, constants: &Arc<Constants>, is_initializer: bool) -> Result<Code> {
+fn code(bytes: &mut Bytes<'_>, constants: &Arc<Constants>, name: &str) -> Result<Code> {
     let maximum_stack = usize::from(bytes.u16()?);
     let maximum_locals = usize::from(bytes.u16()?);
     let instructions = bytes.block()?.to_vec();
     if instructions.is_empty() || instructions.len() > usize::from(u16::MAX) {
         return Err(Problem::Damaged("the code of a method has an invalid size"));
     }
-    let handler_count = usize::from(bytes.u16()?);
-    bytes.take(handler_count * 8)?;
+    let mut handlers = Vec::new();
+    for _ in 0..bytes.u16()? {
+        handlers.push(Handler {
+            start: bytes.u16()?.into(),
+            end: bytes.u16()?.into(),
+            target: bytes.u16()?.into(),
+            class: bytes.u16()?,
+        });
+    }
     let mut lines = Vec::new();
     attributes(bytes, constants, |name, bytes| {
         if name == "LineNumberTable" {
@@ -336,8 +358,10 @@ fn code(bytes: &mut Bytes<'_>, constants: &Arc<Constants>, is_initializer: bool)
         maximum_locals,
         bytes: instructions,
         lines,
-        has_handlers: handler_count > 0,
-        is_initializer,
+        handlers,
+        is_initializer: name == "<clinit>",
+        is_constructor: name == "<init>",
+        is_synchronized: false,
     })
 }
 
@@ -394,11 +418,11 @@ impl ClassFile {
             let flags = bytes.u16()?;
             let name = constants.text(bytes.u16()?)?;
             let descriptor = constants.text(bytes.u16()?)?;
-            let is_initializer = name == "<clinit>";
+            let method = &name;
             let mut found = None;
             attributes(bytes, &constants, |name, bytes| {
                 if name == "Code" {
-                    found = Some(code(bytes, &constants, is_initializer)?);
+                    found = Some(code(bytes, &constants, method)?);
                 }
                 Ok(())
             })?;

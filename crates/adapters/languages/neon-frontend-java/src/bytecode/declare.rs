@@ -13,6 +13,8 @@ use super::class_file::{
     ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ClassFile, Constant, Method, Problem,
 };
 
+use super::instructions::{Instruction, Operation, decode};
+
 type Result<T> = std::result::Result<T, Problem>;
 
 const BAD_TYPE: Problem = Problem::Damaged("a type is not valid");
@@ -167,12 +169,11 @@ pub(super) fn declare(
     start: Position,
 ) -> std::result::Result<ast::File, JavaError> {
     let (package, name) = split_name(&class.name);
-    if let Some("java/lang/Enum" | "java/lang/Record") = class.superclass.as_deref() {
-        return start.unsupported("enums and records in bytecode");
-    }
+    let is_enum = class.superclass.as_deref() == Some("java/lang/Enum");
     let at = |problem: Problem| problem.at(start);
     let superclass = class.superclass.as_deref();
-    let superclass = superclass.filter(|&name| name != "java/lang/Object" && !is_interface(&class));
+    let superclass =
+        superclass.filter(|&name| name != "java/lang/Object" && !is_interface(&class) && !is_enum);
     let interfaces = class.interfaces.iter();
     let mut declared = ast::Class {
         simple_name: name.clone(),
@@ -180,7 +181,12 @@ pub(super) fn declare(
         is_inner: false,
         environment: String::new(),
         position: start,
-        form: ast::ClassForm::Plain,
+        // Records do not need to be more than classes, since they have all their methods.
+        form: if is_enum {
+            ast::ClassForm::Enum
+        } else {
+            ast::ClassForm::Plain
+        },
         access: access(class.flags),
         type_parameters: Vec::new(),
         is_interface: is_interface(&class),
@@ -201,7 +207,7 @@ pub(super) fn declare(
     let mut methods = class.methods;
     // Methods that only differ in their result come from the compiler, for overriding ones with
     // another result. The source code has only one of them.
-    methods.sort_by_key(|method| method.flags & ACC_BRIDGE != 0);
+    methods.retain(|method| !is_forwarding(method));
     if !declared.is_abstract
         && methods
             .iter()
@@ -228,12 +234,26 @@ pub(super) fn declare(
             continue;
         }
         let parameters = method.descriptor.split(')').next().unwrap_or_default();
-        // Constructors do not matter as long as there are no objects.
-        if method.name != "<init>" && known.insert((method.name.clone(), parameters.to_owned())) {
-            declared
-                .methods
-                .push(self::method(method, position).map_err(at)?);
+        if !known.insert((method.name.clone(), parameters.to_owned())) {
+            continue;
         }
+        let is_constructor = method.name == "<init>";
+        let declaration = self::method(method, position).map_err(at)?;
+        if !is_constructor {
+            declared.methods.push(declaration);
+            continue;
+        }
+        if declaration.is_static || declaration.result.is_some() {
+            return Err(at(Problem::Damaged("a constructor is not one")));
+        }
+        declared.constructors.push(ast::Constructor {
+            position,
+            access: declaration.access,
+            parameters: declaration.parameters,
+            throws: Vec::new(),
+            body: declaration.body.unwrap_or_default(),
+            problem: declaration.problem,
+        });
     }
     Ok(ast::File {
         package,
@@ -248,6 +268,29 @@ pub(super) fn declare(
                 .unwrap_or_else(|| "Unknown Source".to_owned()),
         ),
     })
+}
+
+/// Whether a method was added by the compiler and only calls one with the same name and parameters,
+/// here or in a superclass.
+fn is_forwarding(method: &Method) -> bool {
+    let Some(code) = method
+        .code
+        .as_ref()
+        .filter(|_| method.flags & ACC_BRIDGE != 0)
+    else {
+        return false;
+    };
+    let parameters = |descriptor: &str| descriptor.split(')').next().map(str::to_owned);
+    let is_same = |instruction: &Instruction| match instruction.operation {
+        Operation::InvokeVirtual(index)
+        | Operation::InvokeSpecial(index)
+        | Operation::InvokeStatic(index) => code.constants.member(index).is_ok_and(|member| {
+            member.name == method.name
+                && parameters(&member.descriptor) == parameters(&method.descriptor)
+        }),
+        _ => false,
+    };
+    decode(&code.bytes).is_ok_and(|instructions| instructions.iter().any(is_same))
 }
 
 const fn is_interface(class: &ClassFile) -> bool {
@@ -320,20 +363,15 @@ fn fields(class: &ClassFile, position: Position) -> Result<Vec<ast::Field>> {
 
 const BAD_VALUE: Problem = Problem::Damaged("a field has a value of another type");
 
-fn method(method: Method, position: Position) -> Result<ast::Method> {
+fn method(mut method: Method, position: Position) -> Result<ast::Method> {
     let (parameters, result) = method_types(&method.descriptor, position)?;
     let is_static = method.flags & ACC_STATIC != 0;
     let is_abstract = method.flags & ACC_ABSTRACT != 0;
-    let missing = if method.flags & ACC_NATIVE != 0 {
-        Some("native methods")
-    } else if method.flags & ACC_SYNCHRONIZED != 0 {
-        Some("`synchronized` in bytecode")
-    } else if !is_static && !is_abstract {
-        Some("methods of objects in bytecode")
-    } else {
-        None
-    };
-    let problem = missing.map(|feature| Problem::Unsupported(feature.to_owned()).at(position));
+    let is_native = method.flags & ACC_NATIVE != 0;
+    let problem = is_native.then(|| Problem::Unsupported("native methods".to_owned()).at(position));
+    if let Some(code) = &mut method.code {
+        code.is_synchronized = method.flags & ACC_SYNCHRONIZED != 0;
+    }
     let body = method.code.map(|code| statement(code, position));
     let parameters = parameters.into_iter().enumerate();
     Ok(ast::Method {

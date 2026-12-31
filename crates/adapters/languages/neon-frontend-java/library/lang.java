@@ -560,6 +560,14 @@ abstract class Enum<E extends Enum<E>> implements Comparable<E> {
         return own.isEnum() ? (Class<E>) (Object) own : Class.<E>$enclosing(own.getName());
     }
 
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) {
+        T[] constants = type.getEnumConstants();
+        if (constants == null) throw new IllegalArgumentException(type.getName() + " is not an enum class");
+        for (T constant : constants) if (constant.name().equals(name)) return constant;
+        $missing(name, type.getName().replace('$', '.'));
+        return null;
+    }
+
     // Ends `valueOf` for a name that no constant has.
     static void $missing(String name, String type) {
         if (name == null) throw new NullPointerException("Name is null");
