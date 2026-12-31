@@ -391,6 +391,15 @@ impl<'a> Classes<'a> {
             classes.check_declared_types(index)?;
             classes.check_overrides(index)?;
         }
+        // The class that a program starts with cannot do without its superclass.
+        let first = program.first().and_then(|file| file.classes.first());
+        let first = first.and_then(|first| {
+            let mut classes = classes.list.iter();
+            classes.find(|class| std::ptr::eq(class.source, first))
+        });
+        if let Some(problem) = first.and_then(|class| class.problem.as_ref()) {
+            return Err(problem.clone());
+        }
         *classes.created.borrow_mut() = vec![false; classes.list.len()];
         classes.note_created(OBJECT_CLASS);
         classes.evaluate_constants();
@@ -601,6 +610,7 @@ impl<'a> Classes<'a> {
         let source = self.list[index.0].source;
         let find = |name: &ast::TypeName| match &name.base {
             ast::BaseType::Basic(ty) => name.position.semantic(format!("cannot extend `{ty}`")),
+            ast::BaseType::Compiled(class) => self.compiled_class(class, name.position),
             ast::BaseType::Class(path) => match self.find_path(path, index) {
                 Some((class, count)) if count == path.len() => Ok(class),
                 _ => self.unknown_class(name.position, path, index),
@@ -712,6 +722,7 @@ impl<'a> Classes<'a> {
                 Some((class, count)) if count == path.len() => Ok(class),
                 _ => self.unknown_class(name.position, path, from),
             },
+            ast::BaseType::Compiled(class) => self.compiled_class(class, name.position),
             ast::BaseType::Basic(ty) => name
                 .position
                 .semantic(format!("`{ty}` cannot extend a class")),
@@ -1068,6 +1079,33 @@ impl<'a> Classes<'a> {
         !class.is_library && self.packages.is_dependency(class.source.position.file)
     }
 
+    /// Whether something unsupported in the code of a class only matters when it runs. That is so
+    /// for libraries, but not for the class that a program starts with, even if it is compiled.
+    pub(crate) fn is_tolerant(&self, class: ClassIndex) -> bool {
+        self.is_dependency(class) && self.list[class.0].source.position.file != 0
+    }
+
+    /// Finds a class by its name in bytecode.
+    fn compiled_class(&self, name: &str, position: Position) -> Result<ClassIndex, JavaError> {
+        let (package, class) = name.rsplit_once('/').unwrap_or(("", name));
+        if name.starts_with("java/") {
+            let mut names = class.split('$');
+            let path = package.split('/').chain(names.next());
+            let path: Vec<_> = path.map(str::to_owned).collect();
+            let found = self.find_in_library(&path);
+            let found = found.filter(|&(_, count)| count == path.len());
+            let nested = found.and_then(|(class, _)| {
+                names.try_fold(class, |class, name| self.find_nested(class, name))
+            });
+            return match nested {
+                Some(class) => Ok(class),
+                None => position.unsupported(format!("the class `{}`", name.replace('/', "."))),
+            };
+        }
+        self.packages
+            .compiled_class(&package.replace('/', "."), class, position)
+    }
+
     /// Allows an error in a dependency for now.
     fn or_problem<T>(
         &self,
@@ -1122,6 +1160,9 @@ impl<'a> Classes<'a> {
                     .semantic("a static member cannot use the type variables of its class");
             }
             (ast::BaseType::Basic(ty), None) => *ty,
+            (ast::BaseType::Compiled(class), None) => {
+                self.raw_type(self.compiled_class(class, position)?)
+            }
             (ast::BaseType::Class(path), None) => match self.find_path(path, from) {
                 Some((class, count)) if count == path.len() => {
                     self.with_arguments(name, class, from, variables)?
@@ -2024,6 +2065,14 @@ impl<'a> Classes<'a> {
     fn request_program(&self) {
         for (index, class) in self.list.iter().enumerate() {
             let index = ClassIndex(index);
+            // Compiled programs were checked before, so only what runs matters.
+            if self.is_dependency(index) && !self.is_tolerant(index) {
+                for method in &class.methods {
+                    if matches!(method.code, Code::Method(source) if source.is_main()) {
+                        self.callee(index, method);
+                    }
+                }
+            }
             // Classes within methods are compiled along with the code around them.
             if class.is_library || self.is_in_method(index) || self.is_dependency(index) {
                 continue;
@@ -2164,7 +2213,7 @@ impl<'a> Classes<'a> {
             return;
         };
         let (class, _) = self.functions.borrow()[current];
-        if !self.list[class.0].is_library && !self.is_dependency(class) {
+        if !self.list[class.0].is_library && !self.is_tolerant(class) {
             let mut direct = self.direct.borrow_mut();
             direct.entry(function.0).or_insert(position);
         }
@@ -2227,7 +2276,8 @@ impl<'a> Classes<'a> {
     /// Adds the place in the program to an error that is in a dependency, or that came up while
     /// compiling the code of one.
     pub(crate) fn needed(&self, mut error: JavaError) -> JavaError {
-        if error.needed_by.is_some() || !self.packages.is_dependency(error.file) {
+        let is_tolerant = |file| file != 0 && self.packages.is_dependency(file);
+        if error.needed_by.is_some() || !is_tolerant(error.file) {
             return error;
         }
         let origins = self.origins.borrow();
@@ -2235,7 +2285,7 @@ impl<'a> Classes<'a> {
         // Requests come from functions with a lower number, so this ends.
         while let Some((function, position)) = current {
             if (position.file as usize) < self.packages.file_count() as usize
-                && !self.packages.is_dependency(position.file)
+                && !is_tolerant(position.file)
             {
                 error.needed_by = Some((position.file, position.line));
                 break;

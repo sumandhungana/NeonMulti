@@ -862,8 +862,10 @@ class $Trace {
         for (int i = start; i < end; i++) {
             String method = describe((int) (trace[i] >>> 32));
             if (method.startsWith("!")) method = method.substring(1);
-            text.append(line).append("\tat ").append(method).append(':');
-            text.append((int) trace[i]).append(')');
+            text.append(line).append("\tat ").append(method);
+            // Compiled classes do not always say it.
+            if ((int) trace[i] != 0) text.append(':').append((int) trace[i]);
+            text.append(')');
         }
         if (end < trace.length) {
             text.append(line).append("\t... ").append(trace.length - end).append(" more");

@@ -56,6 +56,28 @@ impl<'a> Packages<'a> {
         (1..path.len()).find_map(|count| self.failure(&path[..count].join("."), &path[count]))
     }
 
+    /// Finds a class of the program by its package and its name there. That of a nested class
+    /// contains those around it.
+    pub(crate) fn compiled_class(
+        &self,
+        package: &str,
+        name: &str,
+        position: Position,
+    ) -> Result<ClassIndex> {
+        if let Some(problem) = self.failure(package, name) {
+            return Err(problem.clone());
+        }
+        let found = self.index_of(package);
+        let found = found.and_then(|package| self.class(package, name));
+        match found {
+            Some(class) => Ok(class),
+            None if package.is_empty() => {
+                position.semantic(format!("the archive has no class `{name}`"))
+            }
+            None => position.semantic(format!("the archive has no class `{package}.{name}`")),
+        }
+    }
+
     fn index_of(&self, name: &str) -> Option<PackageIndex> {
         let mut names = self.names.iter();
         names.position(|known| known == name).map(PackageIndex)

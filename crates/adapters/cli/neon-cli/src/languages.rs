@@ -50,7 +50,7 @@ pub(crate) fn overview() -> String {
     let mut text = String::new();
     let mut add = |language: Language, status: &str| {
         let extensions = format!(".{}", language.extensions.join(", ."));
-        let _ = writeln!(text, "{:<12}{extensions:<8}{status}", language.name);
+        let _ = writeln!(text, "{:<12}{extensions:<14}{status}", language.name);
     };
     for frontend in frontends() {
         add(frontend.language(), "supported");

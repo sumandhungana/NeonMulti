@@ -1,0 +1,3 @@
+Exception in thread "main" java.lang.ArithmeticException: / by zero
+	at calc.Tools.fail(Tools.java:26)
+	at calc.Main.main(Main.java:216)

@@ -52,13 +52,14 @@ crates/
 |---|---|---|
 | Choose the language by file extension | `Compiler::frontend_for`, from the list in `neon-cli/src/languages.rs` | `language Java` |
 | Text to syntax tree | `neon-frontend-java`: `lexer.rs`, `parser.rs` | `parse` |
+| Class files in archives to the same syntax tree, with bytecode as bodies | `neon-frontend-java`: `bytecode/`, whose `translate.rs` later creates the HIR | `parse` |
 | Types and rules of the language; HIR | `neon-frontend-java`: `check.rs` and the files it uses: `classes.rs`, `statements.rs`, `exceptions.rs`, `generics.rs`, `lambdas.rs`, `places.rs`, `calls.rs`, `text.rs`, `values.rs` | `check` |
 | Variables to SSA form, exceptions to checks after calls; NIR | `neon-hir`: `lower.rs` | `lower` |
 | Check the NIR | `neon-nir`: `verify.rs` | `verify` |
 | NIR to LLVM IR; which references the garbage collector must know | `neon-codegen-llvm`: `emit.rs`, `roots.rs` | `llvm` |
 | Machine code, linked with the runtime | `neon-linker` | `clang` |
 
-Only the first three rows are specific to a language. `neon-frontend-go` has the same
+Only the first four rows are specific to a language. `neon-frontend-go` has the same
 stages, with exact numbers for constants in `number.rs`.
 
 ## Rules

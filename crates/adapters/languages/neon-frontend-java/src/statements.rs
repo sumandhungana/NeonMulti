@@ -123,7 +123,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     pub(crate) fn statement(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
-        if !self.classes.is_dependency(self.class) || self.is_probing || self.state.is_none() {
+        if !self.classes.is_tolerant(self.class) || self.is_probing || self.state.is_none() {
             return self.checked_statement(statement);
         }
         // Not everything in a library has to be supported. What is not ends the program if it
@@ -270,6 +270,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     else_body,
                 }]
             }
+            StatementKind::Compiled(code) => return self.compiled(code, statement.position),
             StatementKind::Assert(condition, message) => {
                 // As with `java`, assertions are only checked by the compiler, unless somebody
                 // asks for more.

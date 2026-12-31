@@ -64,8 +64,9 @@ impl Frontend for Tiny {
 
     fn compile(&self, source: &Source<'_>, tracer: &Tracer<'_>) -> Result<Module, FrontendError> {
         // Text to syntax tree. Here the tree is just a number.
+        let text = source.text()?;
         let number: i64 = tracer
-            .stage("parse", || source.text.trim().parse())
+            .stage("parse", || text.trim().parse())
             .map_err(|_| FrontendError::At {
                 file: None,
                 line: 1,

@@ -26,11 +26,24 @@ pub struct Language {
 pub struct Source<'a> {
     /// The path, used to choose the language and in messages.
     pub path: &'a Path,
-    /// The contents.
-    pub text: &'a str,
+    /// The contents, which are not text in every language.
+    pub contents: &'a [u8],
     /// Where to find the other files of the program.
     pub files: &'a dyn Files,
 }
+
+impl<'a> Source<'a> {
+    /// The contents as text.
+    ///
+    /// # Errors
+    ///
+    /// Fails if they are not in UTF-8.
+    pub fn text(&self) -> Result<&'a str, FrontendError> {
+        std::str::from_utf8(self.contents).map_err(|_| FrontendError::Invalid(NOT_TEXT.to_owned()))
+    }
+}
+
+const NOT_TEXT: &str = "the file is not in UTF-8";
 
 /// Gives a frontend access to source files.
 pub trait Files: fmt::Debug + Sync {
@@ -38,8 +51,18 @@ pub trait Files: fmt::Debug + Sync {
     ///
     /// # Errors
     ///
-    /// Fails if there is no such file, or it is not text.
-    fn read(&self, path: &Path) -> Result<String, AdapterError>;
+    /// Fails if there is no such file, or it cannot be read.
+    fn read(&self, path: &Path) -> Result<Vec<u8>, AdapterError>;
+
+    /// Reads a file that must be text.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it cannot be read, or is not in UTF-8.
+    fn read_text(&self, path: &Path) -> Result<String, AdapterError> {
+        String::from_utf8(self.read(path)?)
+            .map_err(|_| format!("{}: {NOT_TEXT}", path.display()).into())
+    }
 
     /// Lists the names of the files and folders in a folder, exactly as they are spelled. There
     /// are none if the folder does not exist or cannot be read. An empty path means the current
@@ -58,7 +81,7 @@ pub trait Files: fmt::Debug + Sync {
 pub struct NoFiles;
 
 impl Files for NoFiles {
-    fn read(&self, path: &Path) -> Result<String, AdapterError> {
+    fn read(&self, path: &Path) -> Result<Vec<u8>, AdapterError> {
         Err(format!("{}: there are no other files", path.display()).into())
     }
 

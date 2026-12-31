@@ -28,6 +28,7 @@ the old one, whose status then becomes "Replaced by ADR n".
 | [20](0020-libraries-from-source.md) | Programs have several files, and libraries are compiled from source | Accepted |
 | [21](0021-goroutines.md) | Goroutines are fibers with stacks of a fixed size | Accepted |
 | [22](0022-java-projects.md) | Java projects run by their folder, and are supported in steps up to databases and HTTP | Proposed |
+| [23](0023-java-bytecode.md) | The Java frontend also reads bytecode | Accepted |
 
 "Proposed" decisions are implemented, but the project owner has not confirmed them.
 

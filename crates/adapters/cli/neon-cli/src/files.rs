@@ -40,13 +40,14 @@ impl Disk {
 }
 
 impl Files for Disk {
-    fn read(&self, path: &Path) -> Result<String, AdapterError> {
+    fn read(&self, path: &Path) -> Result<Vec<u8>, AdapterError> {
         let describe = |problem: &str| format!("{}: {problem}", path.display());
         let Some((archive, name)) = self.archive(path) else {
-            return fs::read_to_string(path).map_err(|error| describe(&error.to_string()).into());
+            return fs::read(path).map_err(|error| describe(&error.to_string()).into());
         };
-        let contents = archive?.read(&name).map_err(describe)?;
-        String::from_utf8(contents).map_err(|_| describe("the file is not in UTF-8").into())
+        archive?
+            .read(&name)
+            .map_err(|problem| describe(problem).into())
     }
 
     fn list(&self, folder: &Path) -> Vec<String> {
@@ -113,8 +114,12 @@ mod tests {
         let disk = Disk::default();
         assert_eq!(disk.list(&jar), ["C", "a"]);
         assert_eq!(disk.list(&jar.join("a")), ["B.java"]);
-        assert_eq!(disk.read(&jar.join("a").join("B.java")).unwrap(), "class B");
-        let message = |path: PathBuf| disk.read(&path).unwrap_err().to_string();
+        assert_eq!(
+            disk.read(&jar.join("a").join("B.java")).unwrap(),
+            b"class B"
+        );
+        assert_eq!(disk.read(&jar.join("C")).unwrap(), b"\xff");
+        let message = |path: PathBuf| disk.read_text(&path).unwrap_err().to_string();
         assert!(message(jar.join("C")).ends_with("C: the file is not in UTF-8"));
         assert!(message(damaged.join("C")).ends_with("damaged.jar: the archive is damaged"));
         assert!(disk.list(&damaged).is_empty());

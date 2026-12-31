@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use neon_compiler::ports::{FrontendError, Source};
 
 use crate::ast::{self, Import};
+use crate::bytecode;
 use crate::error::{JavaError, LIBRARY_FILE, Position};
 use crate::lexer::{self, Token, TokenKind};
 use crate::parser::{self, Origin};
@@ -66,7 +67,14 @@ impl Files {
             LoadError::Unreadable(message) => return FrontendError::Invalid(message),
         };
         let file = match error.file {
-            0 => None,
+            // In an archive, the class says more than the archive.
+            0 if !self
+                .paths
+                .first()
+                .is_some_and(|path| bytecode::is_class(path)) =>
+            {
+                None
+            }
             LIBRARY_FILE => Some(LIBRARY_PATH.into()),
             number => self.paths.get(number as usize).cloned(),
         };
@@ -86,7 +94,12 @@ impl Files {
 
     /// Reads and parses the program that begins with a file.
     pub(crate) fn load(&mut self, source: &Source<'_>) -> Result<(), LoadError> {
-        let (file, mentioned) = self.parse(source.path, source.text, Origin::Program)?;
+        if bytecode::is_archive(source.path) {
+            return self.load_archive(source);
+        }
+        let text = source.text();
+        let text = text.map_err(|error| LoadError::Unreadable(error.to_string().trim().into()))?;
+        let (file, mentioned) = self.parse(source.path, text, Origin::Program)?;
         let absolute = source.files.absolute(source.path);
         let root = root(source.path, &absolute, &file.package);
         let file_depth = file.package.len() + 1;
@@ -110,7 +123,7 @@ impl Files {
                 }
                 let (path, origin) = loader.path(&key.0, &key.1);
                 let start = file_start(self.parsed.len());
-                let result = match source.files.read(&path) {
+                let result = match source.files.read_text(&path) {
                     Ok(text) => {
                         let result = self.parse(&path, &text, origin);
                         result.and_then(|(file, mentioned)| {
@@ -156,7 +169,7 @@ impl Files {
 }
 
 /// Stands for a file of a dependency that cannot be used.
-fn unusable((package, class): ClassName, error: JavaError) -> ast::File {
+pub(crate) fn unusable((package, class): ClassName, error: JavaError) -> ast::File {
     ast::File {
         package,
         imports: Vec::new(),
@@ -164,6 +177,7 @@ fn unusable((package, class): ClassName, error: JavaError) -> ast::File {
         annotations: Vec::new(),
         is_dependency: true,
         failure: Some((class, error)),
+        trace_name: None,
     }
 }
 

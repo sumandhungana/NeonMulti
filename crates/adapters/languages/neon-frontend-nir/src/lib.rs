@@ -20,8 +20,9 @@ impl Frontend for Nir {
     }
 
     fn compile(&self, source: &Source<'_>, tracer: &Tracer<'_>) -> Result<Module, FrontendError> {
+        let text = source.text()?;
         let module = tracer
-            .stage("parse", || neon_nir::parse_module(source.text))
+            .stage("parse", || neon_nir::parse_module(text))
             .map_err(|error| FrontendError::At {
                 file: None,
                 line: error.line,

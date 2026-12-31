@@ -28,8 +28,11 @@ fn normal(path: &Path) -> String {
 }
 
 impl Files for Memory {
-    fn read(&self, path: &Path) -> Result<String, AdapterError> {
-        let text = self.0.get(&normal(path)).cloned();
+    fn read(&self, path: &Path) -> Result<Vec<u8>, AdapterError> {
+        let text = self
+            .0
+            .get(&normal(path))
+            .map(|text| text.clone().into_bytes());
         text.ok_or_else(|| format!("{}: missing", normal(path)).into())
     }
 
@@ -57,7 +60,7 @@ fn compile(text: &str) -> Result<Module, String> {
     let first = first.expect("the first line names a file");
     let source = Source {
         path: Path::new(first),
-        text: &files.0[first],
+        contents: files.0[first].as_bytes(),
         files: &files,
     };
     let module = Java

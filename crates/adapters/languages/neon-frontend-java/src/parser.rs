@@ -298,6 +298,7 @@ impl Parser {
             annotations: std::mem::take(&mut self.annotations),
             is_dependency: self.origin == Origin::Dependency,
             failure: None,
+            trace_name: None,
         })
     }
 

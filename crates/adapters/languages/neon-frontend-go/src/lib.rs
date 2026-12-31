@@ -55,10 +55,9 @@ impl Frontend for Go {
             column: error.column as usize,
             message: error.description(),
         };
+        let text = source.text()?;
         let file = tracer
-            .stage("parse", || {
-                parser::parse(lexer::tokenize(source.text, false)?)
-            })
+            .stage("parse", || parser::parse(lexer::tokenize(text, false)?))
             .map_err(at)?;
         let path = source.path.to_string_lossy();
         let program = tracer

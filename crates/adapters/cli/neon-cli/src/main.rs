@@ -30,9 +30,9 @@ Usage:
   neon fetch [PATH]                Download the libraries that a project names to
                                    its folder libs, as source code
 
-PATH is a source file, whose extension decides on the language, or a Java
-project: a folder, a pom.xml, a build.gradle or a build.gradle.kts. Without
-PATH, it is the current folder.
+PATH is a source file, whose extension decides on the language, a Java program
+as a .jar file, or a Java project: a folder, a pom.xml, a build.gradle or a
+build.gradle.kts. Without PATH, it is the current folder.
 
 Options:
   --trace          Show the language and each stage while compiling; goes before
@@ -134,11 +134,10 @@ fn compile<T, E: Into<AdapterError>>(
         observer,
     };
     compiler.frontend_for(path)?;
-    let text =
-        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let contents = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let source = Source {
         path,
-        text: &text,
+        contents: &contents,
         files: &files::Disk::default(),
     };
     compile(&compiler, &source).map_err(Into::into)

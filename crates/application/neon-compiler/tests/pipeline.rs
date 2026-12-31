@@ -23,7 +23,7 @@ impl Frontend for Toy {
     }
 
     fn compile(&self, source: &Source<'_>, tracer: &Tracer<'_>) -> Result<Module, FrontendError> {
-        tracer.stage("read", || match source.text {
+        tracer.stage("read", || match source.text()? {
             "error" => Err(FrontendError::At {
                 file: None,
                 line: 1,
@@ -99,7 +99,7 @@ fn build(path: &str, text: &str) -> (Result<(), CompileError>, Vec<String>) {
     .build(
         &Source {
             path: Path::new(path),
-            text,
+            contents: text.as_bytes(),
             files: &NoFiles,
         },
         Path::new("out"),

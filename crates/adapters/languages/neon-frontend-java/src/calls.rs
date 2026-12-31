@@ -917,7 +917,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Calls exactly the given method on an object. The arguments have the types of the
     /// parameters `declared`, which may belong to a method that it overrides.
-    fn direct_call(
+    pub(crate) fn direct_call(
         &mut self,
         method: (ClassIndex, usize),
         object: hir::Expression,
@@ -1386,7 +1386,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Converts a reference to a subtype, throwing if the object does not have it.
-    fn checked_cast(
+    pub(crate) fn checked_cast(
         &mut self,
         value: hir::Expression,
         from: JavaType,

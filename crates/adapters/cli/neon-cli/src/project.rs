@@ -170,7 +170,7 @@ fn find_starts(
             && let Ok(text) = fs::read_to_string(&path)
             && frontend.can_start(&Source {
                 path: &path,
-                text: &text,
+                contents: text.as_bytes(),
                 files: &NoFiles,
             })
         {

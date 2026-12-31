@@ -1,5 +1,8 @@
 //! The abstract syntax tree.
 
+use std::sync::Arc;
+
+use crate::bytecode::Code;
 use crate::error::{JavaError, Position};
 use crate::types::JavaType;
 
@@ -17,6 +20,8 @@ pub(crate) struct File {
     pub(crate) is_dependency: bool,
     /// Why nothing in the file can be used, and the class that it is for.
     pub(crate) failure: Option<(String, JavaError)>,
+    /// The name for stack traces, if it is not that of the file itself.
+    pub(crate) trace_name: Option<String>,
 }
 
 /// An `import`, which makes a class or, with `static`, members of one visible by their names.
@@ -77,6 +82,8 @@ pub(crate) enum BaseType {
     Basic(JavaType),
     /// Names separated by dots.
     Class(Vec<String>),
+    /// The name of a class in bytecode, such as `java/util/Map$Entry`.
+    Compiled(String),
 }
 
 #[derive(Debug)]
@@ -294,6 +301,8 @@ pub(crate) enum StatementKind {
     Try(Box<Try>),
     /// `assert condition : message`
     Assert(Expression, Option<Expression>),
+    /// The whole body of a method in bytecode.
+    Compiled(Arc<Code>),
 }
 
 /// A `try` with at least one `catch` or a `finally`.

@@ -200,6 +200,19 @@ when the program calls it.
 Libraries that need reflection do not work. The license of
 a library applies to executables that contain it.
 
+### Programs in archives
+
+`neon run app.jar` compiles the classes in an archive that names its `Main-Class`, without any source
+code. No JDK is needed for that, only to create the archive. Class files up to Java 21 can be read.
+
+This is the first step (B1) of [ADR 23](adr/0023-java-bytecode.md). So far, it covers static methods
+and fields, the initialization of classes, all primitive types, branches, loops and `switch`, strings
+with their methods, and other static methods of the library. **Creating objects, arrays, `try`,
+lambda expressions, and text joined with `+` are not supported yet,** so most programs do not run.
+
+Something unsupported in what the main class runs is an error, with the class and line. In other
+classes, it throws an `Error` when it runs, as in libraries.
+
 ### Finding mistakes with threads
 
 With the environment variable `NEON_TURNS` set to a number, that number decides when threads
@@ -311,6 +324,8 @@ The program also ends with a message if all threads wait for each other.
 | J8f | Databases: `java.sql` | J8d, and a decision on drivers |
 | J8g | Sockets and a small HTTP server | J8d |
 | J8h | Projects of several modules, version catalogs | J8a |
+| B1 (done) | Programs in archives with compiled classes: static methods, numbers, strings, branches and loops | L3 |
+| B2 to B5 | Objects, arrays, exceptions, lambda expressions, libraries without sources | See [ADR 23](adr/0023-java-bytecode.md) |
 
 [ADR 22](adr/0022-java-projects.md) explains J8. Programs of several files and libraries have their steps in
 [ADR 20](adr/0020-libraries-from-source.md), all of which are done for Java. The garbage

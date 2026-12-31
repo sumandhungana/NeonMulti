@@ -5,6 +5,7 @@
 //! assignments within `&&`, `||` and `?:` count only if they always happen.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use neon_abi::runtime;
@@ -60,6 +61,15 @@ pub(crate) fn check(
     let library = PARSED.as_ref().map_err(Clone::clone)?;
     let mut classes = Classes::new(program, library)?;
     classes.paths = paths.to_vec();
+    // Stack traces name the files that compiled classes came from.
+    let traced = |(path, file): (&String, &ast::File)| match &file.trace_name {
+        Some(name) => Path::new(path)
+            .with_file_name(name)
+            .to_string_lossy()
+            .into_owned(),
+        None => path.clone(),
+    };
+    let paths: Vec<String> = paths.iter().zip(program).map(traced).collect();
 
     // Some rules concern fields that no code may use.
     for index in (0..classes.list.len()).map(ClassIndex) {
@@ -73,7 +83,7 @@ pub(crate) fn check(
     }
     let first = program.first().and_then(|file| file.classes.first());
     let name = first.map_or("empty", |class| &class.name);
-    let program = assemble(&classes, name, paths)?;
+    let program = assemble(&classes, name, &paths)?;
     Ok((program, classes.unsupported.take()))
 }
 
@@ -144,7 +154,7 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
             classes.failure.take();
             // In libraries that the program uses, not everything has to be supported.
             let or_failing = |result: Result<hir::Function>| match result {
-                Err(error) if classes.is_dependency(class) => {
+                Err(error) if classes.is_tolerant(class) => {
                     let checker = MethodChecker::new(classes, class);
                     checker.failing(code, index, &error).ok_or(error)
                 }

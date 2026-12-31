@@ -768,6 +768,24 @@ fn projects_run_by_their_folder_or_build_file() {
     }
 }
 
+/// The archive contains compiled classes. `build.sh` next to it created it, and saved what `java`
+/// printed.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn archives_with_compiled_classes_run() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/bytecode");
+    let expected = |name: &str| fs::read(project.join(name)).expect("output exists");
+    for setting in ["NEON_GC_CHECK", "NEON_GC_INTERVAL"] {
+        let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
+            .args(["run", "calc.jar"])
+            .current_dir(&project)
+            .env(setting, "1"));
+        assert_eq!(text(&output.stderr), text(&expected("expected.err")));
+        assert_eq!(text(&output.stdout), text(&expected("expected.out")));
+        assert_eq!(output.status.code(), Some(1));
+    }
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn division_by_zero_traps_in_nir() {

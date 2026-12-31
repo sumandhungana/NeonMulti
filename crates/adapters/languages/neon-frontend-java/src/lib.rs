@@ -5,8 +5,11 @@
 //! structured control flow, exceptions, `Math` and the wrapper classes, and
 //! `System.out.print` and `println`, including text joined with `+`. Everything else is
 //! reported as an error, never compiled to something approximate.
+//!
+//! Programs can also be archives with compiled classes. Of those, less is supported so far.
 
 mod ast;
+mod bytecode;
 mod calls;
 mod check;
 mod classes;
@@ -42,12 +45,13 @@ impl Frontend for Java {
     fn language(&self) -> Language {
         Language {
             name: "Java",
-            extensions: &["java"],
+            extensions: &["java", "jar"],
         }
     }
 
     fn can_start(&self, source: &Source<'_>) -> bool {
-        files::has_main(source.text)
+        // A project can contain archives, but they are not part of its source code.
+        !bytecode::is_archive(source.path) && source.text().is_ok_and(files::has_main)
     }
 
     fn compile(
@@ -86,7 +90,7 @@ impl Frontend for Java {
 pub fn compile(path: &str, source: &str) -> Result<neon_hir::Program, JavaError> {
     let source = Source {
         path: Path::new(path),
-        text: source,
+        contents: source.as_bytes(),
         files: &NoFiles,
     };
     let mut files = Files::default();
