@@ -64,7 +64,8 @@ Imports from outside of `java` were removed first.
    `pom.xml`, including those of the libraries, and writes sources to `libs` and their
    checksums to a file that belongs into version control. `run` and `build` never use the
    network, and no code from a library runs during compilation.
-7. **Maven's plugins and Gradle's build files are not supported.** Both are programs that need a
+7. **Maven's plugins and Gradle's build files are not supported.** ([ADR 22](0022-java-projects.md)
+   now reads what Gradle's files usually say, without running them.) Both are programs that need a
    JVM. Projects that use Gradle can list their dependencies in a small `pom.xml`, since their
    libraries come from the same repositories.
 8. **Reflection stays unsupported.** Annotations are read and ignored, unless they have a

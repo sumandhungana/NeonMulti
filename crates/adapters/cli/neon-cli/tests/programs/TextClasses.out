@@ -1,0 +1,81 @@
+banana 6 3 string banana false 609 true
+an|true|true
+aeiou 5 5 sequence 5 false 531 true
+ei|false|false
+xyz 3 0 sequence 3 false 363 true
+yz|false|false
+abcdefghij 10 3 sequence 10 false 1015 false
+bc|false|false
+ 0 0 string  true 0 true
+-2 1
+a-bc-null-d
+x/yp,q
+a--b--c ?XbX
+[a, b]ab+fgh
+true [true, false]
+<a;bcd> 7
+16 34 18
+()01de23456789abcdefgbcnullxynu 49 5 30
+java.lang.IndexOutOfBoundsException: Range [2, 5) out of bounds for length 3
+java.lang.StringIndexOutOfBoundsException: Index 3 out of bounds for length 3
+java.lang.StringIndexOutOfBoundsException: Index -1 out of bounds for length 3
+java.lang.StringIndexOutOfBoundsException: Range [9, 3) out of bounds for length 3
+1c21.52.5truesnullqrt 21 9 20 22
+rEPLACEDzqll zqll PLA rEP rEPLACEDzqll!
+-1 false
+> 1a 22b$ 333c end
+true [a, c, d]
+abcdef12! 9
+printed 1
+UTF-8 68 c3 a9 6c 6c 6f 20 e2 82 ac 20 f0 9f 98 80 20 3f 78 18 13 -536780605 false 0
+US-ASCII 68 3f 6c 6c 6f 20 3f 20 3f 20 3f 78 12 12 1964571319 false 0
+ISO-8859-1 68 e9 6c 6c 6f 20 3f 20 3f 20 3f 78 12 12 1425518305 false 0
+UTF-16 fe ff 0 68 0 e9 0 6c 0 6c 0 6f 0 20 20 ac 0 20 d8 3d de 0 0 20 ff fd 0 78 28 13 -534751035 false 0
+UTF-16BE 0 68 0 e9 0 6c 0 6c 0 6f 0 20 20 ac 0 20 d8 3d de 0 0 20 ff fd 0 78 26 13 -534751035 false 0
+UTF-16LE 68 0 e9 0 6c 0 6c 0 6f 0 20 0 ac 20 20 0 3d d8 0 de 20 0 fd ff 78 0 26 13 -534751035 false 0
+18 abcBCBCA
+UTF-8
+java.lang.StringIndexOutOfBoundsException: Range [2, 2 + 2) out of bounds for length 3
+UTF-8 6059887247252392831
+US-ASCII 4369908331286444700
+UTF-16 4262533725683697201
+UTF-16BE 3252092557825418278
+UTF-16LE 3595711987545559045
+   
+YQ== YQ YQ== a
+YWI= YWI YWI= ab
+YWJj YWJj YWJj abc
+aGVsbG8sIHdvcmxkPz4= aGVsbG8sIHdvcmxkPz4 aGVsbG8sIHdvcmxkPz4= hello, world?>
+KlBrb3SuxgruhbXAzvprjqqcBXGbvZcNYJFPvr8cq+cCav4uQ/5rGTikjP5rAFIUzarJYzwdxf8m|0DgdXwmOnacD+wuA5F3kCiHMSp1hdXfdo+1J3TdD1syGOQ7nAKXTZHVEuA==
+true true
+java.lang.IllegalArgumentException: Input byte[] should at least have 2 bytes for base64 bytes
+java.lang.IllegalArgumentException: Last unit does not have enough valid bits
+java.lang.IllegalArgumentException: Input byte array has wrong 4-byte ending unit
+java.lang.IllegalArgumentException: Input byte array has wrong 4-byte ending unit
+java.lang.IllegalArgumentException: Illegal base64 character 2a
+69 b7 no exception
+java.lang.IllegalArgumentException: Input byte array has incorrect ending byte at 4
+java.lang.IllegalArgumentException: Input byte array has incorrect ending byte at 5
+java.lang.IllegalArgumentException: Input byte array has wrong 4-byte ending unit
+java.lang.IllegalArgumentException: Input byte array has wrong 4-byte ending unit
+java.lang.IllegalArgumentException: Input byte array has wrong 4-byte ending unit
+java.lang.IllegalArgumentException: Input byte array has wrong 4-byte ending unit
+61 62 63 64 no exception
+61 62 63 64 no exception
+java.lang.IllegalArgumentException: Last unit does not have enough valid bits
+java.lang.IllegalArgumentException: Last unit does not have enough valid bits
+61 no exception
+61 no exception
+java.lang.IllegalArgumentException: Illegal base64 character 2d
+no exception
+java.lang.IllegalArgumentException: Illegal base64 character 20
+61 no exception
+12345678-9abc-def0-8edc-ba9876543210 1879048192 13 2 true 00000001-0002-0003-0004-000000000005
+4 2 36 true false 1 -1
+java.lang.IllegalArgumentException: Invalid UUID string: x
+java.lang.IllegalArgumentException: Invalid UUID string: 1-2-3-4
+java.lang.IllegalArgumentException: Invalid UUID string: 1-2-3-4-5-6
+java.lang.NumberFormatException: Error at index 0 in: "g"
+java.lang.IllegalArgumentException: UUID string too large
+java.lang.NumberFormatException: Error at index 0 in: "g0000000"
+true

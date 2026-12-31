@@ -97,6 +97,12 @@ pub(crate) struct Class {
     pub(crate) is_interface: bool,
     pub(crate) is_abstract: bool,
     pub(crate) is_final: bool,
+    /// Whether only some classes may extend it.
+    pub(crate) is_sealed: bool,
+    /// Whether it is `non-sealed`.
+    pub(crate) is_open: bool,
+    /// The classes after `permits`. Without any, a sealed class permits those in its file.
+    pub(crate) permits: Vec<TypeName>,
     pub(crate) superclass: Option<TypeName>,
     pub(crate) interfaces: Vec<TypeName>,
     pub(crate) fields: Vec<Field>,
@@ -286,6 +292,8 @@ pub(crate) enum StatementKind {
     Return(Option<Expression>),
     Throw(Expression),
     Try(Box<Try>),
+    /// `assert condition : message`
+    Assert(Expression, Option<Expression>),
 }
 
 /// A `try` with at least one `catch` or a `finally`.
@@ -354,6 +362,9 @@ pub(crate) struct Switch {
 pub(crate) struct Case {
     pub(crate) position: Position,
     pub(crate) labels: Vec<Expression>,
+    pub(crate) patterns: Vec<Pattern>,
+    /// The condition after `when`.
+    pub(crate) guard: Option<Expression>,
     pub(crate) is_default: bool,
     pub(crate) body: Vec<Statement>,
 }
@@ -434,11 +445,10 @@ pub(crate) enum ExpressionKind {
     },
     Cast(TypeName, Box<Expression>),
     Conditional(Box<Expression>, Box<Expression>, Box<Expression>),
-    /// `value instanceof Type`, perhaps with a variable for the converted value.
+    /// `value instanceof pattern`.
     InstanceOf {
         value: Box<Expression>,
-        ty: TypeName,
-        binding: Option<Binding>,
+        pattern: Pattern,
     },
     /// `super.name(...)`.
     SuperCall {
@@ -493,6 +503,23 @@ pub(crate) enum Qualifier {
     Expression(Expression),
     Type(TypeName),
     Super,
+}
+
+/// What a value is compared to, and the variables for its parts.
+#[derive(Debug)]
+pub(crate) enum Pattern {
+    /// A type, perhaps with a variable for the converted value. Without a type, within records
+    /// only, everything matches.
+    Type {
+        ty: Option<TypeName>,
+        binding: Option<Binding>,
+    },
+    /// A record whose components match patterns.
+    Record {
+        position: Position,
+        ty: TypeName,
+        components: Vec<Pattern>,
+    },
 }
 
 #[derive(Debug)]

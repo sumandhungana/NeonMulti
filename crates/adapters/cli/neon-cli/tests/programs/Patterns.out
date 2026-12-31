@@ -1,0 +1,40 @@
+20.0
+ok 5, bad 4
+4 -1 -1
+leaf 7
+open
+more
+nothing
+teen 15
+int 6
+empty
+text 3
+red
+color 2
+array 3
+other
+nested pPair[left=1, right=c]
+pair nullnull
+pair 12
+1/null/p/1c
+from null Pair[left=p, right=Pair[left=1, right=c]]
+line
+GREEN circle 1.0
+null other
+null other
+red or blue, green, no color
+9
+one two 
+two 
+many 3
+negative -4
+rgb
+true false false
+one1
+captured
+captured!
+no match null
+null
+1 -2
+0
+10

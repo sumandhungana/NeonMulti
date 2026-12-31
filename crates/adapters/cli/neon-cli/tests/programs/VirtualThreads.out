@@ -1,0 +1,15 @@
+false
+40425
+true true 5 NEW false
+worker-1 runs
+5 TERMINATED
+java.lang.IllegalArgumentException: 'false' not legal for virtual threads
+java.lang.IllegalArgumentException: null
+java.lang.IllegalArgumentException: 'start' is negative
+[]
+platform
+pfalsetrue3
+f0f1
+false false
+0 true true 13
+rejected

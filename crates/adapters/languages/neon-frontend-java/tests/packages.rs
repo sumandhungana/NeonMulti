@@ -363,7 +363,7 @@ const PARTLY_SUPPORTED: &str = "import java.util.concurrent.Phaser; import org.a
 @Absent(value = {1, 2}, name = \"}\")
 public class L {
     public static int good() { return 1; }
-    public static int pattern(Object o) { return o instanceof Point(int a, int b) ? a : 0; }
+    public static int pattern(Object o) { a: { break a; } return 0; }
     public static int unknown(Phaser p) { return 1; }
     public static int unknown(@Absent String p) { return 2; }
     public static Phaser result() { return null; }
@@ -401,7 +401,7 @@ fn only_what_is_used_of_a_library_must_be_supported() {
     for (main, message) in [
         (
             "class M {\n int x = L.pattern(1); }",
-            "6:68: not supported yet: record patterns (needed by M.java:3)",
+            "6:43: not supported yet: labels on statements other than loops (needed by M.java:3)",
         ),
         (
             "class M { int x = L.unknown(null, 1); }",
@@ -503,12 +503,12 @@ fn libraries_are_found_in_their_folders() {
 
     for (source, message) in [
         (
-            "== M.java\nclass M { x.L l; }\n== libs/x/x/L.java\npackage x; public sealed class L { }",
-            "libs/x/x/L.java:1:19: not supported yet: sealed classes (needed by M.java:1)",
+            "== M.java\nclass M { x.L l; }\n== libs/x/x/L.java\npackage x; public class L { <A> L(A a) { } }",
+            "libs/x/x/L.java:1:29: not supported yet: generic constructors (needed by M.java:1)",
         ),
         (
-            "== M.java\nimport x.L; class M { L l; }\n== libs/x/x/L.java\npackage x; public sealed class L { }",
-            "libs/x/x/L.java:1:19: not supported yet: sealed classes (needed by M.java:1)",
+            "== M.java\nimport x.L; class M { L l; }\n== libs/x/x/L.java\npackage x; public class L { <A> L(A a) { } }",
+            "libs/x/x/L.java:1:29: not supported yet: generic constructors (needed by M.java:1)",
         ),
         (
             "== M.java\nimport x.L; class M { }\n== libs/x-1.0.jar\n-",

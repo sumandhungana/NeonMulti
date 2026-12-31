@@ -446,6 +446,9 @@ class Executors {
     static ScheduledExecutorService newSingleThreadScheduledExecutor() { return new ScheduledThreadPoolExecutor(1); }
     static ScheduledExecutorService newSingleThreadScheduledExecutor(ThreadFactory factory) { return new ScheduledThreadPoolExecutor(1, factory); }
 
+    static ExecutorService newVirtualThreadPerTaskExecutor() { return new $TaskExecutor(Thread.ofVirtual().factory()); }
+    static ExecutorService newThreadPerTaskExecutor(ThreadFactory factory) { return new $TaskExecutor(factory); }
+
     static ThreadFactory defaultThreadFactory() {
         String prefix = "pool-" + ++$pools + "-thread-";
         int[] count = new int[1];
@@ -464,6 +467,55 @@ class Executors {
         };
     }
     static Callable<Object> callable(Runnable task) { return Executors.<Object>callable(task, null); }
+}
+
+// Starts a thread for each task.
+class $TaskExecutor extends AbstractExecutorService {
+    private final ThreadFactory factory;
+    private final Set<Thread> threads = new HashSet<Thread>();
+    private boolean isShutdown;
+
+    $TaskExecutor(ThreadFactory factory) { this.factory = Objects.requireNonNull(factory); }
+    public void execute(Runnable task) {
+        Objects.requireNonNull(task);
+        Thread thread = factory.newThread(() -> {
+            try {
+                task.run();
+            } finally {
+                end(Thread.currentThread());
+            }
+        });
+        if (thread == null) throw new RejectedExecutionException();
+        synchronized (this) {
+            if (isShutdown) throw new RejectedExecutionException();
+            threads.add(thread);
+        }
+        thread.start();
+    }
+    private synchronized void end(Thread thread) {
+        threads.remove(thread);
+        notifyAll();
+    }
+    public synchronized void shutdown() {
+        isShutdown = true;
+        notifyAll();
+    }
+    public synchronized List<Runnable> shutdownNow() {
+        shutdown();
+        for (Thread thread : threads) thread.interrupt();
+        return new ArrayList<Runnable>();
+    }
+    public synchronized boolean isShutdown() { return isShutdown; }
+    public synchronized boolean isTerminated() { return isShutdown && threads.isEmpty(); }
+    public synchronized boolean awaitTermination(long limit, TimeUnit unit) throws InterruptedException {
+        long end = System.nanoTime() + unit.toNanos(limit);
+        while (!isTerminated()) {
+            long left = end - System.nanoTime();
+            if (left <= 0) return false;
+            wait(left / 1000000 + 1);
+        }
+        return true;
+    }
 }
 
 interface Delayed extends Comparable<Delayed> { long getDelay(TimeUnit unit); }

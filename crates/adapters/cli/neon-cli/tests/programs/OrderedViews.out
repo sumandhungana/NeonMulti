@@ -1,0 +1,34 @@
+{20=v2, 30=v3, 40=v4, 50=v5} 4false 20=v250=v530,40,40,50,v4true[20, 30, 40, 50][50, 40, 30, 20][v2, v3, v4, v5]
+{90=v9, 80=v8, 70=v7, 60=v6, 50=v5, 40=v4, 30=v3} 7false 90=v930=v360,50,50,40,v5true[90, 80, 70, 60, 50, 40, 30][30, 40, 50, 60, 70, 80, 90][v9, v8, v7, v6, v5, v4, v3]
+{0=v0, 10=v1} {80=v8, 90=v9} {20=v2, 30=v3}
+{50=v5, 55=new, 70=v7, 80=v8, 90=v9} 50 90 null
+java.lang.IllegalArgumentException: key out of range
+java.lang.IllegalArgumentException: fromKey > toKey
+java.lang.IllegalArgumentException: toKey out of range
+java.lang.IllegalArgumentException: fromKey out of range
+java.util.NoSuchElementException: null
+java.util.ConcurrentModificationException: null
+{10=v1, 20=v2, 30=v3, 40=v4} {40=v4, 30=v3, 20=v2, 10=v1} [40, 30, 20, 10]
+[apple, fig] [pear, plum] [fig, kiwi] [plum, pear, kiwi, fig, apple] plumappleplum
+[kiwi, fig, banana, apple] figkiwikiwiapple [banana, fig, pear, plum]falseplum
+java.lang.IllegalArgumentException: key out of range
+[6, 3, 4, 4] bananafig
+[plum, pear, fig, banana] {40=v4, 30=v3, 20=v2, 10=v1}
+views 8732017457372586703
+lists 6406926229266885489
+[2, 1, 3] 322 [4, 2, 6][2, 1]truetrue
+java.util.NoSuchElementException: null
+java.lang.UnsupportedOperationException: null
+java.lang.UnsupportedOperationException: null
+java.lang.IndexOutOfBoundsException: Index 3 out of bounds for length 3
+java.util.ConcurrentModificationException: null
+[0, 1, 2, 3, 4, 5] [5, 4, 3, 2, 1, 0] 5004 [1, 2, 3, 4]truetrue[1, 2, 4]
+[0, 1, 2, 3] [3, 2, 1, 0]33[0, 1, 2]
+{three=33, zero=0, two=3, four=4, one=11} three=33one=11{one=11, four=4, two=3, zero=0, three=33}[11, 4, 3, 0, 33]three
+{three=33, zero=0, two=3, four=4, one=11, five=5, six=6} three=33six=6five=5{zero=0, two=3, four=4, one=11}true
+java.lang.UnsupportedOperationException: not supported
+java.util.ConcurrentModificationException: null
+[1, 7, 6, 5, 9] [9, 5, 6, 7, 1]1919true[7, 6, 5]
+[5, 6, 7] null
+java.util.NoSuchElementException: null
+java.lang.UnsupportedOperationException: null

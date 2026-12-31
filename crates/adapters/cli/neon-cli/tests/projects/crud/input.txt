@@ -1,0 +1,11 @@
+add ann a@x
+add bob b@x
+get 1
+set 1 anna
+find an
+del 2
+get 2
+del 2
+add cy c@x
+find y
+help

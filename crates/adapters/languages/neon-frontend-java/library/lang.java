@@ -410,6 +410,25 @@ class $Cache {
 
 interface Comparable<T> { int compareTo(T other); }
 
+// `String` implements this and `Comparable`, which the compiler knows.
+interface CharSequence {
+    int length();
+    char charAt(int index);
+    CharSequence subSequence(int start, int end);
+    String toString();
+    default boolean isEmpty() { return length() == 0; }
+    default IntStream chars() {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < length(); i++) text.append(charAt(i));
+        return text.toString().chars();
+    }
+    static int compare(CharSequence a, CharSequence b) {
+        int length = Math.min(Objects.requireNonNull(a).length(), Objects.requireNonNull(b).length());
+        for (int i = 0; i < length; i++) if (a.charAt(i) != b.charAt(i)) return a.charAt(i) - b.charAt(i);
+        return a.length() - b.length();
+    }
+}
+
 // There is one object for each class that a program asks for.
 final class Class<T> {
     // Created when needed, since the compiler adds calls that do not initialize this class.
@@ -446,6 +465,12 @@ final class Class<T> {
         return end >= 0 ? element.substring(0, end) : isPrimitive() || isArray() && $dimensions() == name.length() - 1 ? "java.lang" : "";
     }
     public boolean isInterface() { return isInterface; }
+    public boolean isEnum() { return $Type.enum_constants(name) != null; }
+    // Null unless this is an enum.
+    @SuppressWarnings("unchecked")
+    public T[] getEnumConstants() { return (T[]) $Type.enum_constants(name); }
+    @SuppressWarnings("unchecked")
+    static <T> Class<T> $enclosing(String name) { return (Class<T>) $of(name.substring(0, name.lastIndexOf('$')), false); }
     public boolean isArray() { return name.startsWith("["); }
     public boolean isPrimitive() {
         switch (name) {
@@ -513,6 +538,7 @@ class $Type {
     // Creates an array of the same type as another one.
     static native Object[] new_like(Object[] array, int length);
     static native int has_room(int length, int elementSize);
+    static native Object[] enum_constants(String name);
 }
 
 // The superclass of all enums. The compiler assigns the fields before it calls the
@@ -527,6 +553,12 @@ abstract class Enum<E extends Enum<E>> implements Comparable<E> {
     public final boolean equals(Object other) { return this == other; }
     public final int hashCode() { return super.hashCode(); }
     public final int compareTo(E other) { return ordinal - ((Enum) other).ordinal; }
+    // Constants with a body have a class of their own.
+    @SuppressWarnings("unchecked")
+    public final Class<E> getDeclaringClass() {
+        Class<?> own = getClass();
+        return own.isEnum() ? (Class<E>) (Object) own : Class.<E>$enclosing(own.getName());
+    }
 
     // Ends `valueOf` for a name that no constant has.
     static void $missing(String name, String type) {
@@ -677,15 +709,15 @@ class String {
     static String valueOf(Object a) { return "" + a; }
     static String format(String format, Object... arguments) { return $Format.format(format, arguments); }
     static String copyValueOf(char[] a) { return valueOf(a); }
-    static String join(String separator, String... parts) { return join(separator, Arrays.asList(parts)); }
-    static String join(String separator, Iterable<? extends String> parts) {
+    static String join(CharSequence separator, CharSequence... parts) { return join(separator, Arrays.asList(parts)); }
+    static String join(CharSequence separator, Iterable<? extends CharSequence> parts) {
         Objects.requireNonNull(separator);
         StringBuilder text = new StringBuilder();
         boolean isFirst = true;
-        for (String part : parts) {
+        for (CharSequence part : parts) {
             if (!isFirst) text.append(separator);
             isFirst = false;
-            text.append(part);
+            text.append(String.valueOf(part));
         }
         return text.toString();
     }
@@ -711,6 +743,7 @@ class $Throw {
     static void uncaught(Throwable exception) { fail($Trace.text(exception)); }
 
     static void nullPointer() { throw new NullPointerException(); }
+    static void noMatch() { throw new MatchException(null, null); }
     static void divisionByZero() { throw new ArithmeticException("/ by zero"); }
     static void arrayIndex(int index, int length) {
         throw new ArrayIndexOutOfBoundsException("Index " + index + " out of bounds for length "
@@ -960,6 +993,10 @@ class NumberFormatException extends IllegalArgumentException {
 class ArithmeticException extends RuntimeException {
     public ArithmeticException() { }
     public ArithmeticException(String message) { super(message); }
+}
+
+class MatchException extends RuntimeException {
+    public MatchException(String message, Throwable cause) { super(message, cause); }
 }
 
 class NullPointerException extends RuntimeException {
@@ -1328,7 +1365,21 @@ class $String {
     static boolean endsWith(String text, String other) {
         return startsWith(text, other, units(text) - other.length());
     }
-    static boolean contains(String text, String other) { return indexOf(text, other) >= 0; }
+    static boolean contains(String text, CharSequence other) { return indexOf(text, other.toString()) >= 0; }
+    static boolean contentEquals(String text, CharSequence other) {
+        if (units(text) != other.length()) return false;
+        for (int i = 0; i < units(text); i++) if (unit(text, i) != other.charAt(i)) return false;
+        return true;
+    }
+    static CharSequence subSequence(String text, int start, int end) { return substring(text, start, end); }
+    static String $text(CharSequence text) { return text.toString(); }
+    static String $text(StringBuilder text) { return text.toString(); }
+    static String $text(StringBuffer text) { return text.toString(); }
+    static byte[] getBytes(String text) { return $Bytes.encode(text, 0); }
+    static byte[] getBytes(String text, Charset encoding) { return $Bytes.encode(text, encoding.$kind); }
+    static byte[] getBytes(String text, String encoding) throws UnsupportedEncodingException {
+        return $Bytes.encode(text, $Bytes.kind(encoding));
+    }
 
     static int indexOf(String text, String other) { return indexOf(text, other, 0); }
     static int indexOf(String text, String other, int start) {
@@ -1449,7 +1500,8 @@ class $String {
         }
         return $Text.from_chars(result);
     }
-    static String replace(String text, String from, String to) {
+    static String replace(String text, CharSequence from, CharSequence to) { return $replace(text, from.toString(), to.toString()); }
+    private static String $replace(String text, String from, String to) {
         int count = 0, step = Math.max(from.length(), 1), added = to.length();
         for (int i = indexOf(text, from); i >= 0; i = next(text, from, i + step)) count++;
         if (count == 0) return text;
@@ -1469,13 +1521,17 @@ class $String {
     }
 }
 
-final class StringBuilder implements Appendable {
+final class StringBuilder implements Appendable, CharSequence, Comparable<StringBuilder> {
     private char[] units;
     private int count;
 
     StringBuilder() { this(16); }
     StringBuilder(int capacity) { units = new char[capacity]; }
     StringBuilder(String text) {
+        this(text.length() + 16);
+        append(text);
+    }
+    StringBuilder(CharSequence text) {
         this(text.length() + 16);
         append(text);
     }
@@ -1511,7 +1567,23 @@ final class StringBuilder implements Appendable {
         count += length;
         return this;
     }
-    StringBuilder append(char a) {
+    // Other classes can use this for their own `toString`, so that must not be called.
+    public StringBuilder append(CharSequence text) {
+        if (text == null || text instanceof String || text instanceof StringBuilder || text instanceof StringBuffer) return append("" + text);
+        return append(text, 0, text.length());
+    }
+    StringBuilder append(StringBuffer text) { return append((CharSequence) text); }
+    public StringBuilder append(CharSequence text, int start, int end) {
+        if (text == null) text = "null";
+        if (start < 0 || start > end || end > text.length()) {
+            throw new IndexOutOfBoundsException("Range [" + start + ", " + end
+                    + ") out of bounds for length " + text.length());
+        }
+        reserve(end - start);
+        for (int i = start; i < end; i++) units[count++] = text.charAt(i);
+        return this;
+    }
+    public StringBuilder append(char a) {
         reserve(1);
         units[count++] = a;
         return this;
@@ -1552,6 +1624,8 @@ final class StringBuilder implements Appendable {
         for (int i = 0; i < text.length(); i++) units[offset + i] = $String.unit(text, i);
         return this;
     }
+    StringBuilder insert(int offset, char[] a) { return insert(offset, String.valueOf(a)); }
+    StringBuilder insert(int offset, CharSequence a) { return insert(offset, new StringBuilder().append(a).toString()); }
     StringBuilder insert(int offset, Object a) { return insert(offset, "" + a); }
     StringBuilder insert(int offset, boolean a) { return insert(offset, "" + a); }
     StringBuilder insert(int offset, char a) { return insert(offset, "" + a); }
@@ -1594,10 +1668,19 @@ final class StringBuilder implements Appendable {
         return this;
     }
 
-    int length() { return count; }
-    IntStream chars() { return toString().chars(); }
-    boolean isEmpty() { return count == 0; }
-    char charAt(int index) {
+    public int length() { return count; }
+    int capacity() { return units.length; }
+    void ensureCapacity(int capacity) { if (capacity > units.length) reserve(capacity - count); }
+    void trimToSize() { if (count < units.length) units = $Text.to_chars(toString()); }
+    public IntStream chars() { return toString().chars(); }
+    public boolean isEmpty() { return count == 0; }
+    int codePointAt(int index) {
+        check(index);
+        return toString().codePointAt(index);
+    }
+    void getChars(int start, int end, char[] target, int at) { toString().getChars(start, end, target, at); }
+    public CharSequence subSequence(int start, int end) { return substring(start, end); }
+    public char charAt(int index) {
         check(index);
         return units[index];
     }
@@ -1621,8 +1704,151 @@ final class StringBuilder implements Appendable {
     int indexOf(String text) { return toString().indexOf(text); }
     int indexOf(String text, int start) { return toString().indexOf(text, start); }
     int lastIndexOf(String text) { return toString().lastIndexOf(text); }
-    int compareTo(StringBuilder other) { return toString().compareTo(other.toString()); }
+    int lastIndexOf(String text, int start) { return toString().lastIndexOf(text, start); }
+    public int compareTo(StringBuilder other) { return toString().compareTo(other.toString()); }
     public String toString() { return $Text.from_part(units, 0, count); }
+}
+
+// Like StringBuilder, but threads can share it.
+final class StringBuffer implements Appendable, CharSequence, Comparable<StringBuffer> {
+    private final StringBuilder text;
+
+    StringBuffer() { text = new StringBuilder(); }
+    StringBuffer(int capacity) { text = new StringBuilder(capacity); }
+    StringBuffer(String text) { this.text = new StringBuilder(text); }
+    StringBuffer(CharSequence text) { this.text = new StringBuilder(text); }
+    synchronized StringBuffer append(String a) {
+        text.append(a);
+        return this;
+    }
+    public synchronized StringBuffer append(CharSequence a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(StringBuffer a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(Object a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(char[] a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(boolean a) {
+        text.append(a);
+        return this;
+    }
+    public synchronized StringBuffer append(char a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(int a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(long a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(float a) {
+        text.append(a);
+        return this;
+    }
+    synchronized StringBuffer append(double a) {
+        text.append(a);
+        return this;
+    }
+    public synchronized StringBuffer append(CharSequence a, int start, int end) {
+        text.append(a, start, end);
+        return this;
+    }
+    synchronized StringBuffer append(char[] a, int start, int length) {
+        text.append(a, start, length);
+        return this;
+    }
+    synchronized StringBuffer appendCodePoint(int a) {
+        text.appendCodePoint(a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, String a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, CharSequence a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, Object a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, char[] a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, boolean a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, char a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, int a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, long a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, float a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer insert(int offset, double a) {
+        text.insert(offset, a);
+        return this;
+    }
+    synchronized StringBuffer delete(int start, int end) {
+        text.delete(start, end);
+        return this;
+    }
+    synchronized StringBuffer deleteCharAt(int index) {
+        text.deleteCharAt(index);
+        return this;
+    }
+    synchronized StringBuffer replace(int start, int end, String a) {
+        text.replace(start, end, a);
+        return this;
+    }
+    synchronized StringBuffer reverse() {
+        text.reverse();
+        return this;
+    }
+    public synchronized int length() { return text.length(); }
+    public synchronized boolean isEmpty() { return text.isEmpty(); }
+    public synchronized IntStream chars() { return text.chars(); }
+    public synchronized char charAt(int index) { return text.charAt(index); }
+    synchronized int codePointAt(int index) { return text.codePointAt(index); }
+    synchronized void getChars(int start, int end, char[] target, int at) { text.getChars(start, end, target, at); }
+    synchronized void setCharAt(int index, char c) { text.setCharAt(index, c); }
+    synchronized void setLength(int length) { text.setLength(length); }
+    synchronized int capacity() { return text.capacity(); }
+    synchronized void ensureCapacity(int capacity) { text.ensureCapacity(capacity); }
+    synchronized void trimToSize() { text.trimToSize(); }
+    synchronized String substring(int start) { return text.substring(start); }
+    synchronized String substring(int start, int end) { return text.substring(start, end); }
+    public synchronized CharSequence subSequence(int start, int end) { return text.substring(start, end); }
+    synchronized int indexOf(String a) { return text.indexOf(a); }
+    synchronized int indexOf(String a, int start) { return text.indexOf(a, start); }
+    synchronized int lastIndexOf(String a) { return text.lastIndexOf(a); }
+    synchronized int lastIndexOf(String a, int start) { return text.lastIndexOf(a, start); }
+    public synchronized int compareTo(StringBuffer other) { return toString().compareTo(other.toString()); }
+    public synchronized String toString() { return text.toString(); }
 }
 
 interface Iterable<T> {

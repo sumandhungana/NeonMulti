@@ -246,6 +246,27 @@ fn root(path: &Path, absolute: &Path, package: &[String]) -> Option<PathBuf> {
     Some(folder)
 }
 
+/// Whether a file seems to have a method `static void main(String...)`.
+pub(crate) fn has_main(text: &str) -> bool {
+    let Ok(tokens) = lexer::tokenize(text, 0) else {
+        return false;
+    };
+    tokens.windows(4).enumerate().any(|(index, window)| {
+        let is_main = matches!(
+            [0, 1, 2, 3].map(|index| &window[index].kind),
+            [
+                TokenKind::Keyword("void"),
+                TokenKind::Identifier(name),
+                TokenKind::Symbol("("),
+                TokenKind::Identifier(_) | TokenKind::Keyword("final"),
+            ] if name == "main"
+        );
+        let before = tokens[..index].iter().rev().map(|token| &token.kind);
+        let mut modifiers = before.take_while(|kind| matches!(kind, TokenKind::Keyword(_)));
+        is_main && modifiers.any(|kind| *kind == TokenKind::Keyword("static"))
+    })
+}
+
 /// The names in a file that could mean classes.
 #[derive(Debug, Default)]
 struct Mentioned {

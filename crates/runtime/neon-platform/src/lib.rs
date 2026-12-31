@@ -4,6 +4,9 @@
 //! rest of the runtime does not depend on any of them.
 
 pub mod fiber;
+mod random;
+
+pub use random::random;
 
 use std::io::{self, BufRead, Write};
 use std::sync::OnceLock;

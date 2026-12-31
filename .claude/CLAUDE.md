@@ -11,7 +11,7 @@ former `PROJECT_CONTEXT.md`.
 ## Primary Architecture
 
 - Compiler implementation: Rust.
-- First frontend: Java 17 subset.
+- First frontend: Java 21 subset.
 - Intermediate representation: NIR.
 - IR design: Typed SSA.
 - Native backend: LLVM.
@@ -43,7 +43,8 @@ The first objective is to implement:
 8. Java, in the steps planned in `docs/java.md`. (J1 to J7c done; threads follow
    `docs/adr/0018-threads.md`, T1 to T3 done;
    several files and libraries follow `docs/adr/0020-libraries-from-source.md`,
-   L1 to L4 done)
+   L1 to L4 done; whole projects and Java 8 to 21 follow `docs/adr/0022-java-projects.md`,
+   J8a to J8c done)
 9. Go, in the steps planned in `docs/go.md`. (GO1 to GO6b done, goroutines follow
    `docs/adr/0021-goroutines.md`)
 

@@ -15,5 +15,5 @@ paths:
   frontend.
 - Take the expected output of test programs from the language's own
   implementation, never from NeonMulti.
-- The Java frontend targets a subset of Java 17. Report unsupported features as
+- The Java frontend targets a subset of Java 21. Report unsupported features as
   errors; never compile them to something approximate.

@@ -1,10 +1,12 @@
-//! `neon fetch` downloads the source code of the libraries that a `pom.xml` names.
+//! `neon fetch` downloads the source code of the libraries that a `pom.xml` or a build file of
+//! Gradle names.
 //!
 //! The archives go to `libs` next to it, where the Java frontend finds them. `neon.lock` keeps
 //! their checksums, so everybody who works on a project gets the same files. Nothing that is
 //! downloaded runs. See `docs/adr/0020-libraries-from-source.md`.
 
-mod pom;
+pub(crate) mod gradle;
+pub(crate) mod pom;
 mod repository;
 mod sha256;
 mod xml;
@@ -19,7 +21,7 @@ use crate::archive::Archive;
 use pom::Library;
 use repository::{Coordinates, Repository};
 
-const LOCK: &str = "neon.lock";
+pub(crate) const LOCK: &str = "neon.lock";
 const FOLDER: &str = "libs";
 const SOURCES: &str = "-sources.jar";
 
@@ -31,7 +33,7 @@ struct Locked {
     file: String,
 }
 
-/// Fetches the libraries for a `pom.xml` and returns what to tell the user.
+/// Fetches the libraries for a build file and returns what to tell the user.
 pub(crate) fn fetch(pom: &Path) -> Result<String, String> {
     fetch_from(pom, &Repository::from_environment())
 }
@@ -46,7 +48,11 @@ fn fetch_from(pom: &Path, repository: &Repository) -> Result<String, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(format!("{}: {error}", lock.display())),
     };
-    let libraries = pom::libraries(pom, repository)?;
+    let libraries = if crate::project::is_gradle(pom) {
+        gradle::libraries(pom, repository)?
+    } else {
+        pom::libraries(pom, repository)?
+    };
     let folder = project.join(FOLDER);
     let mut report = String::new();
     let mut new = Vec::new();

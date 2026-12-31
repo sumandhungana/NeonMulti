@@ -340,6 +340,9 @@ pub const JAVA_MILLIS: RuntimeFunction = java("neon_java_millis", &[], I64);
 /// Returns the nanoseconds since some time that stays the same while the program runs.
 pub const JAVA_NANOS: RuntimeFunction = java("neon_java_nanos", &[], I64);
 
+/// Returns 64 random bits that nobody can predict, from the operating system.
+pub const JAVA_RANDOM: RuntimeFunction = java("neon_java_random", &[], I64);
+
 /// Ends the program with an exit code, after writing any buffered output. Does not return.
 pub const JAVA_EXIT: RuntimeFunction = procedure("neon_java_exit", &[I32]);
 
@@ -536,6 +539,7 @@ pub const ALL: &[RuntimeFunction] = &[
     JAVA_READ_LINE,
     JAVA_MILLIS,
     JAVA_NANOS,
+    JAVA_RANDOM,
     JAVA_EXIT,
     JAVA_LETTER,
     JAVA_PROCESSORS,

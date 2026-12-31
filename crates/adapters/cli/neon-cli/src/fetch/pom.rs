@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 
+use super::gradle::compare_versions;
 use super::repository::{Coordinates, Repository};
 use super::xml::{self, Element};
 
@@ -20,16 +21,16 @@ const MAXIMUM_REPLACEMENTS: usize = 100;
 
 /// A dependency as a file declares it. Values can be missing until others are applied.
 #[derive(Debug, Clone, Default)]
-struct Dependency {
-    group: String,
-    artifact: String,
-    version: Option<String>,
-    scope: Option<String>,
-    kind: Option<String>,
-    classifier: Option<String>,
-    is_optional: bool,
+pub(super) struct Dependency {
+    pub(super) group: String,
+    pub(super) artifact: String,
+    pub(super) version: Option<String>,
+    pub(super) scope: Option<String>,
+    pub(super) kind: Option<String>,
+    pub(super) classifier: Option<String>,
+    pub(super) is_optional: bool,
     /// Pairs of a group and an artifact, or `*` for any.
-    exclusions: Vec<(String, String)>,
+    pub(super) exclusions: Vec<(String, String)>,
 }
 
 impl Dependency {
@@ -61,7 +62,7 @@ impl Dependency {
         ]
     }
 
-    fn coordinates(&self) -> Coordinates {
+    pub(super) fn coordinates(&self) -> Coordinates {
         // `[1.0]` means exactly this version.
         let version = self.version.as_deref().unwrap_or_default();
         let exact = version
@@ -94,10 +95,10 @@ impl Dependency {
 
 /// A file together with its parents.
 #[derive(Debug, Default)]
-struct Model {
-    dependencies: Vec<Dependency>,
-    managed: Vec<Dependency>,
-    licenses: Vec<String>,
+pub(super) struct Model {
+    pub(super) dependencies: Vec<Dependency>,
+    pub(super) managed: Vec<Dependency>,
+    pub(super) licenses: Vec<String>,
 }
 
 /// What files say before their properties are applied.
@@ -209,6 +210,19 @@ impl Raw {
     }
 }
 
+/// Remembers the version of a library if it is newer than the known one.
+fn note_version(library: &Dependency, newest: &mut Versions) {
+    let version = library.coordinates().version;
+    if version.is_empty() {
+        return;
+    }
+    let key = (library.group.clone(), library.artifact.clone());
+    let known = newest.entry(key).or_insert_with(|| version.clone());
+    if compare_versions(&version, known).is_gt() {
+        *known = version;
+    }
+}
+
 fn add_missing(dependencies: &mut Vec<Dependency>, more: Vec<Dependency>) {
     for dependency in more {
         if !dependencies
@@ -230,90 +244,170 @@ pub(crate) struct Library {
 }
 
 /// Reads files and remembers them.
-struct Reader<'r> {
+pub(super) struct Reader<'r> {
     repository: &'r Repository,
     models: HashMap<Coordinates, Rc<Model>>,
 }
 
 /// Finds all libraries that a project needs, given the path of its `pom.xml`.
 pub(crate) fn libraries(path: &Path, repository: &Repository) -> Result<Vec<Library>, String> {
-    let mut reader = Reader {
-        repository,
-        models: HashMap::new(),
-    };
+    let mut reader = Reader::new(repository);
     let project = reader.project(path)?;
-    let mut libraries = Vec::new();
-    let mut known = HashSet::new();
-    // Those that are fewer steps away come first, and then those that are declared first.
-    let mut pending: VecDeque<(Dependency, Option<Coordinates>)> = VecDeque::new();
-    for dependency in &project.dependencies {
-        if dependency.scope.as_deref() != Some("test") {
-            pending.push_back((dependency.clone(), None));
-        }
-    }
-    while let Some((dependency, needed_by)) = pending.pop_front() {
-        if !known.insert((dependency.group.clone(), dependency.artifact.clone())) {
-            continue;
-        }
-        let coordinates = dependency.coordinates();
-        let context = |problem: String| match &needed_by {
-            Some(library) => format!("{problem} (needed by {library})"),
-            None => problem,
-        };
-        if coordinates.version.is_empty() {
-            return Err(context(format!(
-                "{}:{} has no version",
-                coordinates.group, coordinates.artifact
-            )));
-        }
-        if dependency.scope.as_deref() == Some("system") {
-            return Err(context(format!(
-                "{coordinates}: the scope `system` is not supported"
-            )));
-        }
-        if let Some(classifier) = &dependency.classifier {
-            return Err(context(format!(
-                "{coordinates}: the classifier `{classifier}` is not supported"
-            )));
-        }
-        let model = reader.model(&coordinates, 0).map_err(context)?;
-        for next in &model.dependencies {
-            let mut next = next.clone();
-            // The project decides on the versions of all libraries, however they are needed.
-            if let Some(managed) = project
-                .managed
-                .iter()
-                .find(|other| other.key() == next.key())
-            {
-                next.version = managed.version.clone().or(next.version);
-                next.scope = managed.scope.clone().or(next.scope);
-                next.exclusions.extend(managed.exclusions.iter().cloned());
-            }
-            let is_needed = matches!(next.scope.as_deref(), None | Some("compile" | "runtime"));
-            let is_excluded = dependency.exclusions.iter().any(|(group, artifact)| {
-                (group == "*" || *group == next.group)
-                    && (artifact == "*" || *artifact == next.artifact)
-            });
-            if !is_needed || next.is_optional || is_excluded {
-                continue;
-            }
-            next.exclusions
-                .extend(dependency.exclusions.iter().cloned());
-            pending.push_back((next, Some(coordinates.clone())));
-        }
-        // Others only name more libraries.
-        if dependency.kind.as_deref() != Some("pom") {
-            libraries.push(Library {
-                coordinates,
-                licenses: model.licenses.clone(),
-                needed_by,
-            });
-        }
-    }
-    Ok(libraries)
+    reader.libraries(&project, None)
 }
 
-impl Reader<'_> {
+/// The class that the program starts with, if a `pom.xml` names it for one of the usual plugins.
+pub(crate) fn main_class(path: &Path) -> Result<Option<String>, String> {
+    fn find(element: &Element) -> Option<&str> {
+        let own = element.text_of("mainClass");
+        own.or_else(|| element.children.iter().find_map(find))
+    }
+    let project = read_file(path)?;
+    let raw = Raw::new(&project);
+    let properties = ["exec.mainClass", "start-class", "main.class", "mainClass"];
+    let value = project.child("build").and_then(find);
+    let value = value.or_else(|| properties.iter().find_map(|name| raw.property(name)));
+    let value = value.map(|value| raw.replace(value, &mut MAXIMUM_REPLACEMENTS.clone()));
+    // The value of a property can be in a parent.
+    Ok(value.filter(|value| !value.is_empty() && !value.contains("${")))
+}
+
+/// The names of the libraries in a `pom.xml` itself, as `group:artifact`.
+pub(crate) fn library_names(path: &Path) -> Result<Vec<String>, String> {
+    let raw = Raw::new(&read_file(path)?);
+    let libraries = raw.replace_all(&raw.dependencies).into_iter();
+    let libraries = libraries.filter(|library| library.scope.as_deref() != Some("test"));
+    Ok(libraries
+        .map(|library| format!("{}:{}", library.group, library.artifact))
+        .collect())
+}
+
+fn read_file(path: &Path) -> Result<Element, String> {
+    let describe = |problem: String| format!("{}: {problem}", path.display());
+    let bytes = fs::read(path).map_err(|error| describe(error.to_string()))?;
+    parse(&bytes).map_err(describe)
+}
+
+/// The newest version of each library, by group and artifact.
+type Versions = HashMap<(String, String), String>;
+
+impl<'r> Reader<'r> {
+    pub(super) fn new(repository: &'r Repository) -> Self {
+        Self {
+            repository,
+            models: HashMap::new(),
+        }
+    }
+
+    /// Finds all libraries that a project needs. As with Gradle, the newest version of each wins.
+    pub(super) fn newest_libraries(&mut self, project: &Model) -> Result<Vec<Library>, String> {
+        let mut newest = Versions::new();
+        for managed in &project.managed {
+            note_version(managed, &mut newest);
+        }
+        loop {
+            let before = newest.clone();
+            let libraries = self.libraries(project, Some(&mut newest));
+            // Versions only become newer, and there are only so many.
+            if newest == before {
+                return libraries;
+            }
+        }
+    }
+
+    /// Finds all libraries that a project needs. The shortest way to each decides on its version,
+    /// unless there are `newest` ones, which are extended.
+    fn libraries(
+        &mut self,
+        project: &Model,
+        mut newest: Option<&mut Versions>,
+    ) -> Result<Vec<Library>, String> {
+        let mut libraries = Vec::new();
+        // Older versions can need something that does not exist, which no longer matters once
+        // there are newer ones. So the search has to go on.
+        let mut failure = None;
+        let mut known = HashSet::new();
+        // Those that are fewer steps away come first, and then those that are declared first.
+        let mut pending: VecDeque<(Dependency, Option<Coordinates>)> = VecDeque::new();
+        for dependency in &project.dependencies {
+            if dependency.scope.as_deref() != Some("test") {
+                pending.push_back((dependency.clone(), None));
+            }
+        }
+        while let Some((mut dependency, needed_by)) = pending.pop_front() {
+            if let Some(newest) = &mut newest {
+                note_version(&dependency, newest);
+                let key = (dependency.group.clone(), dependency.artifact.clone());
+                dependency.version = newest.get(&key).cloned();
+            }
+            if !known.insert((dependency.group.clone(), dependency.artifact.clone())) {
+                continue;
+            }
+            let coordinates = dependency.coordinates();
+            let context = |problem: String| match &needed_by {
+                Some(library) => format!("{problem} (needed by {library})"),
+                None => problem,
+            };
+            if coordinates.version.is_empty() {
+                return Err(context(format!(
+                    "{}:{} has no version",
+                    coordinates.group, coordinates.artifact
+                )));
+            }
+            if dependency.scope.as_deref() == Some("system") {
+                return Err(context(format!(
+                    "{coordinates}: the scope `system` is not supported"
+                )));
+            }
+            if let Some(classifier) = &dependency.classifier {
+                return Err(context(format!(
+                    "{coordinates}: the classifier `{classifier}` is not supported"
+                )));
+            }
+            let model = match self.model(&coordinates, 0).map_err(context) {
+                Err(problem) if newest.is_some() => {
+                    failure.get_or_insert(problem);
+                    continue;
+                }
+                result => result?,
+            };
+            for next in &model.dependencies {
+                let mut next = next.clone();
+                // The project decides on the versions of all libraries, however they are needed.
+                if newest.is_none()
+                    && let Some(managed) = project
+                        .managed
+                        .iter()
+                        .find(|other| other.key() == next.key())
+                {
+                    next.version = managed.version.clone().or(next.version);
+                    next.scope = managed.scope.clone().or(next.scope);
+                    next.exclusions.extend(managed.exclusions.iter().cloned());
+                }
+                let is_needed = matches!(next.scope.as_deref(), None | Some("compile" | "runtime"));
+                let is_excluded = dependency.exclusions.iter().any(|(group, artifact)| {
+                    (group == "*" || *group == next.group)
+                        && (artifact == "*" || *artifact == next.artifact)
+                });
+                if !is_needed || next.is_optional || is_excluded {
+                    continue;
+                }
+                next.exclusions
+                    .extend(dependency.exclusions.iter().cloned());
+                pending.push_back((next, Some(coordinates.clone())));
+            }
+            // Others only name more libraries.
+            if dependency.kind.as_deref() != Some("pom") {
+                libraries.push(Library {
+                    coordinates,
+                    licenses: model.licenses.clone(),
+                    needed_by,
+                });
+            }
+        }
+        failure.map_or(Ok(libraries), Err)
+    }
+
     /// Reads the file of the project itself. Its parent can be in another folder.
     fn project(&mut self, path: &Path) -> Result<Model, String> {
         let describe = |problem: String| format!("{}: {problem}", path.display());
@@ -351,7 +445,11 @@ impl Reader<'_> {
     }
 
     /// Reads the file of a library, unless that has happened already.
-    fn model(&mut self, library: &Coordinates, depth: usize) -> Result<Rc<Model>, String> {
+    pub(super) fn model(
+        &mut self,
+        library: &Coordinates,
+        depth: usize,
+    ) -> Result<Rc<Model>, String> {
         if let Some(model) = self.models.get(library) {
             return Ok(Rc::clone(model));
         }

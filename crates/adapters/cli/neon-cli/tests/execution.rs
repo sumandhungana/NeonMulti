@@ -750,6 +750,24 @@ fn programs_read_their_input() {
     );
 }
 
+/// The project has packages in the folders of Maven, and is named by its folder or a build file.
+/// `java` printed the output.
+#[test]
+#[ignore = "needs clang and the runtime library"]
+fn projects_run_by_their_folder_or_build_file() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/crud");
+    let expected = fs::read(project.join("expected.out")).expect("output exists");
+    for arguments in [&["run"][..], &["run", "."], &["run", "build.gradle"]] {
+        let input = fs::File::open(project.join("input.txt")).expect("input exists");
+        let output = run(Command::new(env!("CARGO_BIN_EXE_neon"))
+            .args(arguments)
+            .current_dir(&project)
+            .stdin(input));
+        assert_eq!(text(&output.stderr), "", "{arguments:?}");
+        assert_eq!(text(&output.stdout), text(&expected), "{arguments:?}");
+    }
+}
+
 #[test]
 #[ignore = "needs clang and the runtime library"]
 fn division_by_zero_traps_in_nir() {

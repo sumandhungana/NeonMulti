@@ -1,6 +1,6 @@
 //! The Java frontend: turns Java source code into HIR.
 //!
-//! It supports a subset of Java 17: classes, interfaces, enums, records, generics and
+//! It supports a subset of Java 21: classes, interfaces, enums, records, generics and
 //! lambda expressions, strings and arrays, local variables of the primitive types, all operators on them,
 //! structured control flow, exceptions, `Math` and the wrapper classes, and
 //! `System.out.print` and `println`, including text joined with `+`. Everything else is
@@ -19,6 +19,7 @@ mod lambdas;
 mod lexer;
 mod packages;
 mod parser;
+mod patterns;
 mod places;
 mod statements;
 mod text;
@@ -43,6 +44,10 @@ impl Frontend for Java {
             name: "Java",
             extensions: &["java"],
         }
+    }
+
+    fn can_start(&self, source: &Source<'_>) -> bool {
+        files::has_main(source.text)
     }
 
     fn compile(

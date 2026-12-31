@@ -109,6 +109,12 @@ pub trait Frontend: Sync {
     /// Describes the language.
     fn language(&self) -> Language;
 
+    /// Whether a program can start with this file. It need not be valid otherwise. This is how the
+    /// first file of a project is found, so languages without projects need not answer.
+    fn can_start(&self, _source: &Source<'_>) -> bool {
+        false
+    }
+
     /// Compiles a program. If it can be run, the module has a function `main`.
     ///
     /// Run each stage through `tracer`, so that users can follow it. This is

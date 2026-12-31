@@ -48,6 +48,28 @@ interface Collection<E> extends Iterable<E> {
     }
 }
 
+// Collections with an order that can also be seen from the other end.
+interface SequencedCollection<E> extends Collection<E> {
+    SequencedCollection<E> reversed();
+    default void addFirst(E element) { throw new UnsupportedOperationException(); }
+    default void addLast(E element) { throw new UnsupportedOperationException(); }
+    default E getFirst() { return iterator().next(); }
+    default E getLast() { return reversed().iterator().next(); }
+    default E removeFirst() {
+        Iterator<E> i = iterator();
+        E element = i.next();
+        i.remove();
+        return element;
+    }
+    default E removeLast() {
+        Iterator<E> i = reversed().iterator();
+        E element = i.next();
+        i.remove();
+        return element;
+    }
+}
+interface SequencedSet<E> extends Set<E>, SequencedCollection<E> { SequencedSet<E> reversed(); }
+
 abstract class AbstractCollection<E> implements Collection<E> {
     public abstract Iterator<E> iterator();
     public abstract int size();
@@ -121,7 +143,7 @@ abstract class AbstractCollection<E> implements Collection<E> {
     }
 }
 
-interface List<E> extends Collection<E> {
+interface List<E> extends SequencedCollection<E> {
     E get(int index);
     E set(int index, E element);
     void add(int index, E element);
@@ -132,6 +154,25 @@ interface List<E> extends Collection<E> {
     ListIterator<E> listIterator();
     ListIterator<E> listIterator(int index);
     List<E> subList(int start, int end);
+    default void addFirst(E element) { add(0, element); }
+    default void addLast(E element) { add(element); }
+    default E getFirst() {
+        if (isEmpty()) throw new NoSuchElementException();
+        return get(0);
+    }
+    default E getLast() {
+        if (isEmpty()) throw new NoSuchElementException();
+        return get(size() - 1);
+    }
+    default E removeFirst() {
+        if (isEmpty()) throw new NoSuchElementException();
+        return remove(0);
+    }
+    default E removeLast() {
+        if (isEmpty()) throw new NoSuchElementException();
+        return remove(size() - 1);
+    }
+    default List<E> reversed() { return new $ReversedList<E>(this); }
     @SuppressWarnings("unchecked")
     default void sort(Comparator<? super E> order) {
         Object[] sorted = toArray();
@@ -522,7 +563,8 @@ interface Queue<E> extends Collection<E> {
     E peek();
 }
 
-interface Deque<E> extends Queue<E> {
+interface Deque<E> extends Queue<E>, SequencedCollection<E> {
+    default Deque<E> reversed() { return new $ReversedDeque<E>(this); }
     void addFirst(E element);
     void addLast(E element);
     boolean offerFirst(E element);
@@ -636,6 +678,7 @@ class LinkedList<E> extends AbstractList<E> implements Deque<E> {
     }
     public Iterator<E> iterator() { return listIterator(0); }
     public Iterator<E> descendingIterator() { return new $Descending<E>(listIterator(size)); }
+    public LinkedList<E> reversed() { return new $ReversedLinkedList<E>(this); }
     $Node<E> $last() { return last; }
 
     public void addFirst(E element) { $insert(element, first); }
@@ -889,38 +932,25 @@ class $DequeIterator<E> implements Iterator<E> {
     }
 }
 
-class Stack<E> extends ArrayList<E> {
+class Stack<E> extends Vector<E> {
     public Stack() { }
     public E push(E element) {
         add(element);
         return element;
     }
-    public E peek() {
+    public synchronized E peek() {
         if (size() == 0) throw new EmptyStackException();
         return get(size() - 1);
     }
-    public E pop() {
+    public synchronized E pop() {
         E top = peek();
         remove(size() - 1);
         return top;
     }
     public boolean empty() { return size() == 0; }
-    public int search(Object element) {
+    public synchronized int search(Object element) {
         int index = lastIndexOf(element);
         return index < 0 ? -1 : size() - index;
-    }
-    public E get(int index) {
-        if (index >= size()) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + index);
-        if (index < 0) {
-            int capacity = 10;
-            while (capacity < size()) capacity *= 2;
-            $Throw.arrayIndex(index, capacity);
-        }
-        return super.get(index);
-    }
-    public void add(int index, E element) {
-        if (index > size()) throw new ArrayIndexOutOfBoundsException(index + " > " + size());
-        super.add(index, element);
     }
 }
 
@@ -1079,6 +1109,25 @@ class $QueueIterator<E> implements Iterator<E> {
         }
         expected = queue.$changes;
     }
+}
+
+interface SequencedMap<K, V> extends Map<K, V> {
+    SequencedMap<K, V> reversed();
+    private static <K, V> Map.Entry<K, V> $next(Iterator<Map.Entry<K, V>> i, boolean isRemoved) {
+        if (!i.hasNext()) return null;
+        Map.Entry<K, V> e = i.next(), copy = new $HeldEntry<K, V>(e.getKey(), e.getValue());
+        if (isRemoved) i.remove();
+        return copy;
+    }
+    default Map.Entry<K, V> firstEntry() { return SequencedMap.<K, V>$next(entrySet().iterator(), false); }
+    default Map.Entry<K, V> lastEntry() { return SequencedMap.<K, V>$next(reversed().entrySet().iterator(), false); }
+    default Map.Entry<K, V> pollFirstEntry() { return SequencedMap.<K, V>$next(entrySet().iterator(), true); }
+    default Map.Entry<K, V> pollLastEntry() { return SequencedMap.<K, V>$next(reversed().entrySet().iterator(), true); }
+    default V putFirst(K key, V value) { throw new UnsupportedOperationException(); }
+    default V putLast(K key, V value) { throw new UnsupportedOperationException(); }
+    default SequencedSet<K> sequencedKeySet() { return new $SequencedKeys<K, V>(this); }
+    default SequencedCollection<V> sequencedValues() { return new $SequencedValues<K, V>(this); }
+    default SequencedSet<Map.Entry<K, V>> sequencedEntrySet() { return new $SequencedEntries<K, V>(this); }
 }
 
 interface Map<K, V> {
@@ -1257,6 +1306,10 @@ interface Map<K, V> {
     }
 }
 
+class $HeldEntry<K, V> extends $Entry<K, V> {
+    $HeldEntry(K key, V value) { super(key, value, true); }
+    public V setValue(V value) { throw new UnsupportedOperationException("not supported"); }
+}
 class $Entry<K, V> implements Map.Entry<K, V> {
     private final K key;
     V $value;
@@ -1660,9 +1713,10 @@ class $HashIterator<K, V> implements Iterator<Map.Entry<K, V>> {
     }
 }
 
-class LinkedHashMap<K, V> extends HashMap<K, V> {
+class LinkedHashMap<K, V> extends HashMap<K, V> implements SequencedMap<K, V> {
     private HashMap.$Node<K, V> first, last;
     private final boolean isByUse;
+    private boolean isAddedInFront;
 
     public LinkedHashMap() { isByUse = false; }
     public LinkedHashMap(int capacity) { this(capacity, 0.75f); }
@@ -1680,7 +1734,15 @@ class LinkedHashMap<K, V> extends HashMap<K, V> {
 
     HashMap.$Node<K, V> $first(int from) { return first; }
     HashMap.$Node<K, V> $following(HashMap.$Node<K, V> node) { return node.after; }
+    HashMap.$Node<K, V> $last() { return last; }
     void $added(HashMap.$Node<K, V> node) {
+        if (isAddedInFront) {
+            node.before = null;
+            node.after = first;
+            if (first == null) last = node; else first.before = node;
+            first = node;
+            return;
+        }
         node.before = last;
         node.after = null;
         if (last == null) first = node; else last.after = node;
@@ -1697,6 +1759,25 @@ class LinkedHashMap<K, V> extends HashMap<K, V> {
         if (node.before == null) first = node.after; else node.before.after = node.after;
         if (node.after == null) last = node.before; else node.after.before = node.before;
     }
+    public SequencedMap<K, V> reversed() { return new $ReversedMap<K, V>(this); }
+    private V $move(K key, V value, boolean isToFront) {
+        HashMap.$Node<K, V> node = (HashMap.$Node<K, V>) $find(key);
+        try {
+            isAddedInFront = isToFront;
+            if (node == null) return put(key, value);
+            V previous = node.setValue(value);
+            if (node != (isToFront ? first : last)) {
+                $removed(node);
+                $added(node);
+                $changes++;
+            }
+            return previous;
+        } finally {
+            isAddedInFront = false;
+        }
+    }
+    public V putFirst(K key, V value) { return $move(key, value, true); }
+    public V putLast(K key, V value) { return $move(key, value, false); }
     public V get(Object key) {
         HashMap.$Node<K, V> node = (HashMap.$Node<K, V>) $find(key);
         if (node == null) return null;
@@ -1735,13 +1816,23 @@ class HashSet<E> extends AbstractSet<E> {
     public Iterator<E> iterator() { return $map.keySet().iterator(); }
 }
 
-class LinkedHashSet<E> extends HashSet<E> {
-    public LinkedHashSet() { super(new LinkedHashMap<E, Object>()); }
-    public LinkedHashSet(int capacity) { super(new LinkedHashMap<E, Object>(capacity)); }
+class LinkedHashSet<E> extends HashSet<E> implements SequencedSet<E> {
+    private LinkedHashMap<E, Object> linked;
+    private LinkedHashSet(LinkedHashMap<E, Object> map) {
+        super(map);
+        linked = map;
+    }
+    public LinkedHashSet() { this(new LinkedHashMap<E, Object>()); }
+    public LinkedHashSet(int capacity) { this(new LinkedHashMap<E, Object>(capacity)); }
+    public LinkedHashSet(int capacity, float loadFactor) { this(new LinkedHashMap<E, Object>(capacity, loadFactor)); }
     public LinkedHashSet(Collection<? extends E> other) {
-        super(new LinkedHashMap<E, Object>());
+        this(new LinkedHashMap<E, Object>());
         addAll(other);
     }
+    public void addFirst(E element) { linked.putFirst(element, Boolean.TRUE); }
+    public void addLast(E element) { linked.putLast(element, Boolean.TRUE); }
+    Iterator<E> $descending() { return new $KeyIterator<E, Object>(new $LinkedDescending<E, Object>(linked)); }
+    public SequencedSet<E> reversed() { return new $ReversedSet<E>(this); }
 }
 
 // Maps that cannot change, for `Map.of`. Java does not specify their order, which even
@@ -1949,10 +2040,14 @@ class $FixedMapView<K, V> extends AbstractMap<K, V> {
     public Collection<V> values() { return new $FixedCollection<V>(source.values()); }
 }
 
-interface SortedMap<K, V> extends Map<K, V> {
+interface SortedMap<K, V> extends SequencedMap<K, V> {
     Comparator<? super K> comparator();
     K firstKey();
     K lastKey();
+    SortedMap<K, V> subMap(K from, K to);
+    SortedMap<K, V> headMap(K to);
+    SortedMap<K, V> tailMap(K from);
+    SortedMap<K, V> reversed();
 }
 
 interface NavigableMap<K, V> extends SortedMap<K, V> {
@@ -1968,6 +2063,13 @@ interface NavigableMap<K, V> extends SortedMap<K, V> {
     K higherKey(K key);
     Map.Entry<K, V> pollFirstEntry();
     Map.Entry<K, V> pollLastEntry();
+    NavigableMap<K, V> descendingMap();
+    NavigableSet<K> navigableKeySet();
+    NavigableSet<K> descendingKeySet();
+    NavigableMap<K, V> subMap(K from, boolean isFromIncluded, K to, boolean isToIncluded);
+    NavigableMap<K, V> headMap(K to, boolean isIncluded);
+    NavigableMap<K, V> tailMap(K from, boolean isIncluded);
+    default NavigableMap<K, V> reversed() { return descendingMap(); }
 }
 
 // A binary search tree in which the heights of both sides of a node differ by at most one.
@@ -1986,7 +2088,7 @@ class TreeMap<K, V> extends AbstractMap<K, V> implements NavigableMap<K, V> {
     public TreeMap() { order = null; }
     public TreeMap(Comparator<? super K> order) { this.order = order; }
     public TreeMap(Map<? extends K, ? extends V> other) {
-        order = other instanceof TreeMap<?, ?> sorted ? (Comparator<? super K>) (Object) sorted.comparator() : null;
+        order = other instanceof SortedMap<?, ?> sorted ? (Comparator<? super K>) (Object) sorted.comparator() : null;
         putAll(other);
     }
 
@@ -1994,6 +2096,7 @@ class TreeMap<K, V> extends AbstractMap<K, V> implements NavigableMap<K, V> {
     private int compare(Object a, Object b) {
         return order != null ? order.compare((K) a, (K) b) : ((Comparable<Object>) Objects.requireNonNull(a)).compareTo(b);
     }
+    int $compare(Object a, Object b) { return compare(a, b); }
     private static int height($Node<?, ?> node) { return node == null ? 0 : node.height; }
     private static <K, V> void measure($Node<K, V> node) {
         node.height = Math.max(height(node.left), height(node.right)) + 1;
@@ -2134,13 +2237,24 @@ class TreeMap<K, V> extends AbstractMap<K, V> implements NavigableMap<K, V> {
     public Set<Map.Entry<K, V>> entrySet() { return new $TreeEntries<K, V>(this); }
 
     private static <K, V> K key($Node<K, V> node) { return node == null ? null : node.getKey(); }
-    private static <K, V> Map.Entry<K, V> copy($Node<K, V> node) {
+    static <K, V> Map.Entry<K, V> copy($Node<K, V> node) {
         return node == null ? null : new $Entry<K, V>(node.getKey(), node.$value, true);
     }
     private static <K, V> K required($Node<K, V> node) {
         if (node == null) throw new NoSuchElementException();
         return node.getKey();
     }
+    public NavigableMap<K, V> descendingMap() { return new $SubMap<K, V>(this, null, null, 0, 0, true); }
+    public NavigableSet<K> navigableKeySet() { return new $NavigableKeys<K>(this); }
+    public NavigableSet<K> descendingKeySet() { return descendingMap().navigableKeySet(); }
+    public SortedMap<K, V> subMap(K from, K to) { return subMap(from, true, to, false); }
+    public SortedMap<K, V> headMap(K to) { return headMap(to, false); }
+    public SortedMap<K, V> tailMap(K from) { return tailMap(from, true); }
+    public NavigableMap<K, V> subMap(K from, boolean isFromIncluded, K to, boolean isToIncluded) {
+        return new $SubMap<K, V>(this, from, to, isFromIncluded ? 1 : 2, isToIncluded ? 1 : 2, false);
+    }
+    public NavigableMap<K, V> headMap(K to, boolean isIncluded) { return new $SubMap<K, V>(this, null, to, 0, isIncluded ? 1 : 2, false); }
+    public NavigableMap<K, V> tailMap(K from, boolean isIncluded) { return new $SubMap<K, V>(this, from, null, isIncluded ? 1 : 2, 0, false); }
     public K firstKey() { return required($first()); }
     public K lastKey() { return required($last()); }
     public Map.Entry<K, V> firstEntry() { return copy($first()); }
@@ -2178,19 +2292,17 @@ class $TreeEntries<K, V> extends AbstractSet<Map.Entry<K, V>> {
         map.remove(((Map.Entry<?, ?>) other).getKey());
         return true;
     }
-    public Iterator<Map.Entry<K, V>> iterator() { return new $TreeIterator<K, V>(map, false); }
+    public Iterator<Map.Entry<K, V>> iterator() { return new $TreeIterator<K, V>(map); }
 }
 
 class $TreeIterator<K, V> implements Iterator<Map.Entry<K, V>> {
     private final TreeMap<K, V> map;
-    private final boolean isDescending;
     private TreeMap.$Node<K, V> next, returned;
     private int expected;
 
-    $TreeIterator(TreeMap<K, V> map, boolean isDescending) {
+    $TreeIterator(TreeMap<K, V> map) {
         this.map = map;
-        this.isDescending = isDescending;
-        next = isDescending ? map.$last() : map.$first();
+        next = map.$first();
         expected = map.$changes;
     }
     public boolean hasNext() { return next != null; }
@@ -2199,7 +2311,7 @@ class $TreeIterator<K, V> implements Iterator<Map.Entry<K, V>> {
         if (map.$changes != expected) throw new ConcurrentModificationException();
         returned = next;
         K key = next.getKey();
-        next = isDescending ? map.$before(key, false) : map.$after(key, false);
+        next = map.$after(key, false);
         return returned;
     }
     public void remove() {
@@ -2211,10 +2323,16 @@ class $TreeIterator<K, V> implements Iterator<Map.Entry<K, V>> {
     }
 }
 
-interface SortedSet<E> extends Set<E> {
+interface SortedSet<E> extends SequencedSet<E> {
     Comparator<? super E> comparator();
     E first();
     E last();
+    SortedSet<E> subSet(E from, E to);
+    SortedSet<E> headSet(E to);
+    SortedSet<E> tailSet(E from);
+    SortedSet<E> reversed();
+    default E getFirst() { return first(); }
+    default E getLast() { return last(); }
 }
 
 interface NavigableSet<E> extends SortedSet<E> {
@@ -2225,42 +2343,237 @@ interface NavigableSet<E> extends SortedSet<E> {
     E pollFirst();
     E pollLast();
     Iterator<E> descendingIterator();
+    NavigableSet<E> descendingSet();
+    NavigableSet<E> subSet(E from, boolean isFromIncluded, E to, boolean isToIncluded);
+    NavigableSet<E> headSet(E to, boolean isIncluded);
+    NavigableSet<E> tailSet(E from, boolean isIncluded);
+    default NavigableSet<E> reversed() { return descendingSet(); }
 }
 
-class TreeSet<E> extends AbstractSet<E> implements NavigableSet<E> {
-    private final TreeMap<E, Object> map;
+// The keys of a sorted map.
+class $NavigableKeys<E> extends AbstractSet<E> implements NavigableSet<E> {
+    final NavigableMap<E, Object> $map;
 
-    public TreeSet() { map = new TreeMap<E, Object>(); }
-    public TreeSet(Comparator<? super E> order) { map = new TreeMap<E, Object>(order); }
-    public TreeSet(Collection<? extends E> other) {
-        map = new TreeMap<E, Object>(other instanceof TreeSet<?> set ? (Comparator<? super E>) (Object) set.comparator() : null);
-        addAll(other);
-    }
+    $NavigableKeys(NavigableMap<E, ?> map) { $map = (NavigableMap<E, Object>) (Object) map; }
+    NavigableSet<E> $view(NavigableMap<E, Object> map) { return new $NavigableKeys<E>(map); }
 
-    public Stream<E> stream() { return Stream.<E>$of(this, map.comparator() == null); }
-    public Comparator<? super E> comparator() { return map.comparator(); }
-    public int size() { return map.size(); }
-    public boolean contains(Object element) { return map.containsKey(element); }
-    public boolean add(E element) { return map.put(element, Boolean.TRUE) == null; }
-    public boolean remove(Object element) { return map.remove(element) != null; }
-    public void clear() { map.clear(); }
-    public Iterator<E> iterator() { return map.keySet().iterator(); }
-    public Iterator<E> descendingIterator() {
-        return new $KeyIterator<E, Object>(new $TreeIterator<E, Object>(map, true));
+    public Comparator<? super E> comparator() { return $map.comparator(); }
+    public int size() { return $map.size(); }
+    public boolean contains(Object element) { return $map.containsKey(element); }
+    public boolean remove(Object element) {
+        int before = size();
+        $map.remove(element);
+        return size() != before;
     }
-    public E first() { return map.firstKey(); }
-    public E last() { return map.lastKey(); }
-    public E lower(E element) { return map.lowerKey(element); }
-    public E floor(E element) { return map.floorKey(element); }
-    public E ceiling(E element) { return map.ceilingKey(element); }
-    public E higher(E element) { return map.higherKey(element); }
+    public void clear() { $map.clear(); }
+    public Iterator<E> iterator() { return new $KeyIterator<E, Object>($map.entrySet().iterator()); }
+    public Iterator<E> descendingIterator() { return new $KeyIterator<E, Object>($map.descendingMap().entrySet().iterator()); }
+    public E first() { return $map.firstKey(); }
+    public E last() { return $map.lastKey(); }
+    public E lower(E element) { return $map.lowerKey(element); }
+    public E floor(E element) { return $map.floorKey(element); }
+    public E ceiling(E element) { return $map.ceilingKey(element); }
+    public E higher(E element) { return $map.higherKey(element); }
     public E pollFirst() {
-        Map.Entry<E, Object> entry = map.pollFirstEntry();
+        Map.Entry<E, Object> entry = $map.pollFirstEntry();
         return entry == null ? null : entry.getKey();
     }
     public E pollLast() {
-        Map.Entry<E, Object> entry = map.pollLastEntry();
+        Map.Entry<E, Object> entry = $map.pollLastEntry();
         return entry == null ? null : entry.getKey();
+    }
+    public NavigableSet<E> descendingSet() { return $view($map.descendingMap()); }
+    public SortedSet<E> subSet(E from, E to) { return subSet(from, true, to, false); }
+    public SortedSet<E> headSet(E to) { return headSet(to, false); }
+    public SortedSet<E> tailSet(E from) { return tailSet(from, true); }
+    public NavigableSet<E> subSet(E from, boolean isFromIncluded, E to, boolean isToIncluded) {
+        return $view($map.subMap(from, isFromIncluded, to, isToIncluded));
+    }
+    public NavigableSet<E> headSet(E to, boolean isIncluded) { return $view($map.headMap(to, isIncluded)); }
+    public NavigableSet<E> tailSet(E from, boolean isIncluded) { return $view($map.tailMap(from, isIncluded)); }
+}
+
+class TreeSet<E> extends $NavigableKeys<E> {
+    private TreeSet(NavigableMap<E, Object> map) { super(map); }
+    public TreeSet() { this(new TreeMap<E, Object>()); }
+    public TreeSet(Comparator<? super E> order) { this(new TreeMap<E, Object>(order)); }
+    public TreeSet(Collection<? extends E> other) {
+        this(new TreeMap<E, Object>(other instanceof SortedSet<?> set ? (Comparator<? super E>) (Object) set.comparator() : null));
+        addAll(other);
+    }
+    NavigableSet<E> $view(NavigableMap<E, Object> map) { return new TreeSet<E>(map); }
+    public Stream<E> stream() { return Stream.<E>$of(this, comparator() == null); }
+    public boolean add(E element) { return $map.put(element, Boolean.TRUE) == null; }
+    public boolean remove(Object element) { return $map.remove(element) != null; }
+}
+
+// Part of a TreeMap, perhaps in the opposite order. The kinds of the bounds are 0 for none, 1 if
+// the bound itself belongs to the part, or else 2.
+class $SubMap<K, V> extends AbstractMap<K, V> implements NavigableMap<K, V> {
+    final TreeMap<K, V> $map;
+    private final K low, high;
+    private final int lowKind, highKind;
+    private final boolean isDescending;
+
+    $SubMap(TreeMap<K, V> map, K low, K high, int lowKind, int highKind, boolean isDescending) {
+        if (lowKind != 0) map.$compare(low, low);
+        if (highKind != 0) map.$compare(high, high);
+        if (lowKind != 0 && highKind != 0 && map.$compare(low, high) > 0) throw new IllegalArgumentException("fromKey > toKey");
+        $map = map;
+        this.low = low;
+        this.high = high;
+        this.lowKind = lowKind;
+        this.highKind = highKind;
+        this.isDescending = isDescending;
+    }
+    private boolean isBelow(Object key) {
+        if (lowKind == 0) return false;
+        int comparison = $map.$compare(key, low);
+        return comparison < 0 || comparison == 0 && lowKind == 2;
+    }
+    private boolean isAbove(Object key) {
+        if (highKind == 0) return false;
+        int comparison = $map.$compare(key, high);
+        return comparison > 0 || comparison == 0 && highKind == 2;
+    }
+    private boolean isInside(Object key) { return !isBelow(key) && !isAbove(key); }
+    // Bounds of smaller parts can be those of this one, even if they do not belong to it.
+    private void check(K key, boolean isIncluded, String name) {
+        boolean isFine = isIncluded ? isInside(key)
+                : (lowKind == 0 || $map.$compare(key, low) >= 0) && (highKind == 0 || $map.$compare(high, key) >= 0);
+        if (!isFine) throw new IllegalArgumentException(name + " out of range");
+    }
+    private TreeMap.$Node<K, V> least() {
+        TreeMap.$Node<K, V> node = lowKind == 0 ? $map.$first() : $map.$after(low, lowKind == 1);
+        return node == null || isAbove(node.getKey()) ? null : node;
+    }
+    private TreeMap.$Node<K, V> greatest() {
+        TreeMap.$Node<K, V> node = highKind == 0 ? $map.$last() : $map.$before(high, highKind == 1);
+        return node == null || isBelow(node.getKey()) ? null : node;
+    }
+    // The nearest node in the order of this map or against it, and the first or last one.
+    TreeMap.$Node<K, V> $near(Object key, boolean isIncluded, boolean isForward) {
+        if (isForward != isDescending) {
+            if (isBelow(key)) return least();
+            TreeMap.$Node<K, V> node = $map.$after(key, isIncluded);
+            return node == null || isAbove(node.getKey()) ? null : node;
+        }
+        if (isAbove(key)) return greatest();
+        TreeMap.$Node<K, V> node = $map.$before(key, isIncluded);
+        return node == null || isBelow(node.getKey()) ? null : node;
+    }
+    TreeMap.$Node<K, V> $end(boolean isFirst) { return isFirst != isDescending ? least() : greatest(); }
+
+    Map.Entry<K, V> $find(Object key) { return isInside(key) ? $map.$find(key) : null; }
+    public Comparator<? super K> comparator() {
+        Comparator<K> order = (Comparator<K>) (Object) $map.comparator();
+        return isDescending ? Collections.<K>reverseOrder(order) : order;
+    }
+    public int size() {
+        if (lowKind == 0 && highKind == 0) return $map.size();
+        int count = 0;
+        for (Iterator<Map.Entry<K, V>> i = entrySet().iterator(); i.hasNext(); i.next()) count++;
+        return count;
+    }
+    public boolean isEmpty() { return $end(true) == null; }
+    public V put(K key, V value) {
+        if (!isInside(key)) throw new IllegalArgumentException("key out of range");
+        return $map.put(key, value);
+    }
+    public V remove(Object key) { return isInside(key) ? $map.remove(key) : null; }
+    public Set<Map.Entry<K, V>> entrySet() { return new $SubEntries<K, V>(this); }
+
+    private static <K, V> K key(TreeMap.$Node<K, V> node) { return node == null ? null : node.getKey(); }
+    private static <K, V> K required(TreeMap.$Node<K, V> node) {
+        if (node == null) throw new NoSuchElementException();
+        return node.getKey();
+    }
+    private Map.Entry<K, V> poll(boolean isFirst) {
+        Map.Entry<K, V> entry = TreeMap.<K, V>copy($end(isFirst));
+        if (entry != null) $map.remove(entry.getKey());
+        return entry;
+    }
+    public K firstKey() { return $SubMap.<K, V>required($end(true)); }
+    public K lastKey() { return $SubMap.<K, V>required($end(false)); }
+    public Map.Entry<K, V> firstEntry() { return TreeMap.<K, V>copy($end(true)); }
+    public Map.Entry<K, V> lastEntry() { return TreeMap.<K, V>copy($end(false)); }
+    public Map.Entry<K, V> lowerEntry(K key) { return TreeMap.<K, V>copy($near(key, false, false)); }
+    public Map.Entry<K, V> floorEntry(K key) { return TreeMap.<K, V>copy($near(key, true, false)); }
+    public Map.Entry<K, V> ceilingEntry(K key) { return TreeMap.<K, V>copy($near(key, true, true)); }
+    public Map.Entry<K, V> higherEntry(K key) { return TreeMap.<K, V>copy($near(key, false, true)); }
+    public K lowerKey(K key) { return $SubMap.<K, V>key($near(key, false, false)); }
+    public K floorKey(K key) { return $SubMap.<K, V>key($near(key, true, false)); }
+    public K ceilingKey(K key) { return $SubMap.<K, V>key($near(key, true, true)); }
+    public K higherKey(K key) { return $SubMap.<K, V>key($near(key, false, true)); }
+    public Map.Entry<K, V> pollFirstEntry() { return poll(true); }
+    public Map.Entry<K, V> pollLastEntry() { return poll(false); }
+
+    public Set<K> keySet() { return navigableKeySet(); }
+    public NavigableSet<K> navigableKeySet() { return new $NavigableKeys<K>(this); }
+    public NavigableSet<K> descendingKeySet() { return descendingMap().navigableKeySet(); }
+    public NavigableMap<K, V> descendingMap() { return new $SubMap<K, V>($map, low, high, lowKind, highKind, !isDescending); }
+    public SortedMap<K, V> subMap(K from, K to) { return subMap(from, true, to, false); }
+    public SortedMap<K, V> headMap(K to) { return headMap(to, false); }
+    public SortedMap<K, V> tailMap(K from) { return tailMap(from, true); }
+    public NavigableMap<K, V> subMap(K from, boolean isFromIncluded, K to, boolean isToIncluded) {
+        check(from, isFromIncluded, "fromKey");
+        check(to, isToIncluded, "toKey");
+        int fromKind = isFromIncluded ? 1 : 2, toKind = isToIncluded ? 1 : 2;
+        return isDescending ? new $SubMap<K, V>($map, to, from, toKind, fromKind, true)
+                : new $SubMap<K, V>($map, from, to, fromKind, toKind, false);
+    }
+    public NavigableMap<K, V> headMap(K to, boolean isIncluded) {
+        check(to, isIncluded, "toKey");
+        int kind = isIncluded ? 1 : 2;
+        return isDescending ? new $SubMap<K, V>($map, to, high, kind, highKind, true)
+                : new $SubMap<K, V>($map, low, to, lowKind, kind, false);
+    }
+    public NavigableMap<K, V> tailMap(K from, boolean isIncluded) {
+        check(from, isIncluded, "fromKey");
+        int kind = isIncluded ? 1 : 2;
+        return isDescending ? new $SubMap<K, V>($map, low, from, lowKind, kind, true)
+                : new $SubMap<K, V>($map, from, high, kind, highKind, false);
+    }
+}
+class $SubEntries<K, V> extends AbstractSet<Map.Entry<K, V>> {
+    private final $SubMap<K, V> map;
+    $SubEntries($SubMap<K, V> map) { this.map = map; }
+    public int size() { return map.size(); }
+    public boolean isEmpty() { return map.isEmpty(); }
+    public boolean contains(Object other) {
+        return other instanceof Map.Entry<?, ?> e && e.equals(map.$find(e.getKey()));
+    }
+    public boolean remove(Object other) {
+        if (!contains(other)) return false;
+        map.remove(((Map.Entry<?, ?>) other).getKey());
+        return true;
+    }
+    public Iterator<Map.Entry<K, V>> iterator() { return new $SubIterator<K, V>(map); }
+}
+class $SubIterator<K, V> implements Iterator<Map.Entry<K, V>> {
+    private final $SubMap<K, V> map;
+    private TreeMap.$Node<K, V> next, returned;
+    private int expected;
+
+    $SubIterator($SubMap<K, V> map) {
+        this.map = map;
+        next = map.$end(true);
+        expected = map.$map.$changes;
+    }
+    public boolean hasNext() { return next != null; }
+    public Map.Entry<K, V> next() {
+        if (next == null) throw new NoSuchElementException();
+        if (map.$map.$changes != expected) throw new ConcurrentModificationException();
+        returned = next;
+        next = map.$near(next.getKey(), false, true);
+        return returned;
+    }
+    public void remove() {
+        if (returned == null) throw new IllegalStateException();
+        if (map.$map.$changes != expected) throw new ConcurrentModificationException();
+        map.$map.remove(returned.getKey());
+        returned = null;
+        expected = map.$map.$changes;
     }
 }
 
@@ -2388,6 +2701,12 @@ class Collections {
         HashMap<K, V> map = new HashMap<K, V>();
         map.put(key, value);
         return new $FixedMapView<K, V>(map);
+    }
+    static <T> Enumeration<T> enumeration(Collection<T> source) { return new $Enumeration<T>(source.iterator()); }
+    static <T> ArrayList<T> list(Enumeration<T> source) {
+        ArrayList<T> list = new ArrayList<T>();
+        while (source.hasMoreElements()) list.add(source.nextElement());
+        return list;
     }
     static <T> Collection<T> unmodifiableCollection(Collection<? extends T> source) { return new $FixedCollection<T>(source); }
     static <T> List<T> unmodifiableList(List<? extends T> source) { return new $FixedListView<T>(source); }

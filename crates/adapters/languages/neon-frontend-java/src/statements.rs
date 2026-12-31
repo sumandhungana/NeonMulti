@@ -7,8 +7,7 @@ use neon_hir::{self as hir, LocalId, LoopId};
 use neon_nir::{Constant, Type};
 
 use crate::ast::{
-    BinaryOp, Binding, Expression, ExpressionKind, ForEach, Loop, Statement, StatementKind, Switch,
-    TypeName, UnaryOp,
+    BinaryOp, Expression, ExpressionKind, ForEach, Loop, Statement, StatementKind, Switch, UnaryOp,
 };
 use crate::calls::Given;
 use crate::check::{MethodChecker, Name, Pending, Receiver, Result, Variable};
@@ -17,6 +16,7 @@ use crate::error::{JavaError, Position};
 use crate::exceptions::Exit;
 use crate::fold::{constant_value, fold, integer_value};
 use crate::generics::Context;
+use crate::patterns::has_patterns;
 use crate::types::{JavaType, OBJECT};
 use crate::values::{
     array_element, assignable, convert, expression, narrows, string, string_value, unary,
@@ -122,7 +122,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         Ok(checked)
     }
 
-    fn statement(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
+    pub(crate) fn statement(&mut self, statement: &'a Statement) -> Result<Vec<hir::Statement>> {
         if !self.classes.is_dependency(self.class) || self.is_probing || self.state.is_none() {
             return self.checked_statement(statement);
         }
@@ -269,6 +269,18 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     then_body,
                     else_body,
                 }]
+            }
+            StatementKind::Assert(condition, message) => {
+                // As with `java`, assertions are only checked by the compiler, unless somebody
+                // asks for more.
+                let (state, outer) = (self.state.clone(), self.scope.len());
+                self.condition(condition)?;
+                if let Some(message) = message {
+                    self.expression(message)?;
+                }
+                self.state = state;
+                self.scope.truncate(outer);
+                Vec::new()
             }
             StatementKind::Loop(statement) => {
                 let outer = self.scope.len();
@@ -523,8 +535,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         switch: &'a Switch,
         id: LoopId,
     ) -> Result<(Vec<hir::Statement>, State)> {
-        let value = self.expression(&switch.value)?;
-        let (ty, value) = self.unbox(value);
+        let (ty, value) = self.expression(&switch.value)?;
+        if has_patterns(switch) {
+            return self.pattern_cases(position, switch, id, (ty, value));
+        }
+        let (ty, value) = self.unbox((ty, value));
         let is_text = ty == JavaType::String;
         let enumeration = self.classes.enumeration(ty);
         if !is_text && enumeration.is_none() && (!ty.is_integral() || ty == JavaType::Long) {
@@ -620,7 +635,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Accounts for control reaching the end of a switch.
-    fn leave_switch(&mut self, is_expression: bool, position: Position) -> Result<()> {
+    pub(crate) fn leave_switch(&mut self, is_expression: bool, position: Position) -> Result<()> {
         if is_expression {
             return position.semantic("this case of a switch expression can end without a result");
         }
@@ -632,7 +647,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Lists the names and numbers of an enum's constants.
-    fn constants(&self, class: ClassIndex) -> impl Iterator<Item = (&'a str, i32)> {
+    pub(crate) fn constants(&self, class: ClassIndex) -> impl Iterator<Item = (&'a str, i32)> {
         let fields = &self.classes.list[class.0].source.fields;
         fields.iter().filter_map(|field| match &field.value {
             Some(Expression {
@@ -644,19 +659,27 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
     }
 
     /// Checks a case label for a switch on an enum. Returns the number of the constant.
-    fn constant_label(&self, label: &Expression, class: ClassIndex) -> Result<Constant> {
-        let enumeration = &self.classes.list[class.0].name;
+    pub(crate) fn constant_label(
+        &self,
+        label: &Expression,
+        class_index: ClassIndex,
+    ) -> Result<Constant> {
+        let enumeration = &self.classes.list[class_index.0].name;
         let ExpressionKind::Name(path) = &label.kind else {
             return label
                 .position
                 .semantic(format!("case labels must be constants of `{enumeration}`"));
         };
-        let [name] = &path[..] else {
-            return label
-                .position
-                .unsupported("case labels that name the enum of a constant");
+        let name = match &path[..] {
+            [name] => name,
+            [.., class, name] if *class == self.classes.list[class_index.0].source.name => name,
+            _ => {
+                return label
+                    .position
+                    .semantic(format!("case labels must be constants of `{enumeration}`"));
+            }
         };
-        match self.constants(class).find(|(other, _)| other == name) {
+        match self.constants(class_index).find(|(other, _)| other == name) {
             Some((_, ordinal)) => Ok(Constant::I32(ordinal)),
             None => label
                 .position
@@ -666,7 +689,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
     /// Checks a case label for a switch on values of type `ty`. For strings, returns
     /// the text, and its position among the labels as the value to compare.
-    fn label(
+    pub(crate) fn label(
         &mut self,
         label: &'a Expression,
         ty: JavaType,
@@ -987,13 +1010,13 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 let (_, value) = unary(source.position, UnaryOp::Not, JavaType::Boolean, operand)?;
                 (value, if_false, if_true)
             }
-            ExpressionKind::InstanceOf { value, ty, binding } => {
-                let test = self.instance_of(source.position, value, ty, binding.as_ref())?;
+            ExpressionKind::InstanceOf { value, pattern } => {
+                let (test, variables) = self.instance_of(source.position, value, pattern)?;
                 let if_false = self.state.clone();
-                if let Some(local) = test.1 {
+                for local in variables {
                     self.assign(local);
                 }
-                (test.0, self.state.clone(), if_false)
+                (test, self.state.clone(), if_false)
             }
             _ => {
                 let value = self.expression(source)?;
@@ -1013,53 +1036,6 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
             checked.1 = self.all_assigned();
         }
         Ok(checked)
-    }
-
-    /// Checks `instanceof`. Returns the variable that is assigned if it is true.
-    fn instance_of(
-        &mut self,
-        position: Position,
-        value: &'a Expression,
-        name: &'a TypeName,
-        binding: Option<&'a Binding>,
-    ) -> Result<(hir::Expression, Option<LocalId>)> {
-        let (from, value) = self.expression(value)?;
-        let to = self.resolve(name)?;
-        if !from.can_be(to) {
-            return position.semantic(format!("a value of type {from} cannot be a {to}"));
-        }
-        if !is_testable(from, to) {
-            return position.semantic(format!(
-                "a value of type {from} cannot safely be tested for {to}"
-            ));
-        }
-        let test = |value| {
-            let kind = hir::ExpressionKind::InstanceOf(to.heap_type(), Box::new(value));
-            expression(Type::Bool, kind)
-        };
-        let Some(binding) = binding else {
-            return Ok((test(value), None));
-        };
-        let mut statements = Vec::new();
-        let value = self.hold(from, value, &mut statements);
-        let local = self.declare(&binding.name, binding.position, to, binding.is_final)?;
-        self.mark_pattern_variable(local);
-        self.pattern_variables.push(local);
-        let converted = Box::new(convert(value.clone(), from, to));
-        let assignment = hir::ExpressionKind::Assign(local, converted);
-        let assignment = hir::Statement::Expression(expression(to.nir(), assignment));
-        let is_true = expression(
-            Type::Bool,
-            hir::ExpressionKind::Constant(Constant::Bool(true)),
-        );
-        let assigned = hir::ExpressionKind::Sequence(vec![assignment], Box::new(is_true));
-        let both = hir::ExpressionKind::And(
-            Box::new(test(value)),
-            Box::new(expression(Type::Bool, assigned)),
-        );
-        let both = Box::new(expression(Type::Bool, both));
-        let kind = hir::ExpressionKind::Sequence(statements, both);
-        Ok((expression(Type::Bool, kind), Some(local)))
     }
 
     pub(crate) fn expression_statement(
@@ -1086,7 +1062,7 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
 
 /// Whether `instanceof` can tell for a value of type `from` if it is a `to`. Objects do not
 /// know their type arguments, so these must follow from what is known already.
-fn is_testable(from: JavaType, to: JavaType) -> bool {
+pub(crate) fn is_testable(from: JavaType, to: JavaType) -> bool {
     match to {
         JavaType::Variable(_) => from.is_subtype(to),
         JavaType::Class(class) => {
@@ -1206,7 +1182,7 @@ fn convert_results(
 
 /// Moves the declarations of a case in front of the switch, since the variables are
 /// visible in later cases even if this one is skipped.
-fn hoist(body: &mut Vec<hir::Statement>, declarations: &mut Vec<hir::Statement>) {
+pub(crate) fn hoist(body: &mut Vec<hir::Statement>, declarations: &mut Vec<hir::Statement>) {
     let statements = std::mem::take(body);
     for statement in statements {
         let hir::Statement::Declare(local, value) = statement else {

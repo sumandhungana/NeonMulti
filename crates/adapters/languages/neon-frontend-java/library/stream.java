@@ -1923,12 +1923,12 @@ final class Collectors {
     static <T> Collector<T, ?, Set<T>> toUnmodifiableSet() {
         return Collectors.<T, Set<T>, Set<T>>$new(() -> new HashSet<T>(), (all, t) -> all.add(t), all -> (Set<T>) Set.of(all.toArray()));
     }
-    static Collector<String, ?, String> joining() {
-        return Collectors.<String, StringBuilder, String>$new(() -> new StringBuilder(), (all, t) -> all.append(t), all -> all.toString());
+    static Collector<CharSequence, ?, String> joining() {
+        return Collectors.<CharSequence, StringBuilder, String>$new(() -> new StringBuilder(), (all, t) -> all.append(t), all -> all.toString());
     }
-    static Collector<String, ?, String> joining(String separator) { return joining(separator, "", ""); }
-    static Collector<String, ?, String> joining(String separator, String prefix, String suffix) {
-        return Collectors.<String, StringJoiner, String>$new(() -> new StringJoiner(separator, prefix, suffix), (all, t) -> all.add(t), all -> all.toString());
+    static Collector<CharSequence, ?, String> joining(CharSequence separator) { return joining(separator, "", ""); }
+    static Collector<CharSequence, ?, String> joining(CharSequence separator, CharSequence prefix, CharSequence suffix) {
+        return Collectors.<CharSequence, StringJoiner, String>$new(() -> new StringJoiner(separator, prefix, suffix), (all, t) -> all.add(t), all -> all.toString());
     }
 
     static <T, K, U> Collector<T, ?, Map<K, U>> toMap(Function<? super T, ? extends K> key, Function<? super T, ? extends U> value) {
@@ -2082,19 +2082,19 @@ final class StringJoiner {
     private StringBuilder text;
     private String empty;
 
-    public StringJoiner(String separator) { this(separator, "", ""); }
-    public StringJoiner(String separator, String prefix, String suffix) {
-        this.prefix = Objects.requireNonNull(prefix, "The prefix must not be null");
-        this.separator = Objects.requireNonNull(separator, "The delimiter must not be null");
-        this.suffix = Objects.requireNonNull(suffix, "The suffix must not be null");
+    public StringJoiner(CharSequence separator) { this(separator, "", ""); }
+    public StringJoiner(CharSequence separator, CharSequence prefix, CharSequence suffix) {
+        this.prefix = Objects.requireNonNull(prefix, "The prefix must not be null").toString();
+        this.separator = Objects.requireNonNull(separator, "The delimiter must not be null").toString();
+        this.suffix = Objects.requireNonNull(suffix, "The suffix must not be null").toString();
     }
-    public StringJoiner setEmptyValue(String empty) {
-        this.empty = Objects.requireNonNull(empty, "The empty value must not be null");
+    public StringJoiner setEmptyValue(CharSequence empty) {
+        this.empty = Objects.requireNonNull(empty, "The empty value must not be null").toString();
         return this;
     }
-    public StringJoiner add(Object part) {
+    public StringJoiner add(CharSequence part) {
         if (text == null) text = new StringBuilder(prefix); else text.append(separator);
-        text.append(part);
+        text.append(String.valueOf(part));
         return this;
     }
     public int length() { return toString().length(); }

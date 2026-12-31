@@ -320,7 +320,11 @@ mod tests {
         ];
         let _: [extern "C" fn() -> Reference; 2] =
             [java::neon_java_line_separator, java::neon_java_read_line];
-        let _: [extern "C" fn() -> i64; 2] = [java::neon_java_millis, java::neon_java_nanos];
+        let _: [extern "C" fn() -> i64; 3] = [
+            java::neon_java_millis,
+            java::neon_java_nanos,
+            java::neon_java_random,
+        ];
         let _: extern "C" fn(i32) = java::neon_java_exit;
         let _: extern "C" fn(i32) -> i32 = java::neon_java_letter;
         let _: extern "C" fn() -> i32 = java::neon_java_processors;
@@ -443,6 +447,7 @@ mod tests {
                 ("neon_java_read_line", &[], Some(Ref)),
                 ("neon_java_millis", &[], Some(I64)),
                 ("neon_java_nanos", &[], Some(I64)),
+                ("neon_java_random", &[], Some(I64)),
                 ("neon_java_exit", &[I32], None),
                 ("neon_java_letter", &[I32], Some(I32)),
                 ("neon_java_processors", &[], Some(I32)),

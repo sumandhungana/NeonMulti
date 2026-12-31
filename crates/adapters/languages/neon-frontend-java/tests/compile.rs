@@ -857,7 +857,6 @@ fn compiles_calls_to_a_choice_only_where_there_is_one() {
 fn reports_unsupported_features_instead_of_guessing() {
     for (statements, about) in [
         ("Process s = null;", "the class `Process`"),
-        ("b = \"\" instanceof T(int x);", "record patterns"),
         (
             "int[] a = {}; System.out.println(a);",
             "printing a value of type int[]",
@@ -893,7 +892,6 @@ fn reports_unsupported_features_instead_of_guessing() {
             "System.out.println(switch (i) { case 1 -> 1; default -> 2L; });",
             "different types",
         ),
-        ("assert b;", "`assert`"),
         (
             "new Error().getStackTrace();",
             "the method `Error.getStackTrace`",
@@ -912,17 +910,8 @@ fn reports_unsupported_features_instead_of_guessing() {
             "the class `java.sql.SQLException`",
         ),
         ("@Test class T {}", "the annotation `@Test`"),
-        ("sealed class T {}", "sealed classes"),
         ("class T { <A> T(A a) {} }", "generic constructors"),
         ("class T { static native void f(); }", "`native`"),
-        (
-            "enum T { A; void f() { A.getDeclaringClass(); } }",
-            "the method `T.getDeclaringClass`",
-        ),
-        (
-            "enum T { A; void f() { switch (this) { case T.A: } } }",
-            "name the enum of a constant",
-        ),
         (
             "class T { static void f(Process s) {} }",
             "the class `Process`",
@@ -2673,4 +2662,238 @@ fn check_damaged(source: &str) {
             });
         }
     });
+}
+
+/// `javac` 21 accepts these, except for the last ones, where `_` needs Java 22.
+#[test]
+fn accepts_patterns_and_sealed_classes() {
+    for members in [
+        "sealed interface S permits A,B{} record A(int x) implements S{} record B() implements S{} static int f(S s){return switch(s){case A a->1;case B b->2;};}",
+        "sealed interface S permits A{} static non-sealed class A implements S{} static class B extends A{}",
+        "static int f(Object o){return switch(o){case Object c->1;};}",
+        "static void f(Object o){switch(o){case String s when s.length()>1: break;case Integer i:break;default:}}",
+        "static int f(Integer o){return switch(o){case 1->2;case Integer i->1;};}",
+        "static int f(Integer o){return switch(o){case null->2;case Integer i->1;};}",
+        "record P(int x,String y){} static int f(Object o){if(!(o instanceof P(int a,var b)))return 0;return a+b.length();}",
+        "record P(Object x,Object y){} static int f(P p){return switch(p){case P(String a,Object b)->1;case P(Object a,Object b)->2;};}",
+        "sealed interface S permits A,B{} record A() implements S{} record B() implements S{} record P(S x,S y){} static int f(P p){return switch(p){case P(A a,A b)->1;case P(A a,B b)->2;case P(B a,A b)->3;case P(B a,B b)->4;};}",
+        "sealed interface S<T> permits A,B{} record A<T>() implements S<T>{} record B() implements S<String>{} static int f(S<Integer> p){return switch(p){case A<Integer> a->1;};}",
+        "enum E{X,Y} static int f(E e){return switch(e){case X->1;case Y->2;case null->3;};}",
+        "enum E{X,Y} static void f(E e){switch(e){case X->{}}}",
+        "enum E{X,Y} static int f(E e){return switch(e){case E.X->1;case E.Y->3;};}",
+        "static void f(Object o){int x; switch(o){case String s->x=1;case Object p->x=2;} System.out.println(x);}",
+        "static int f(Object o){switch(o){case String s->{return 1;}case Object p->{return 2;}}}",
+        "static int f(Object o){switch(o){case String s:return 1;case Object p:return 2;}}",
+        "static void f(){java.util.Comparator<String> c=new java.util.Comparator<>(){public int compare(String a,String b){return 0;}};}",
+        "static <T extends Comparable<T>> int f(Object o){return switch(o){case Integer i when i>0->1;case Number n->2;case int[] a->a.length;case Object x->0;};}",
+        "static int f(Object o){final int k=1;return switch(o){case Integer i when i==k->1;default->0;};}",
+        "sealed interface S permits A,B{} static final class A implements S{} static abstract sealed class B implements S permits C{} static final class C extends B{} static int f(S s){return switch(s){case A a->1;case C c->2;};}",
+        "sealed interface S permits E{} enum E implements S{X,Y} static int f(S s){return switch(s){case E e->1;};}",
+        "record P(int x, String y) {} static int f(Object o) { return switch (o) { case P(_, var _) -> 1; case Integer _, String _ -> 2; case Object _ -> 3; }; }",
+        "static void f(int[] a) { for (var _ : a) {} int _ = 1; int _ = 2; try { f(a); } catch (Exception _) {} java.util.function.BiFunction<Integer, Integer, Integer> g = (_, _) -> 1; Runnable r = () -> {}; java.util.function.Function<Integer, Integer> h = _ -> 1; }",
+        "int sealed; int permits; int non; int when; int f() { int sealed = 5; return sealed - non - sealed; }",
+    ] {
+        let result = compile_file(&format!("class T {{ {members} }}"));
+        assert!(result.is_ok(), "{members}: {:?}", result.err());
+    }
+}
+
+/// `javac` rejects all of these as well.
+#[test]
+fn rejects_invalid_patterns_and_sealed_classes() {
+    for (members, about) in [
+        (
+            "sealed interface S permits A,B{} record A(int x) implements S{} record B() implements S{} static int f(S s){return switch(s){case A a->1;};}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "sealed interface S permits A,B{} record A(int x) implements S{} record B() implements S{} static int f(S s){return switch(s){case A a when a.x()>1->1;case B b->2;};}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "sealed interface S permits A,B{} record A(int x) implements S{} record B() implements S{} static void f(S s){switch(s){case A a->{}}}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "sealed interface S permits A{} static class A implements S{}",
+            "a class that extends the sealed class `S` must be `final`, `sealed` or `non-sealed`",
+        ),
+        (
+            "sealed interface S permits A{} static final class A{}",
+            "class `A` must extend `S` directly",
+        ),
+        (
+            "sealed interface S permits A{} static final class A implements S{} static final class B implements S{}",
+            "this class is not allowed to extend the sealed class `S`",
+        ),
+        (
+            "sealed interface S{}",
+            "no class extends the sealed class `S`",
+        ),
+        (
+            "static non-sealed class A{}",
+            "a class that is `non-sealed` must extend a sealed one",
+        ),
+        (
+            "static int f(Object o){return switch(o){case Number c->1;case Integer s->2;default->3;};}",
+            "a case above already matches all of these values",
+        ),
+        (
+            "static int f(Object o){return switch(o){case Object c->1;default->3;};}",
+            "`default` can never match after a pattern for all values",
+        ),
+        (
+            "static int f(Object o){return switch(o){case String s->1;};}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "static int f(Object o){return switch(o){default->3;case String s->1;};}",
+            "a pattern after `default` can never match",
+        ),
+        (
+            "static void f(Object o){switch(o){case String s: System.out.println();case Integer i:break;default:}}",
+            "the previous case must not continue into one with variables",
+        ),
+        (
+            "static int f(Integer o){return switch(o){case Integer i->1;case 1->2;};}",
+            "a case above already matches all of these values",
+        ),
+        (
+            "static int f(Integer o){return switch(o){case null->2;case null,default->1;};}",
+            "there is already a case for this value",
+        ),
+        (
+            "static int f(String o){return switch(o){case String s when false->1;default->2;};}",
+            "this condition is never true",
+        ),
+        (
+            "record P(int x,String y){} static boolean f(Object o){return o instanceof P(int a);}",
+            "the record `T.P` has 2 components, not 1",
+        ),
+        (
+            "record P(int x,String y){} static boolean f(Object o){return o instanceof P(long a,var b);}",
+            "a value of type int cannot match a pattern of type long",
+        ),
+        (
+            "record P(int x,String y){} static boolean f(Object o){return o instanceof P(int a,Integer b);}",
+            "a value of type String cannot be a Integer",
+        ),
+        (
+            "record P(int x,String y){} static int f(Object o){return o instanceof P(int a,var b)?a:b.length();}",
+            "variable `b` is not defined",
+        ),
+        (
+            "record P(int x,String y){} static boolean f(Object o){return o instanceof P(int a,var a);}",
+            "variable `a` is already defined",
+        ),
+        (
+            "static boolean f(Object o){return o instanceof String(var a);}",
+            "String is not a record",
+        ),
+        (
+            "record P(Object x,Object y){} static int f(P p){return switch(p){case P(String a,Object b)->1;case P(Object a,String b)->2;};}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "sealed interface S permits A,B{} record A() implements S{} record B() implements S{} record P(S x,S y){} static int f(P p){return switch(p){case P(A a,A b)->1;case P(A a,B b)->2;case P(B a,A b)->3;};}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "enum E{X,Y} static int f(E e){return switch(e){case X->1;case null->3;};}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "static int f(int e){return switch(e){case 1->1;case null->3;default->2;};}",
+            "a value of type int cannot be compared to patterns or `null`",
+        ),
+        (
+            "static void f(Object o){int x; switch(o){case String s->x=1;case Object p->{}} System.out.println(x);}",
+            "variable `x` might not have been assigned",
+        ),
+        (
+            "static void f(Object o){switch(o){case String s->System.out.println(s);default->System.out.println(s);}}",
+            "variable `s` is not defined",
+        ),
+        (
+            "static void f(){int x;assert (x=1)>0;System.out.println(x);}",
+            "variable `x` might not have been assigned",
+        ),
+        (
+            "static void f(){assert 1;}",
+            "a condition must be boolean, not int",
+        ),
+        (
+            "static void f(java.util.List<String> o){if(o instanceof java.util.ArrayList<Integer> x){}}",
+            "a value of type List<String> cannot safely be tested for ArrayList<Integer>",
+        ),
+        (
+            "sealed interface S permits A,B{} static final class A implements S{} static sealed class B implements S permits C{} static final class C extends B{} static int f(S s){return switch(s){case A a->1;case C c->2;};}",
+            "this switch does not cover all possible values; it needs a `default` case",
+        ),
+        (
+            "static int f(Object o){return switch(o){case Integer i,String s->1;default->2;};}",
+            "a case with several patterns cannot have variables",
+        ),
+        (
+            "static int f() { int _ = 1; return _; }",
+            "expected an expression",
+        ),
+        (
+            "static boolean f() { return 1 instanceof int x; }",
+            "is not an object",
+        ),
+        (
+            "sealed final class A {}",
+            "`sealed` and `non-sealed` are not allowed here",
+        ),
+        (
+            "sealed interface S permits A { } record A() implements S { } static void f() { class B implements S { } }",
+            "not allowed to extend",
+        ),
+        (
+            "static int f(Object o) { return switch (o) { case String s, 1 -> 1; default -> 2; }; }",
+            "both constants and patterns",
+        ),
+    ] {
+        let error = compile_file(&format!("class T {{ {members} }}")).expect_err(members);
+        assert!(error.message.contains(about), "{members}: {error}");
+        assert_ne!(error.kind, Unsupported, "{members}: {error}");
+    }
+}
+
+#[test]
+fn strings_are_sequences_of_characters() {
+    for members in [
+        "static CharSequence f(CharSequence c) { return f(\"\" + c.length()); }",
+        "static CharSequence[] f() { return new String[] { \"a\" }; }",
+        "static boolean f(CharSequence c) { return c instanceof String s && s.isEmpty(); }",
+        "static String f(CharSequence c) { return (String) c + new String(new StringBuilder(c)); }",
+        "static CharSequence f(boolean b) { return b ? \"a\" : new StringBuffer(); }",
+        "static <T extends CharSequence & Comparable<T>> int f(T a) { return a.compareTo(a) + a.length(); } static int g() { return f(\"a\"); }",
+        "static String f(byte[] b) throws java.io.UnsupportedEncodingException { return new String(b, \"UTF-8\"); }",
+    ] {
+        let result = compile_file(&format!("class T {{ {members} }}"));
+        assert!(result.is_ok(), "{members}: {:?}", result.err());
+    }
+    for (members, about) in [
+        (
+            "static String f(CharSequence c) { return c; }",
+            "cannot convert CharSequence to String",
+        ),
+        (
+            "static String f(byte[] b) { return new String(b, \"UTF-8\"); }",
+            "UnsupportedEncodingException",
+        ),
+        (
+            "static class C implements CharSequence { public int length() { return 0; } }",
+            "must be abstract or implement the method",
+        ),
+        (
+            "static Integer f(CharSequence c) { return (Integer) c; }",
+            "Integer",
+        ),
+    ] {
+        let result = compile_file(&format!("class T {{ {members} }}"));
+        assert_rejected(result, Semantic, about);
+    }
 }

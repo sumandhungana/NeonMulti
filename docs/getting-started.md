@@ -21,14 +21,37 @@ There is no package yet; [build it yourself](#build-neonmulti-yourself).
 ```sh
 neon run Main.java                        # compile and run
 neon run Echo.java one two                # with arguments for the program
+neon run                                  # the Java project in the current folder
+neon run path/to/project                  # or in another one
 neon build Main.java -o main.exe          # create an executable
-neon fetch                                # download the libraries in a pom.xml
+neon fetch                                # download the libraries of a project
 neon languages                            # list the languages
 ```
 
 A Java program can have several files. Name the one with `main`, and the others are found by
 their packages: the class `shop.model.Item` is in `shop/model/Item.java`, next to
 `shop/Main.java`.
+
+### Projects for Maven and Gradle
+
+In the folder with `pom.xml`, `build.gradle` or `build.gradle.kts`, no file has to be named:
+
+```text
+crud/
+  pom.xml
+  src/main/java/com/example/crud/App.java
+  src/main/java/com/example/crud/model/User.java
+  src/main/java/com/example/crud/repository/UserRepository.java
+  src/main/java/com/example/crud/service/UserService.java
+
+> cd crud
+> neon fetch      # only if the project uses libraries
+> neon run
+```
+
+If several classes have a `main` method, the build file decides, or you name the file. Neither
+Maven, Gradle nor a JDK is needed. The version of Java in the build file does not matter. What works
+is described in [java.md](java.md).
 
 The executable that `neon build` creates also runs on computers without `neon`.
 
@@ -66,6 +89,7 @@ Each line of NIR ends with the place in the source code that it came from:
 | `neon` is not recognized | Open a new terminal after installing |
 | `cannot run clang` | Install `neon` again. If you build it yourself, set `NEON_CLANG` and open a new terminal |
 | `runtime library not found` | Install `neon` again. If you build it yourself, run `cargo build --workspace` |
+| `the project can start with several files` | Name one of the files that the message lists |
 | `not supported yet: ...` | See [java.md](java.md) for what works |
 | `clang failed`, with undefined symbols on Windows | Rust and clang must match: both GNU, or both MSVC |
 | `internal compiler error` | This is a bug in NeonMulti. Please report the program |

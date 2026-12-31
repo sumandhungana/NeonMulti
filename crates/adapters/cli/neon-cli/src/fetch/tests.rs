@@ -408,3 +408,23 @@ fn lock_files_cannot_name_other_files() {
     assert!(parse_lock("abc g:a:1 a-sources.jar").is_err());
     assert!(file_names(&[]).is_empty());
 }
+
+#[test]
+fn projects_for_gradle_use_the_newest_versions() {
+    let test = Test::new();
+    test.library("g:a:1", &dependencies(&["g:b:1", "g:x:1"]));
+    test.library("g:b:1", &dependencies(&["g:c:1.10"]));
+    test.library("g:c:1.2", &dependencies(&["g:old:1"]));
+    test.library("g:c:1.10", "");
+    test.library("g:d:3", "");
+    test.describe("g:bom:1", &managed(&["g:d:3"]));
+    let script = "dependencies {\n  implementation 'g:c:1.2'\n  implementation('g:a:1') { exclude \
+                  module: 'x' }\n  implementation platform('g:bom:1')\n  implementation 'g:d'\n}";
+    fs::write(test.path("build.gradle"), script).unwrap();
+    let report = fetch_from(&test.path("build.gradle"), &test.repository()).unwrap();
+    assert!(report.ends_with("4 libraries in `libs`: 4 downloaded, 0 already there, 0 removed\n"));
+    assert_eq!(
+        test.files(),
+        ["a-1", "b-1", "c-1.10", "d-3"].map(|name| format!("{name}-sources.jar"))
+    );
+}

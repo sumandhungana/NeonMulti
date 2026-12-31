@@ -1,0 +1,54 @@
+[0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, 121] 12 20
+[100, 4, -1, 25, 36, 49, 64, 81, 100, 121, 7] 100 7 -1 3 10 true
+[121, 81, 49, 25, 7, 5] true 132952863 [81, 49]
+121;81;49;25;7;5;[121, 81, 49, 25, 7, 5] 5
+java.lang.ArrayIndexOutOfBoundsException: Array index out of range: 6
+java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length 20
+java.lang.ArrayIndexOutOfBoundsException: 7 >= 6
+java.lang.ArrayIndexOutOfBoundsException: 9 > 6
+java.lang.ArrayIndexOutOfBoundsException: Array index out of range: 8
+java.lang.ArrayIndexOutOfBoundsException: Array index out of range: 8
+java.lang.ArrayIndexOutOfBoundsException: Array index out of range: -3
+java.util.ConcurrentModificationException: null
+java.util.NoSuchElementException: null
+java.lang.IllegalArgumentException: Illegal Capacity: -1
+[a, b] b2batruetrue
+java.util.EmptyStackException: null
+java.lang.ArrayIndexOutOfBoundsException: Array index out of range: 0
+{k28=24, k27=12, k26=16, k22=32, k9=27, k38=30, k37=39, k36=18, k35=31, k34=37, k32=11, k31=14, k18=33, k49=19, k17=35, k46=28, k45=23, k14=13, k13=25, k43=29, k42=34, k11=36, k10=2} 23
+[k28, k27, k26, k22, k9, k38, k37, k36, k35, k34, k32, k31, k18, k49, k17, k46, k45, k14, k13, k43, k42, k11, k10] [24, 12, 16, 32, 27, 30, 39, 18, 31, 37, 11, 14, 33, 19, 35, 28, 23, 13, 25, 29, 34, 36, 2] false false
+k28k27k26k22k9k38k37k36k35k34k32k31k18k49k17k46k45k14k13k43k42k11k10241216322730391831371114331935282313252934362
+{k27=12, k26=16, k20=1, k36=18, k32=11, k31=14, k49=19, new=3, k14=13, k10=2} true {one=1} -1
+java.lang.NullPointerException
+java.lang.NullPointerException
+java.lang.NullPointerException
+java.util.ConcurrentModificationException: null
+{-70=-10, -7=-1, 56=8, -14=-2, 49=7, -21=-3, 42=6, -28=-4, 35=5, -35=-5, 28=4, -42=-6, 21=3, -49=-7, 14=2, -56=-8, 7=1, -63=-9, 63=9, 0=0}
+[color]=[red]
+[empty]=[]
+[esc aped=key]=[tab	here A\ q]
+[last]=[1]
+[long]=[one, two, three]
+[name]=[Neon Multi  ]
+[size]=[20]
+[spaced]=[value here]
+[url]=[http://x.y/z?a=b]
+nullotherred8false20
+{esc aped=key=tab	here A\ q, size=20, last=1, name=Neon Multi  , spaced=value here, url=http://x.y/z?a=b, long=one, two, three, empty=}
+9 [esc aped=key, size, last, name, spaced, url, long, empty]
+java.lang.IllegalArgumentException: Malformed \uxxxx encoding.
+java.lang.NullPointerException
+java.lang.NullPointerException
+{MONDAY=moon, FRIDAY=fish, SUNDAY=null} 3 fishnulltruetruenullfalse
+{MONDAY=moon!, TUESDAY=tuesday, SUNDAY=sun} sunnull true 2{MONDAY=moon!, TUESDAY=tuesday}
+java.lang.NullPointerException
+java.lang.IllegalArgumentException: Specified map is empty
+[SATURDAY, SUNDAY] [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY] [TUESDAY, WEDNESDAY, THURSDAY][]7
+[TUESDAY, WEDNESDAY, THURSDAY, SATURDAY] falsefalsefalsetrue[MONDAY, FRIDAY]4
+java.lang.IllegalArgumentException: FRIDAY > MONDAY
+java.lang.IllegalArgumentException: Collection is empty
+[ADD, TIMES] [TIMES] class OldCollections$Operation class OldCollections$Operation$1 class OldCollections$Day
+Day[MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]Operation[ADD, TIMES]truefalsefalsetrue
+Quiet is known
+Quiet starts
+2

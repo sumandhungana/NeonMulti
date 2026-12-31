@@ -11,6 +11,19 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 ## What works
 
+- Projects in the layout of Maven and Gradle, with `neon run` in their folder; see
+  [below](#projects). Code written for Java 8, 11, 17 or 21 is treated alike.
+- `sealed` classes and interfaces; patterns in `switch` and `instanceof`, with records within
+  records, `when`, `case null` and `var`; `_` for variables that are not needed.
+- `assert`, which is only checked by the compiler, since `java` ignores it without `-ea`.
+- `CharSequence`, also with classes of one's own, and `StringBuffer`.
+- `Vector`, `Hashtable`, `Enumeration` and `Properties`, with the same order as in Java; `EnumMap`
+  and `EnumSet`.
+- `getFirst`, `removeLast`, `reversed` and the like of lists, deques, and ordered sets and maps;
+  `subMap`, `headSet`, `descendingMap` and the other views of `TreeMap` and `TreeSet`.
+- `UUID`, `SecureRandom`, with numbers from the operating system, and `Base64`; `getBytes` and
+  `new String` of bytes, with `Charset` for UTF-8, UTF-16, ASCII and ISO 8859-1.
+- `Thread.ofVirtual`, `startVirtualThread` and `newVirtualThreadPerTaskExecutor`.
 - Libraries in source form, in the folder `libs` next to the program; see
   [below](#using-libraries).
 - Annotations, which have no effect besides `@Override`, and `@interface`.
@@ -107,9 +120,26 @@ To install and use it, see [getting-started.md](getting-started.md).
 
 Everything else is reported as "not supported yet" with its position.
 
+### Projects
+
+`neon run`, `neon build` and `neon emit` accept a folder, a `pom.xml`, a `build.gradle` or a
+`build.gradle.kts` instead of a source file. Without any, they use the current folder.
+
+- Sources are in `src/main/java`. Without a build file, they can be in `src` or the folder itself.
+- The program starts with the main class that the build file names: `mainClass` of a plugin or the
+  property `exec.mainClass` for Maven, and `mainClass`, `mainClassName` or `Main-Class` for
+  Gradle. Otherwise, it is the only class with a `main` method.
+- Build files are read, not run. Of those for Gradle, `neon` understands libraries written as
+  text, as `group: ..., name: ..., version: ...` and with `platform`; `exclude` and
+  `transitive = false`; and variables with a fixed text, also from `gradle.properties`. Anything
+  else in `dependencies` is an error with its line. As with Gradle, the newest version of a
+  library wins.
+- Projects of several modules, version catalogs (`libs.versions.toml`), generated code, and
+  files in `src/main/resources` are missing.
+
 ### Using libraries
 
-`neon fetch` downloads the libraries that a `pom.xml` names, and those that they need, from Maven
+`neon fetch` downloads the libraries that a `pom.xml` or a build file of Gradle names, and those that they need, from Maven
 Central. It needs no Maven or JDK, only `curl`, which Windows and macOS come with:
 
 ```xml
@@ -132,8 +162,7 @@ org.json:json:20240303 (Public Domain)
 ```
 
 It also writes `neon.lock` with the checksums of the libraries. Keep that file in version control,
-so that everybody gets the same ones. Projects for Gradle can list their libraries in such a
-`pom.xml` as well. `NEON_REPOSITORY` names another repository, by its address or as a folder.
+so that everybody gets the same ones. `NEON_REPOSITORY` names another repository, by its address or as a folder.
 
 Libraries can also be added by hand.
 
@@ -198,18 +227,18 @@ The program also ends with a message if all threads wait for each other.
   few rare escapes as not supported when the program runs. A group that matches nothing
   within a repetition, as in `(\b)*`, can be reported differently than in Java.
 - `Character.isLetter` counts a few more characters outside of ASCII than Java does.
-- Views such as `subMap` and `headSet`, and `mapMulti` are missing.
+- `mapMulti` of streams is missing.
 - `parallel` streams run like others. A collection that changes while a stream reads it is
   noticed at the next element, which can be earlier than in Java.
-- Streams have the type of an abstract class instead of an interface, and
-  `Collectors.joining` only joins strings.
+- Streams have the type of an abstract class instead of an interface.
 - A name that `import static` takes from several classes is not supported.
 - `Map.of` and `Set.of` have the order in which the elements are given. Java's order
   differs between runs.
 - A `HashMap` with very many colliding keys can have another order than in Java, which
-  then uses trees. `Stack` extends `ArrayList` instead of `Vector`.
+  then uses trees.
 - Programs with many collections or streams take two to five seconds to compile.
-- Anonymous classes with `<>` or after `outer.new`, and `outer.super(...)`, are missing.
+- Anonymous classes with `<>` only work as the initial value of a variable or field of the same
+  class with exact type arguments. Those after `outer.new`, and `outer.super(...)`, are missing.
   A class within a method cannot hide another one there that has the same name.
 - Each evaluation of a lambda expression creates an object, also where Java reuses one.
 - Generic constructors, and types such as `A<B>.C.D`, are missing. A few calls need explicit type arguments that Java can infer.
@@ -221,12 +250,13 @@ The program also ends with a message if all threads wait for each other.
 - `toUpperCase` and `toLowerCase` know a newer version of Unicode than Java 21 does. This
   affects 24 rare characters.
 - `Double.parseDouble` does not accept hexadecimal numbers.
-- `getDeclaringClass` of enums is missing.
 - `Enum` and `Record` can be used as types, but not `Comparable`.
 - Output is always UTF-8. Java may use another encoding on Windows.
 - Stack traces leave out the methods of the Java library. A `NoClassDefFoundError` for a
   class that could not be initialized does not name the cause.
-- `assert` and `getStackTrace` are missing.
+- `getStackTrace` is missing, and assertions cannot be enabled.
+- An exception from the method that returns a component of a record is not wrapped in a
+  `MatchException` when a pattern calls it.
 - Trigonometric functions, `exp`, `log`, `cbrt` and `pow` can differ in the last digit,
   which Java permits.
 - Constructors that call each other in a circle with `this(...)` are not rejected.
@@ -249,7 +279,11 @@ The program also ends with a message if all threads wait for each other.
 - `BigDecimal` has no `MathContext`, and `BigInteger` no operations on bits such as `and`.
 - `URLEncoder` and `URLDecoder` only know UTF-8, and `Locale` only `ROOT`, `ENGLISH` and `US`.
 - A mark in a `BufferedReader` stays valid, however much is read after it.
-- `Writer.append` only takes strings and characters, since `CharSequence` is missing.
+- Virtual threads are threads of the operating system, so a program can have hundreds, but not
+  hundreds of thousands of them. Their `toString` does not name the thread that runs them.
+- `Properties` can only be read from a `Reader`, and `store` is missing. `UUID.nameUUIDFromBytes`,
+  the class `Dictionary`, and all other encodings are missing as well.
+- `Hashtable` and `Vector` extend `AbstractMap` and `AbstractList` like their successors.
 
 ## Plan
 
@@ -269,8 +303,16 @@ The program also ends with a message if all threads wait for each other.
 | J7a (done) | Formatting, regular expressions, input, resources, random numbers | J6 |
 | J7b (done) | Inner classes without `static`, local classes, initializer blocks | J6c |
 | J7c (done) | Streams, `import static` | J6 |
+| J8a (done) | Projects by their folder, build files of Gradle | L4 |
+| J8b (done) | The language of Java 21: sealed classes, patterns, `assert` | J5 |
+| J8c (done) | The classes that old and new programs use most: `CharSequence`, `StringBuffer`, `Vector`, `Hashtable`, `EnumMap`, `Properties`, `UUID`, `Base64`, `getBytes`, `getFirst`, `reversed`, `subMap`, virtual threads | - |
+| J8d | Files: `File`, `FileReader`, `FileWriter`, `Files`, `Path`, resources of a project | The platform layer of the runtime |
+| J8e | Dates and times: `java.time`, `Date`, `SimpleDateFormat`; `java.util.logging`, which prints them | J8c |
+| J8f | Databases: `java.sql` | J8d, and a decision on drivers |
+| J8g | Sockets and a small HTTP server | J8d |
+| J8h | Projects of several modules, version catalogs | J8a |
 
-Programs of several files and libraries have their steps in
+[ADR 22](adr/0022-java-projects.md) explains J8. Programs of several files and libraries have their steps in
 [ADR 20](adr/0020-libraries-from-source.md), all of which are done for Java. The garbage
 collector has its own steps in [ADR 17](adr/0017-garbage-collection.md), and
 threads have theirs in [ADR 18](adr/0018-threads.md).

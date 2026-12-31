@@ -3,8 +3,8 @@
 use crate::ast::{
     Access, BaseType, BinaryOp, Binding, Block, Case, Catch, Class, ClassForm, Constructor,
     Expression, ExpressionKind, Field, File, ForEach, Import, Lambda, LambdaBody, LambdaParameter,
-    Literal, Loop, Method, MethodReference, Parameter, Qualifier, Record, Statement, StatementKind,
-    Switch, Try, TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
+    Literal, Loop, Method, MethodReference, Parameter, Pattern, Qualifier, Record, Statement,
+    StatementKind, Switch, Try, TypeArgument, TypeName, TypeParameter, UnaryOp, Variable,
 };
 use crate::error::{JavaError, Position};
 use std::collections::HashMap;
@@ -62,6 +62,9 @@ struct Modifiers {
     is_synchronized: bool,
     is_volatile: bool,
     is_transient: bool,
+    is_sealed: bool,
+    /// Whether it has `non-sealed`.
+    is_open: bool,
     /// Where `@Override` is, if it is there.
     override_position: Option<Position>,
 }
@@ -97,6 +100,8 @@ struct Parser {
     /// The classes within methods that are visible, with their unique names.
     local_classes: Vec<(String, String)>,
     annotations: Vec<(Position, Vec<String>)>,
+    /// The type of the variable whose initial value starts at a token.
+    expected_type: Option<(usize, TypeName)>,
 }
 
 /// The class around anonymous classes.
@@ -137,6 +142,7 @@ impl Parser {
             name_count: 0,
             local_classes: Vec::new(),
             annotations: Vec::new(),
+            expected_type: None,
         }
     }
 
@@ -216,6 +222,14 @@ impl Parser {
         let name = name.clone();
         self.bump();
         Ok(name)
+    }
+
+    /// Reads the name of a new variable. `_` stands for one that nothing can use.
+    fn variable_name(&mut self) -> Result<String> {
+        if self.eat_keyword("_") {
+            return Ok(self.new_name());
+        }
+        self.identifier()
     }
 
     fn primitive_type(&mut self) -> Option<JavaType> {
@@ -336,6 +350,19 @@ impl Parser {
                 TokenKind::Keyword("native") => {
                     return position.unsupported("the modifier `native`");
                 }
+                TokenKind::Identifier(name) if name == "sealed" && self.is_modifier_before(1) => {
+                    &mut modifiers.is_sealed
+                }
+                TokenKind::Identifier(name)
+                    if name == "non"
+                        && self.is_symbol_at(1, "-")
+                        && matches!(self.kind_at(2), TokenKind::Identifier(name) if name == "sealed")
+                        && self.is_modifier_before(3) =>
+                {
+                    self.bump();
+                    self.bump();
+                    &mut modifiers.is_open
+                }
                 TokenKind::Symbol("@") if !self.is_annotation_type(0) => {
                     self.annotation(&mut modifiers)?;
                     continue;
@@ -348,6 +375,24 @@ impl Parser {
             *flag = true;
             self.bump();
         }
+    }
+
+    /// Whether a class or another modifier follows, so that `sealed` in front of it is not a name.
+    fn is_modifier_before(&self, offset: usize) -> bool {
+        matches!(
+            self.kind_at(offset),
+            TokenKind::Keyword(
+                "class"
+                    | "interface"
+                    | "abstract"
+                    | "final"
+                    | "public"
+                    | "protected"
+                    | "private"
+                    | "static"
+                    | "strictfp"
+            )
+        )
     }
 
     /// Whether `@interface` starts at an offset.
@@ -441,9 +486,6 @@ impl Parser {
 
     fn class_after_modifiers(&mut self, modifiers: &Modifiers) -> Result<Class> {
         let position = self.position();
-        if matches!(self.peek(), TokenKind::Identifier(name) if name == "sealed" || name == "non") {
-            return position.unsupported("sealed classes");
-        }
         let is_record = self.is_record();
         let is_enum = !is_record && self.eat_keyword("enum");
         let is_annotation = self.eat("@");
@@ -455,6 +497,12 @@ impl Parser {
         }
         if (is_enum && modifiers.is_final) || ((is_enum || is_record) && modifiers.is_abstract) {
             return position.syntax("enums and records cannot have this modifier");
+        }
+        if (modifiers.is_sealed || modifiers.is_open)
+            && (is_enum || is_record || is_annotation || modifiers.is_final)
+            || (modifiers.is_sealed && modifiers.is_open)
+        {
+            return position.syntax("`sealed` and `non-sealed` are not allowed here");
         }
         let position = self.position();
         let name = self.identifier()?;
@@ -485,6 +533,16 @@ impl Parser {
                 interfaces.push(self.base_type()?);
             }
         }
+        let mut permits = Vec::new();
+        if modifiers.is_sealed
+            && matches!(self.peek(), TokenKind::Identifier(name) if name == "permits")
+        {
+            self.bump();
+            permits.push(self.base_type()?);
+            while self.eat(",") {
+                permits.push(self.base_type()?);
+            }
+        }
         self.expect("{")?;
         if is_annotation {
             // Nothing can ask for the members, which only exist for tools and reflection.
@@ -502,6 +560,9 @@ impl Parser {
             is_interface,
             is_abstract: modifiers.is_abstract || is_interface,
             is_final: modifiers.is_final || is_record,
+            is_sealed: modifiers.is_sealed,
+            is_open: modifiers.is_open,
+            permits,
             superclass,
             interfaces,
             fields: Vec::new(),
@@ -752,6 +813,9 @@ impl Parser {
             is_interface: false,
             is_abstract: false,
             is_final: true,
+            is_sealed: false,
+            is_open: false,
+            permits: Vec::new(),
             superclass,
             interfaces: Vec::new(),
             fields: Vec::new(),
@@ -1023,6 +1087,7 @@ impl Parser {
             let mut field_type = ty.clone();
             self.brackets(&mut field_type);
             let value = if self.eat("=") {
+                self.expect_type(Some(&field_type));
                 Some(self.initial_value()?)
             } else {
                 None
@@ -1308,12 +1373,39 @@ impl Parser {
         }
     }
 
+    /// Remembers the type of the variable whose initial value comes next.
+    fn expect_type(&mut self, ty: Option<&TypeName>) {
+        self.expected_type = ty.map(|ty| (self.next, ty.clone()));
+    }
+
+    /// The type arguments that `<>` stands for in an anonymous class: those of the variable that
+    /// it is the value of, if that has the same class. Other cases need inference.
+    fn diamond(&self, start: usize, ty: &TypeName) -> Option<Vec<TypeArgument>> {
+        let (index, expected) = self.expected_type.as_ref()?;
+        let (BaseType::Class(own), BaseType::Class(other)) = (&ty.base, &expected.base) else {
+            return None;
+        };
+        let arguments = expected.arguments.as_ref()?;
+        let is_exact = |argument: &TypeArgument| matches!(argument, TypeArgument::Type(_));
+        let is_same = *index == start && own == other && expected.dimensions == 0;
+        (is_same && arguments.iter().all(is_exact)).then(|| arguments.clone())
+    }
+
     /// Parses the creation of an object or array after `new`.
     fn creation(&mut self, position: Position) -> Result<Expression> {
+        let start = self.next.saturating_sub(1);
         let mut ty = self.base_type()?;
+        let diamond = if ty.arguments.as_ref().is_some_and(Vec::is_empty) {
+            self.diamond(start, &ty)
+        } else {
+            None
+        };
         if self.eat("(") {
             let arguments = self.arguments()?;
             if self.eat("{") {
+                if diamond.is_some() {
+                    ty.arguments = diamond;
+                }
                 let (method, is_static) = self
                     .surroundings
                     .last()
@@ -1518,17 +1610,45 @@ impl Parser {
         while !self.eat("}") {
             let position = self.position();
             let mut labels = Vec::new();
-            let is_default = self.eat_keyword("default");
+            let mut patterns = Vec::new();
+            let mut guard = None;
+            let mut is_default = self.eat_keyword("default");
             if !is_default {
                 if !self.eat_keyword("case") {
                     return self.expected("`case`, `default` or `}`");
                 }
                 let outer = std::mem::replace(&mut self.is_in_label, true);
-                labels.push(self.nested(Self::conditional)?);
-                while self.eat(",") {
-                    labels.push(self.nested(Self::conditional)?);
+                loop {
+                    let is_after_null = matches!(
+                        labels[..],
+                        [Expression {
+                            kind: ExpressionKind::Literal(Literal::Null),
+                            ..
+                        }]
+                    );
+                    if is_after_null && self.eat_keyword("default") {
+                        is_default = true;
+                        break;
+                    }
+                    if self.is_pattern() {
+                        patterns.push(self.pattern(true)?);
+                    } else {
+                        labels.push(self.nested(Self::conditional)?);
+                    }
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                if !patterns.is_empty()
+                    && matches!(self.peek(), TokenKind::Identifier(name) if name == "when")
+                {
+                    self.bump();
+                    guard = Some(self.nested(Self::conditional)?);
                 }
                 self.is_in_label = outer;
+                if !patterns.is_empty() && !labels.is_empty() {
+                    return position.syntax("a case cannot have both constants and patterns");
+                }
             }
             let is_arrow = self.is_symbol("->");
             if !is_arrow && !self.is_symbol(":") {
@@ -1560,6 +1680,8 @@ impl Parser {
             cases.push(Case {
                 position,
                 labels,
+                patterns,
+                guard,
                 is_default,
                 body,
             });
@@ -1569,6 +1691,91 @@ impl Parser {
             has_arrows,
             cases,
         })
+    }
+
+    /// Whether a `case` continues with a pattern instead of a constant.
+    fn is_pattern(&self) -> bool {
+        let mut offset = match self.peek() {
+            TokenKind::Keyword("final") | TokenKind::Symbol("@") => return true,
+            TokenKind::Keyword(word) => return JavaType::from_keyword(word).is_some(),
+            TokenKind::Identifier(_) => 1,
+            _ => return false,
+        };
+        while self.is_symbol_at(offset, ".")
+            && matches!(self.kind_at(offset + 1), TokenKind::Identifier(_))
+        {
+            offset += 2;
+        }
+        let Some(mut offset) = self.after_inner_type(offset) else {
+            return false;
+        };
+        while self.is_symbol_at(offset, "[") && self.is_symbol_at(offset + 1, "]") {
+            offset += 2;
+        }
+        self.is_symbol_at(offset, "(") || self.is_variable_name(offset)
+    }
+
+    /// Parses a pattern. After `instanceof`, a type does not need a variable.
+    fn pattern(&mut self, needs_name: bool) -> Result<Pattern> {
+        let start = self.position();
+        let is_final = self.variable_modifiers()?;
+        let ty = self.ty()?;
+        if self.is_symbol("(") {
+            if is_final {
+                return start.syntax("a record pattern cannot be `final`");
+            }
+            self.bump();
+            let mut components = Vec::new();
+            while !self.eat(")") {
+                if !components.is_empty() {
+                    self.expect(",")?;
+                }
+                components.push(self.nested(Self::component_pattern)?);
+            }
+            return Ok(Pattern::Record {
+                position: start,
+                ty,
+                components,
+            });
+        }
+        let binding = if needs_name || self.is_variable_name(0) {
+            self.binding(is_final)?
+        } else {
+            None
+        };
+        Ok(Pattern::Type {
+            ty: Some(ty),
+            binding,
+        })
+    }
+
+    /// Parses a pattern for a component of a record, which can also be `_` or begin with `var`.
+    fn component_pattern(&mut self) -> Result<Pattern> {
+        let is_var = matches!(self.peek(), TokenKind::Identifier(name) if name == "var")
+            && self.is_variable_name(1);
+        if is_var {
+            self.bump();
+        }
+        if is_var || matches!(self.peek(), TokenKind::Keyword("_")) {
+            return Ok(Pattern::Type {
+                ty: None,
+                binding: self.binding(false)?,
+            });
+        }
+        self.pattern(true)
+    }
+
+    /// Reads the variable of a pattern, which does not exist for `_`.
+    fn binding(&mut self, is_final: bool) -> Result<Option<Binding>> {
+        if self.eat_keyword("_") {
+            return Ok(None);
+        }
+        let position = self.position();
+        Ok(Some(Binding {
+            name: self.identifier()?,
+            position,
+            is_final,
+        }))
     }
 
     fn arrow_body(&mut self, is_expression: bool) -> Result<Statement> {
@@ -1602,7 +1809,14 @@ impl Parser {
         while self.is_symbol_at(offset, "[") && self.is_symbol_at(offset + 1, "]") {
             offset += 2;
         }
-        matches!(self.kind_at(offset), TokenKind::Identifier(_))
+        self.is_variable_name(offset)
+    }
+
+    fn is_variable_name(&self, offset: usize) -> bool {
+        matches!(
+            self.kind_at(offset),
+            TokenKind::Identifier(_) | TokenKind::Keyword("_")
+        )
     }
 
     /// Parses a variable declaration without the semicolon, if there is one.
@@ -1614,7 +1828,7 @@ impl Parser {
         let is_final = self.variable_modifiers()?;
         let start = self.position();
         let is_var = matches!(self.peek(), TokenKind::Identifier(name) if name == "var")
-            && matches!(self.kind_at(1), TokenKind::Identifier(_));
+            && self.is_variable_name(1);
         let ty = if is_var {
             self.bump();
             None
@@ -1636,7 +1850,7 @@ impl Parser {
         let mut variables = Vec::new();
         loop {
             let position = self.position();
-            let name = self.identifier()?;
+            let name = self.variable_name()?;
             let own_type = match &ty {
                 Some(ty) if self.is_symbol("[") => {
                     let mut ty = ty.clone();
@@ -1646,6 +1860,7 @@ impl Parser {
                 _ => None,
             };
             let value = if self.eat("=") {
+                self.expect_type(own_type.as_ref().or(ty.as_ref()));
                 Some(self.initial_value()?)
             } else {
                 None
@@ -1730,7 +1945,17 @@ impl Parser {
                 let statement = self.synchronized(position, lock, body)?;
                 return Ok(statement.kind);
             }
-            TokenKind::Keyword("assert") => return position.unsupported("`assert`"),
+            TokenKind::Keyword("assert") => {
+                self.bump();
+                let condition = self.expression()?;
+                let message = if self.eat(":") {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                self.expect(";")?;
+                return Ok(StatementKind::Assert(condition, message));
+            }
             _ => {}
         }
         if let Some(statement) = self.loop_statement(Vec::new())? {
@@ -1944,7 +2169,7 @@ impl Parser {
                 types.push(self.base_type()?);
             }
             let position = self.position();
-            let name = self.identifier()?;
+            let name = self.variable_name()?;
             self.expect(")")?;
             catches.push(Catch {
                 types,
@@ -2264,25 +2489,10 @@ impl Parser {
 
     /// Parses what follows `instanceof`.
     fn instance_of(&mut self, position: Position, value: Expression) -> Result<Expression> {
-        let is_final = self.variable_modifiers()?;
-        let ty = self.ty()?;
-        if self.is_symbol("(") {
-            return self.position().unsupported("record patterns");
-        }
-        let binding_position = self.position();
-        let binding = if matches!(self.peek(), TokenKind::Identifier(_)) {
-            Some(Binding {
-                name: self.identifier()?,
-                position: binding_position,
-                is_final,
-            })
-        } else {
-            None
-        };
+        // `case a instanceof T when` cannot occur, so a name is always that of a variable.
         let kind = ExpressionKind::InstanceOf {
             value: Box::new(value),
-            ty,
-            binding,
+            pattern: self.pattern(false)?,
         };
         self.build(position, kind)
     }
@@ -2478,7 +2688,7 @@ impl Parser {
         if self.is_in_label && !self.is_symbol("(") {
             return false;
         }
-        if matches!(self.peek(), TokenKind::Identifier(_)) {
+        if self.is_variable_name(0) {
             return self.is_symbol_at(1, "->");
         }
         let mut offset = 1;
@@ -2508,7 +2718,7 @@ impl Parser {
                 }
                 let is_final = self.variable_modifiers()?;
                 let is_var = matches!(self.peek(), TokenKind::Identifier(name) if name == "var")
-                    && matches!(self.kind_at(1), TokenKind::Identifier(_));
+                    && self.is_variable_name(1);
                 let is_named = self.is_symbol_at(1, ",") || self.is_symbol_at(1, ")");
                 let ty = if is_var {
                     self.bump();
@@ -2520,7 +2730,7 @@ impl Parser {
                 };
                 let position = self.position();
                 parameters.push(LambdaParameter {
-                    name: self.identifier()?,
+                    name: self.variable_name()?,
                     position,
                     is_final,
                     ty,
@@ -2528,7 +2738,7 @@ impl Parser {
             }
         } else {
             parameters.push(LambdaParameter {
-                name: self.identifier()?,
+                name: self.variable_name()?,
                 position,
                 is_final: false,
                 ty: None,

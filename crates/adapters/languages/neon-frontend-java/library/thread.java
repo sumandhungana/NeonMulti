@@ -20,7 +20,7 @@ class Thread implements Runnable {
     // The number of the thread in the runtime, or 0 before it starts.
     private int $number;
     private int $priority = NORM_PRIORITY;
-    private boolean $isDaemon;
+    private boolean $isDaemon, $isVirtual;
     private UncaughtExceptionHandler $handler;
     // The values of variables that each thread has for itself.
     HashMap<ThreadLocal<?>, Object> $locals;
@@ -39,6 +39,37 @@ class Thread implements Runnable {
             $priority = creator.$priority;
         }
     }
+    // A virtual one. Here, those are threads of the system as well.
+    Thread(Runnable action, String name, boolean isVirtual) {
+        this(Objects.requireNonNull(action), name);
+        $isVirtual = $isDaemon = isVirtual;
+        if (isVirtual) $priority = NORM_PRIORITY;
+    }
+
+    interface Builder {
+        Builder name(String name);
+        Builder name(String prefix, long start);
+        Thread unstarted(Runnable action);
+        Thread start(Runnable action);
+        ThreadFactory factory();
+        interface OfVirtual extends Builder {
+            OfVirtual name(String name);
+            OfVirtual name(String prefix, long start);
+        }
+        interface OfPlatform extends Builder {
+            OfPlatform name(String name);
+            OfPlatform name(String prefix, long start);
+            OfPlatform daemon(boolean isDaemon);
+            default OfPlatform daemon() { return daemon(true); }
+            OfPlatform priority(int priority);
+        }
+    }
+    static Builder.OfVirtual ofVirtual() { return new $VirtualBuilder(); }
+    static Builder.OfPlatform ofPlatform() { return new $PlatformBuilder(); }
+    static Thread startVirtualThread(Runnable action) { return ofVirtual().start(action); }
+    static String $newName() { return "Thread-" + $named++; }
+    public final boolean isVirtual() { return $isVirtual; }
+
     // The first thread.
     private Thread(int number) {
         $action = null;
@@ -187,14 +218,16 @@ class Thread implements Runnable {
     public final String getName() { return $name; }
     public final void setName(String name) { $name = Objects.requireNonNull(name, "name cannot be null"); }
     public long getId() { return $identifier; }
+    public final long threadId() { return $identifier; }
     public final int getPriority() { return $priority; }
     // Turns do not depend on it, which Java permits.
     public final void setPriority(int priority) {
         if (priority < MIN_PRIORITY || priority > MAX_PRIORITY) throw new IllegalArgumentException();
-        $priority = priority;
+        if (!$isVirtual) $priority = priority;
     }
     public final boolean isDaemon() { return $isDaemon; }
     public final void setDaemon(boolean isDaemon) {
+        if ($isVirtual && !isDaemon) throw new IllegalArgumentException("'false' not legal for virtual threads");
         if (isAlive()) throw new IllegalThreadStateException();
         $isDaemon = isDaemon;
     }
@@ -202,7 +235,10 @@ class Thread implements Runnable {
     public void setUncaughtExceptionHandler(UncaughtExceptionHandler handler) { $handler = handler; }
     static UncaughtExceptionHandler getDefaultUncaughtExceptionHandler() { return $handlerForAll; }
     static void setDefaultUncaughtExceptionHandler(UncaughtExceptionHandler handler) { $handlerForAll = handler; }
-    public String toString() { return "Thread[#" + $identifier + "," + $name + "," + $priority + ",main]"; }
+    public String toString() {
+        if ($isVirtual) return "VirtualThread[#" + $identifier + ($name.isEmpty() ? "" : "," + $name) + "]/runnable";
+        return "Thread[#" + $identifier + "," + $name + "," + $priority + ",main]";
+    }
 }
 
 class ThreadLocal<T> {
@@ -236,3 +272,61 @@ class IllegalThreadStateException extends IllegalArgumentException {
     public IllegalThreadStateException(String message) { super(message); }
 }
 
+
+abstract class $AnyBuilder implements Thread.Builder {
+    String $prefix;
+    // The number after the name, or -1.
+    private long next = -1;
+    void $name(String name, long start) {
+        if (start < -1) throw new IllegalArgumentException("'start' is negative");
+        $prefix = Objects.requireNonNull(name);
+        next = start;
+    }
+    String $next() { return next < 0 ? $prefix : $prefix + next++; }
+    public Thread start(Runnable action) {
+        Thread thread = unstarted(action);
+        thread.start();
+        return thread;
+    }
+    public ThreadFactory factory() { return action -> unstarted(action); }
+}
+class $VirtualBuilder extends $AnyBuilder implements Thread.Builder.OfVirtual {
+    public Thread.Builder.OfVirtual name(String name) {
+        $name(name, -1);
+        return this;
+    }
+    public Thread.Builder.OfVirtual name(String prefix, long start) {
+        if (start < 0) throw new IllegalArgumentException("'start' is negative");
+        $name(prefix, start);
+        return this;
+    }
+    public Thread unstarted(Runnable action) { return new Thread(action, $prefix == null ? "" : $next(), true); }
+}
+class $PlatformBuilder extends $AnyBuilder implements Thread.Builder.OfPlatform {
+    // 0 if it is like that of the creator.
+    private int priority, daemon;
+    public Thread.Builder.OfPlatform name(String name) {
+        $name(name, -1);
+        return this;
+    }
+    public Thread.Builder.OfPlatform name(String prefix, long start) {
+        if (start < 0) throw new IllegalArgumentException("'start' is negative");
+        $name(prefix, start);
+        return this;
+    }
+    public Thread.Builder.OfPlatform daemon(boolean isDaemon) {
+        daemon = isDaemon ? 1 : 2;
+        return this;
+    }
+    public Thread.Builder.OfPlatform priority(int priority) {
+        if (priority < Thread.MIN_PRIORITY || priority > Thread.MAX_PRIORITY) throw new IllegalArgumentException();
+        this.priority = priority;
+        return this;
+    }
+    public Thread unstarted(Runnable action) {
+        Thread thread = new Thread(Objects.requireNonNull(action), $prefix == null ? Thread.$newName() : $next());
+        if (daemon != 0) thread.setDaemon(daemon == 1);
+        if (priority != 0) thread.setPriority(priority);
+        return thread;
+    }
+}

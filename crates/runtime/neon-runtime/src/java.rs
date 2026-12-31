@@ -391,6 +391,16 @@ pub extern "C" fn neon_java_nanos() -> i64 {
     })
 }
 
+/// Implements `neon_abi::runtime::JAVA_RANDOM`.
+#[unsafe(no_mangle)]
+pub extern "C" fn neon_java_random() -> i64 {
+    match neon_platform::random() {
+        Ok(bytes) => i64::from_ne_bytes(bytes),
+        // Numbers that somebody could guess would be worse than none.
+        Err(error) => fail(&format!("cannot get random numbers: {error}")),
+    }
+}
+
 /// Implements `neon_abi::runtime::JAVA_EXIT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn neon_java_exit(code: i32) {

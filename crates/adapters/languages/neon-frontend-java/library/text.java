@@ -298,7 +298,7 @@ final class Pattern {
     }
     static Pattern compile(String pattern) { return new Pattern(pattern, 0); }
     static Pattern compile(String pattern, int flags) { return new Pattern(pattern, flags); }
-    static boolean matches(String pattern, String text) { return compile(pattern).matcher(text).matches(); }
+    static boolean matches(String pattern, CharSequence text) { return compile(pattern).matcher(text).matches(); }
     static String quote(String text) {
         StringBuilder quoted = new StringBuilder();
         for (char c : text.toCharArray()) {
@@ -310,13 +310,14 @@ final class Pattern {
     public String pattern() { return pattern; }
     public int flags() { return flags; }
     public String toString() { return pattern; }
-    public Matcher matcher(String text) { return new Matcher(this, Objects.requireNonNull(text)); }
+    public Matcher matcher(CharSequence text) { return new Matcher(this, text.toString()); }
     public Predicate<String> asPredicate() { return s -> matcher(s).find(); }
     public Predicate<String> asMatchPredicate() { return s -> matcher(s).matches(); }
 
-    public String[] split(String text) { return split(text, 0); }
-    public Stream<String> splitAsStream(String text) { return Arrays.stream(split(text)); }
-    public String[] split(String text, int limit) {
+    public String[] split(CharSequence text) { return split(text, 0); }
+    public Stream<String> splitAsStream(CharSequence text) { return Arrays.stream(split(text)); }
+    public String[] split(CharSequence source, int limit) {
+        String text = source.toString();
         List<String> parts = new ArrayList<String>();
         Matcher matcher = matcher(text);
         int start = 0;
@@ -819,7 +820,7 @@ final class Matcher {
     // For loops, how often they ran and where the last time began.
     final int[] $counts, $positions;
     private boolean isFound;
-    private int next;
+    private int next, appended;
 
     Matcher(Pattern pattern, String text) {
         this.pattern = pattern;
@@ -841,7 +842,7 @@ final class Matcher {
         return isFound;
     }
     public Matcher reset() {
-        next = 0;
+        next = appended = 0;
         isFound = false;
         return this;
     }
@@ -936,6 +937,22 @@ final class Matcher {
             }
         }
     }
+    public Matcher appendReplacement(StringBuilder result, String replacement) {
+        int start = start();
+        StringBuilder expanded = new StringBuilder();
+        expand(replacement, expanded);
+        result.append($text, appended, start).append(expanded);
+        appended = end();
+        return this;
+    }
+    public StringBuilder appendTail(StringBuilder result) { return result.append($text.substring(appended)); }
+    public Matcher appendReplacement(StringBuffer result, String replacement) {
+        StringBuilder added = new StringBuilder();
+        appendReplacement(added, replacement);
+        result.append(added);
+        return this;
+    }
+    public StringBuffer appendTail(StringBuffer result) { return result.append($text.substring(appended)); }
     private String replace(String replacement, boolean isOnce) {
         reset();
         StringBuilder result = new StringBuilder();
@@ -959,7 +976,8 @@ interface Closeable extends AutoCloseable { void close() throws IOException; }
 interface Flushable { void flush() throws IOException; }
 interface Appendable {
     Appendable append(char character) throws IOException;
-    Appendable append(String text) throws IOException;
+    Appendable append(CharSequence text) throws IOException;
+    Appendable append(CharSequence text, int start, int end) throws IOException;
 }
 interface Serializable { }
 
@@ -1005,9 +1023,12 @@ class PrintStream implements Appendable {
         print(character);
         return this;
     }
-    public PrintStream append(String text) {
-        print(text);
+    public PrintStream append(CharSequence text) {
+        print(String.valueOf(text));
         return this;
+    }
+    public PrintStream append(CharSequence text, int start, int end) {
+        return append((text == null ? "null" : text).subSequence(start, end));
     }
     public void flush() { $Trace.print_error(""); }
 }
@@ -1176,15 +1197,18 @@ abstract class Writer implements Appendable, Closeable, Flushable {
         write(character);
         return this;
     }
-    public Writer append(String text) throws IOException {
+    public Writer append(CharSequence text) throws IOException {
         write(String.valueOf(text));
         return this;
+    }
+    public Writer append(CharSequence text, int start, int end) throws IOException {
+        return append((text == null ? "null" : text).subSequence(start, end));
     }
     public abstract void flush() throws IOException;
     public abstract void close() throws IOException;
 }
 class StringWriter extends Writer {
-    private final StringBuilder text = new StringBuilder();
+    private final StringBuffer text = new StringBuffer();
     public StringWriter() { }
     public StringWriter(int size) {
         if (size < 0) throw new IllegalArgumentException("Negative buffer size");
@@ -1200,10 +1224,14 @@ class StringWriter extends Writer {
         write(character);
         return this;
     }
-    public StringWriter append(String added) {
+    public StringWriter append(CharSequence added) {
         write(String.valueOf(added));
         return this;
     }
+    public StringWriter append(CharSequence added, int start, int end) {
+        return append((added == null ? "null" : added).subSequence(start, end));
+    }
+    public StringBuffer getBuffer() { return text; }
     public String toString() { return text.toString(); }
     public void flush() { }
     public void close() throws IOException { }
@@ -1290,6 +1318,13 @@ class URLEncoder {
     }
     static String encode(String text, String encoding) throws UnsupportedEncodingException {
         $check(encoding);
+        return $encode(text);
+    }
+    static String encode(String text, Charset encoding) {
+        if (encoding.$kind != 0) throw new UnsupportedOperationException("not supported yet: the encoding " + encoding);
+        return $encode(text);
+    }
+    private static String $encode(String text) {
         StringBuilder result = new StringBuilder();
         for (int i = 0; i < text.length(); i++) {
             int c = text.codePointAt(i);
@@ -1644,6 +1679,8 @@ class Random {
 class $Clock {
     static native long millis();
     static native long nanos();
+    // Bits that nobody can predict.
+    static native long random();
     static native void exit(int code);
     // What kind of letter a character is: 1 for any, plus 2 for upper or 4 for lower case.
     static native int letter(int character);

@@ -44,6 +44,7 @@ const LIBRARY: &str = concat!(
     include_str!("../library/text.java"),
     include_str!("../library/math.java"),
     include_str!("../library/stream.java"),
+    include_str!("../library/everyday.java"),
     include_str!("../library/concurrent.java")
 );
 
@@ -173,7 +174,11 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
                     checker.method_name = "static";
                     Some(or_failing(checker.initializer())?)
                 }
-                Code::Dispatch(..) | Code::TypeName | Code::CheckStore | Code::Describe => {
+                Code::Dispatch(..)
+                | Code::TypeName
+                | Code::CheckStore
+                | Code::Describe
+                | Code::EnumConstants => {
                     last.push((index, class, code));
                     None
                 }
@@ -194,6 +199,7 @@ fn compile_all(classes: &Classes<'_>, paths: &[String]) -> Result<Compiled> {
             functions[index] = Some(match code {
                 Code::Dispatch(class, method) => checker.dispatcher((class, method)),
                 Code::CheckStore => checker.store_check(&classes.arrays.borrow()),
+                Code::EnumConstants => checker.enum_constants(),
                 Code::Describe => checker.describe(&classes.functions.borrow(), paths),
                 _ => checker.type_name(&classes.arrays.borrow()),
             });
@@ -890,6 +896,9 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         };
         let is_interface = matches!(ty, JavaType::Class(class)
             if self.classes.list[class.index as usize].source.is_interface);
+        if let Some(class) = self.classes.enumeration(ty) {
+            self.classes.note_enum(class);
+        }
         let name = self.classes.name_of(ty);
         let arguments = vec![
             string(&name.encode_utf16().collect::<Vec<_>>()),

@@ -1,0 +1,11 @@
+Created User{id=1, name='ann', email='a@x'}
+Created User{id=2, name='bob', email='b@x'}
+User{id=1, name='ann', email='a@x'}
+Updated User{id=1, name='anna', email='a@x'}
+User{id=1, name='anna', email='a@x'}
+Deleted 2
+Error: No user 2
+Error: No user 2
+Created User{id=3, name='cy', email='c@x'}
+User{id=3, name='cy', email='c@x'}
+Unknown command help

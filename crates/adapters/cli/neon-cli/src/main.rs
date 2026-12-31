@@ -5,6 +5,7 @@ mod archive;
 mod fetch;
 mod files;
 mod languages;
+mod project;
 mod trace;
 
 use std::ffi::OsString;
@@ -21,19 +22,21 @@ const USAGE: &str = "\
 NeonMulti native compiler
 
 Usage:
-  neon run <FILE> [ARGUMENT...]    Compile a program and run it
-  neon build <FILE> [-o <OUTPUT>]  Compile a program to a native executable
+  neon run <PATH> [ARGUMENT...]    Compile a program and run it
+  neon build <PATH> [-o <OUTPUT>]  Compile a program to a native executable
   neon emit nir <FILE>             Print the NIR of a program
   neon emit llvm <FILE>            Print the LLVM IR of a program
   neon languages                   List the source languages
-  neon fetch [POM]                 Download the libraries that a pom.xml names to
-                                   the folder libs next to it, as source code
+  neon fetch [PATH]                Download the libraries that a project names to
+                                   its folder libs, as source code
 
-The language is chosen by the extension of FILE.
+PATH is a source file, whose extension decides on the language, or a Java
+project: a folder, a pom.xml, a build.gradle or a build.gradle.kts. Without
+PATH, it is the current folder.
 
 Options:
   --trace          Show the language and each stage while compiling; goes before
-                   FILE
+                   PATH
   -h, --help       Print this help
   -V, --version    Print version information
 
@@ -74,9 +77,17 @@ fn parse_arguments(arguments: &[OsString]) -> Result<Command, String> {
         [] | ["-h" | "--help"] => Ok(Command::Help),
         ["-V" | "--version"] => Ok(Command::Version),
         ["languages"] => Ok(Command::Languages),
+        ["run"] => Ok(Command::Run {
+            source: ".".into(),
+            arguments: Vec::new(),
+        }),
         ["run", _, ..] => Ok(Command::Run {
             source: path(1),
             arguments: arguments[2..].to_vec(),
+        }),
+        ["build"] => Ok(Command::Build {
+            source: ".".into(),
+            output: None,
         }),
         ["build", _] => Ok(Command::Build {
             source: path(1),
@@ -92,12 +103,11 @@ fn parse_arguments(arguments: &[OsString]) -> Result<Command, String> {
         }),
         ["emit", "nir", _] => Ok(Command::EmitNir(path(2))),
         ["emit", "llvm", _] => Ok(Command::EmitLlvm(path(2))),
-        ["fetch"] => Ok(Command::Fetch("pom.xml".into())),
+        ["fetch"] => Ok(Command::Fetch(".".into())),
         ["fetch", _] => Ok(Command::Fetch(path(1))),
-        [
-            command @ ("run" | "build" | "emit" | "languages" | "fetch"),
-            ..,
-        ] => Err(format!("wrong arguments for `{command}`")),
+        [command @ ("build" | "emit" | "languages" | "fetch"), ..] => {
+            Err(format!("wrong arguments for `{command}`"))
+        }
         [other, ..] => Err(format!("unknown command `{other}`")),
     }
 }
@@ -155,6 +165,7 @@ fn run(
 
 /// Executes a command and returns the exit code.
 fn execute(command: Command, observer: &dyn Observer) -> Result<i32, AdapterError> {
+    let find = |path: &Path| project::main_file(path, &languages::frontends());
     match command {
         Command::Help => println!("{USAGE}"),
         Command::Version => println!(
@@ -163,25 +174,30 @@ fn execute(command: Command, observer: &dyn Observer) -> Result<i32, AdapterErro
             NirVersion::CURRENT
         ),
         Command::Languages => print!("{}", languages::overview()),
-        Command::Fetch(pom) => print!("{}", fetch::fetch(&pom)?),
-        Command::Run { source, arguments } => return run(&source, &arguments, observer),
+        Command::Fetch(pom) => print!("{}", fetch::fetch(&project::build_file(&pom)?)?),
+        Command::Run { source, arguments } => {
+            return run(&find(&source)?, &arguments, observer)
+                .map_err(|error| project::explain(&source, error));
+        }
         Command::Build { source, output } => {
-            let output = output.unwrap_or_else(|| default_output(&source));
-            compile(&source, observer, |compiler, source| {
+            let file = find(&source)?;
+            let output = output.unwrap_or_else(|| default_output(&file));
+            compile(&file, observer, |compiler, source| {
                 compiler.build(source, &output)
-            })?;
+            })
+            .map_err(|error| project::explain(&source, error))?;
         }
         Command::EmitNir(source) => {
             print!(
                 "{}",
-                compile(&source, observer, |compiler, source| compiler
+                compile(&find(&source)?, observer, |compiler, source| compiler
                     .to_nir(source))?
             );
         }
         Command::EmitLlvm(source) => {
             print!(
                 "{}",
-                compile(&source, observer, |compiler, source| compiler
+                compile(&find(&source)?, observer, |compiler, source| compiler
                     .to_code(source))?
             );
         }
@@ -251,7 +267,12 @@ mod tests {
         assert_eq!(parse(&["build", "-o", "b", "a.nir"]), build(Some("b")));
         let emit = Command::EmitLlvm("a.nir".into());
         assert_eq!(parse(&["emit", "llvm", "a.nir"]), Ok(emit));
-        assert_eq!(parse(&["fetch"]), Ok(Command::Fetch("pom.xml".into())));
+        assert_eq!(parse(&["fetch"]), Ok(Command::Fetch(".".into())));
+        let here = Command::Run {
+            source: ".".into(),
+            arguments: Vec::new(),
+        };
+        assert_eq!(parse(&["run"]), Ok(here));
         assert_eq!(
             parse(&["fetch", "a/b.xml"]),
             Ok(Command::Fetch("a/b.xml".into()))
@@ -262,8 +283,7 @@ mod tests {
     fn rejects_unknown_and_incomplete_commands() {
         for arguments in [
             &["frob"][..],
-            &["build"],
-            &["run"],
+            &["build", "a", "b"],
             &["emit", "x", "a"],
             &["fetch", "a", "b"],
         ] {

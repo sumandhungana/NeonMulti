@@ -61,6 +61,8 @@ pub(crate) enum Code<'a> {
     Describe,
     /// A method that checks whether an array can hold an object.
     CheckStore,
+    /// A method that returns the constants of the enum with a name.
+    EnumConstants,
 }
 
 /// A method or constructor.
@@ -183,6 +185,8 @@ pub(crate) struct Classes<'a> {
     pub(crate) lambdas: RefCell<Vec<LambdaClass>>,
     /// Whether the code so far creates objects of each class.
     created: RefCell<Vec<bool>>,
+    /// The enums that class literals name.
+    enums: RefCell<Vec<ClassIndex>>,
     /// Functions that were compiled along with the code around them.
     kept: RefCell<HashMap<usize, hir::Function>>,
     /// What to compile, in the order of the functions' indices.
@@ -223,6 +227,7 @@ impl<'a> Classes<'a> {
             ),
             lambdas: RefCell::new(Vec::new()),
             created: RefCell::new(Vec::new()),
+            enums: RefCell::new(Vec::new()),
             kept: RefCell::new(HashMap::new()),
             functions: RefCell::new(Vec::new()),
             origins: RefCell::new(Vec::new()),
@@ -347,6 +352,7 @@ impl<'a> Classes<'a> {
             ancestors.sort_unstable();
             classes.list[index].ancestors = ancestors;
         }
+        classes.check_sealed()?;
         for index in (0..classes.list.len()).map(ClassIndex) {
             if !classes.is_dependency(index) {
                 classes.check_surrounding_classes(index)?;
@@ -364,7 +370,11 @@ impl<'a> Classes<'a> {
                 arguments,
                 ..comparable
             });
-            generics::set_string_supertypes(&[OBJECT, comparable]);
+            let mut supertypes = vec![OBJECT, comparable];
+            if let Some(sequence) = classes.in_library("CharSequence") {
+                supertypes.push(classes.raw_type(sequence));
+            }
+            generics::set_string_supertypes(&supertypes);
         }
 
         // Fields of superclasses come first, and those have fewer ancestors.
@@ -672,6 +682,96 @@ impl<'a> Classes<'a> {
         Ok(())
     }
 
+    /// The classes that may extend a sealed one directly.
+    pub(crate) fn permitted(&self, class: ClassIndex) -> Vec<ClassIndex> {
+        let source = self.list[class.0].source;
+        if !source.permits.is_empty() {
+            let names = source.permits.iter();
+            return names
+                .filter_map(|name| self.permitted_class(name, class).ok())
+                .collect();
+        }
+        let extends = |other: &Class<'_>| {
+            other.source.position.file == source.position.file
+                && (other.superclass == Some(class) || other.interfaces.contains(&class))
+        };
+        let classes = self.list.iter().enumerate();
+        classes
+            .filter(|(_, other)| extends(other))
+            .map(|(index, _)| ClassIndex(index))
+            .collect()
+    }
+
+    fn permitted_class(
+        &self,
+        name: &ast::TypeName,
+        from: ClassIndex,
+    ) -> Result<ClassIndex, JavaError> {
+        match &name.base {
+            ast::BaseType::Class(path) => match self.find_path(path, from) {
+                Some((class, count)) if count == path.len() => Ok(class),
+                _ => self.unknown_class(name.position, path, from),
+            },
+            ast::BaseType::Basic(ty) => name
+                .position
+                .semantic(format!("`{ty}` cannot extend a class")),
+        }
+    }
+
+    /// Checks that sealed classes and those that extend them agree. The authors of libraries
+    /// compiled them already.
+    fn check_sealed(&self) -> Result<(), JavaError> {
+        for index in (0..self.list.len()).map(ClassIndex) {
+            let class = &self.list[index.0];
+            let source = class.source;
+            if class.is_library || self.is_dependency(index) {
+                continue;
+            }
+            if source.is_sealed {
+                for name in &source.permits {
+                    let permitted = &self.list[self.permitted_class(name, index)?.0];
+                    if permitted.superclass != Some(index) && !permitted.interfaces.contains(&index)
+                    {
+                        return name.position.semantic(format!(
+                            "class `{}` must extend `{}` directly",
+                            permitted.source.simple_name, source.simple_name
+                        ));
+                    }
+                }
+                if self.permitted(index).is_empty() {
+                    return source.position.semantic(format!(
+                        "no class extends the sealed class `{}`",
+                        source.simple_name
+                    ));
+                }
+            }
+            let mut supertypes = class.superclass.iter().chain(&class.interfaces);
+            let sealed = supertypes.find(|other| self.list[other.0].source.is_sealed);
+            let Some(&sealed) = sealed else {
+                if source.is_open {
+                    return source
+                        .position
+                        .semantic("a class that is `non-sealed` must extend a sealed one");
+                }
+                continue;
+            };
+            let name = &self.list[sealed.0].source.simple_name;
+            // The constants of a sealed enum do not exist, and those of others are part of it.
+            if source.is_in_method() || !self.permitted(sealed).contains(&index) {
+                return source.position.semantic(format!(
+                    "this class is not allowed to extend the sealed class `{name}`"
+                ));
+            }
+            if !(source.is_final || source.is_enum() || source.is_sealed || source.is_open) {
+                return source.position.semantic(format!(
+                    "a class that extends the sealed class `{name}` must be `final`, `sealed` or \
+                     `non-sealed`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn collect_ancestors(
         &self,
         index: ClassIndex,
@@ -747,7 +847,7 @@ impl<'a> Classes<'a> {
                     _ if method.is_abstract => Target::Function(Cell::new(None)),
                     ("units", _) => Target::Intrinsic(Intrinsic::Units),
                     ("unit", _) => Target::Intrinsic(Intrinsic::Unit),
-                    ("type_name" | "describe" | "check_store", _) => {
+                    ("type_name" | "describe" | "check_store" | "enum_constants", _) => {
                         Target::Function(Cell::new(None))
                     }
                     (_, Some(function)) => Target::Runtime(function),
@@ -766,6 +866,8 @@ impl<'a> Classes<'a> {
                 Code::Describe
             } else if method.body.is_none() && method.name == "check_store" && is_library {
                 Code::CheckStore
+            } else if method.body.is_none() && method.name == "enum_constants" && is_library {
+                Code::EnumConstants
             } else {
                 Code::Method(method)
             };
@@ -1707,6 +1809,34 @@ impl<'a> Classes<'a> {
         })
     }
 
+    /// Remembers that the program can ask for the constants of an enum by its class.
+    pub(crate) fn note_enum(&self, class: ClassIndex) {
+        let mut enums = self.enums.borrow_mut();
+        if self.list[class.0].source.is_enum() && !enums.contains(&class) {
+            enums.push(class);
+        }
+    }
+
+    /// The enums whose class the code so far can get, by its name or from a constant.
+    pub(crate) fn known_enums(&self) -> Vec<ClassIndex> {
+        let created = self.created.borrow();
+        let enums = self.enums.borrow();
+        let classes = (0..self.list.len()).map(ClassIndex);
+        classes
+            .filter(|class| {
+                let has_constants = |(index, other): (usize, &Class<'_>)| {
+                    created[index] && other.outer == Some(*class) && other.source.is_constant_body()
+                };
+                let info = &self.list[class.0];
+                info.source.is_enum()
+                    && info.problem.is_none()
+                    && (enums.contains(class)
+                        || created[class.0]
+                        || self.list.iter().enumerate().any(has_constants))
+            })
+            .collect()
+    }
+
     /// Remembers that the program creates objects of a class.
     pub(crate) fn note_created(&self, class: ClassIndex) {
         self.created.borrow_mut()[class.0] = true;
@@ -1781,6 +1911,8 @@ impl<'a> Classes<'a> {
             "BigInteger" | "BigDecimal" | "RoundingMode" => "java.math.",
             "Array" => "java.lang.reflect.",
             "Locale" => "java.util.",
+            "Charset" | "StandardCharsets" => "java.nio.charset.",
+            "SecureRandom" => "java.security.",
             "URLEncoder" | "URLDecoder" => "java.net.",
             "BaseStream"
             | "Stream"
@@ -2213,8 +2345,13 @@ impl<'a> Classes<'a> {
                 _,
                 ..,
             ] => 3,
-            ["java", "lang", "reflect", _, ..] => 3,
-            ["java", "lang" | "util" | "io" | "math" | "net", _, ..] => 2,
+            ["java", "lang", "reflect", _, ..] | ["java", "nio", "charset", _, ..] => 3,
+            [
+                "java",
+                "lang" | "util" | "io" | "math" | "net" | "security",
+                _,
+                ..,
+            ] => 2,
             _ => return None,
         };
         let class = self.in_library(names[count])?;

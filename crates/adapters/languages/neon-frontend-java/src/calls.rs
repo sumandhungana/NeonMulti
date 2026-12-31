@@ -71,6 +71,14 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
     }
 
+    /// Whether the library has a method with exactly these parameter types.
+    fn has_library_method(&self, class: &str, name: &str, types: &[JavaType]) -> bool {
+        self.classes.in_library(class).is_some_and(|class| {
+            let mut methods = self.classes.list[class.0].methods.iter();
+            methods.any(|method| method.name == name && method.parameters == types)
+        })
+    }
+
     /// Calls a library method with exactly these parameter types.
     pub(crate) fn library_call(
         &self,
@@ -1206,6 +1214,42 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
         }
     }
 
+    /// Creates the function that returns the constants of the enum with a name, or null.
+    pub(crate) fn enum_constants(mut self) -> hir::Function {
+        let name = self.new_local("name", JavaType::String, true);
+        let name = expression(JavaType::String.nir(), hir::ExpressionKind::Local(name));
+        let mut body = Vec::new();
+        let array = OBJECT.array().unwrap_or(OBJECT);
+        let classes = self.classes;
+        for class in classes.known_enums() {
+            let mut methods = classes.list[class.0].methods.iter();
+            let Some(values) = methods.find(|method| method.name == "values") else {
+                continue;
+            };
+            let text = classes.runtime_name(class);
+            let text = string(&text.encode_utf16().collect::<Vec<_>>());
+            let types = [JavaType::String; 2];
+            let mut then_body: Vec<_> = self.initialization(class).into_iter().collect();
+            let constants = as_type(self.callee(class, values, Vec::new()), array);
+            then_body.push(hir::Statement::Return(Some(constants)));
+            body.push(hir::Statement::If {
+                condition: self.library_call("$String", "same", &types, vec![name.clone(), text]),
+                then_body,
+                else_body: Vec::new(),
+            });
+        }
+        body.push(hir::Statement::Return(Some(constant(array.zero()))));
+        hir::Function {
+            name: "<enum constants>".to_owned(),
+            parameter_count: 1,
+            locals: self.hir_locals,
+            result: Some(array.nir()),
+            is_traced: false,
+            is_uninterrupted: false,
+            body,
+        }
+    }
+
     /// Creates the function that checks whether an array can hold an object, given the types of
     /// all arrays that the program creates.
     pub(crate) fn store_check(mut self, arrays: &[JavaType]) -> hir::Function {
@@ -1277,7 +1321,11 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                     lambda_name = self.classes.lambdas.borrow()[number].trace_name.clone();
                     &lambda_name
                 }
-                Code::Dispatch(..) | Code::TypeName | Code::Describe | Code::CheckStore => continue,
+                Code::Dispatch(..)
+                | Code::TypeName
+                | Code::Describe
+                | Code::CheckStore
+                | Code::EnumConstants => continue,
             };
             let is_hidden = name == "<init>" && self.classes.is_exception(class);
             let mark = if is_hidden { "!" } else { "" };
@@ -1598,6 +1646,22 @@ impl<'c, 'a> MethodChecker<'c, 'a> {
                 if array.element() == Some(JavaType::Int) =>
             {
                 self.library_call("$String", "$characters", &types, values)
+            }
+            (JavaType::String, [array, rest @ ..])
+                if array.element() == Some(JavaType::Byte)
+                    && self.has_library_method("$Bytes", "decode", &types) =>
+            {
+                if rest.contains(&JavaType::String) {
+                    let problem = self.classes.in_library("UnsupportedEncodingException");
+                    let problem = problem.map(|class| self.classes.raw_type(class));
+                    self.throws(problem.as_slice(), position);
+                }
+                self.library_call("$Bytes", "decode", &types, values)
+            }
+            (JavaType::String, [JavaType::Class(class)])
+                if ["StringBuilder", "StringBuffer"].contains(&class.name) =>
+            {
+                self.library_call("$String", "$text", &types, values)
             }
             _ => {
                 let types: Vec<String> = types.iter().map(ToString::to_string).collect();
